@@ -7,6 +7,8 @@
 
 namespace ingine::model {
 
+std::uint64_t tp_layout_hash(const RuntimeOptions& options);
+
 enum class VerifyStage : unsigned {
   Mix, MessageGates, Wproj, Attention, Wo, Router, MoeUp, MoeDown, Conv, Head, Count
 };

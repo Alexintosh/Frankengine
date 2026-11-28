@@ -68,7 +68,7 @@
 // * Ring semantics: a cached ring entry is used iff 0 <= kpos < p0 and p - kpos < 1024; entries at
 //   kpos >= p0 (left over from rejected speculative tokens) are ignored, as if overwritten first.
 //   Values of masked keys are never multiplied in, so unused cache slots may hold anything.
-// * FP8 full-layer caches (template F8; sliding rings are BF16 only): E4M3 without scale. The owner rounds
+// * FP8 full or sliding caches (template F8): E4M3 without scale. The owner rounds
 //   its new keys / values to BF16 and then to E4M3 (round to nearest even, saturated to +-448) in shared
 //   memory, so the call's own keys are attended with exactly the values the cache will hold, and writes the
 //   E4M3 bytes at the end. M = 1 reads 8-byte vectors with the same lanes, dims and buffer depth (half the
@@ -411,7 +411,7 @@ struct Kernel {
 
 template <int CS, int M, bool FULL, bool F8, int HKV = 8, bool Q4 = false, bool KV12 = false>
 constexpr Kernel kernel_of() {
-    return {attn_decode_kernel<CS, M, FULL, F8, HKV, Q4, KV12>, CS, Smem<CS, M, F8, Q4>::BYTES};
+    return {attn_decode_kernel<CS, M, FULL, F8, HKV, Q4, KV12>, CS, Smem<CS, M, F8 && FULL, Q4>::BYTES};
 }
 
 template <int CS, int M, bool FULL, bool F8, int HKV = 8, bool Q4 = false, bool KV12 = false>
@@ -523,7 +523,6 @@ void attn_decode(const DecodeArgs& a, cudaStream_t stream) {
     require(a.proj && a.q_scale && a.r_scale && a.rel_proj && a.k_conv && a.v_conv && a.conv_k_state &&
                 a.conv_v_state && a.k_cache && a.v_cache && a.pos && a.workspace && a.out,
             "null argument");
-    require(full || !a.cache_fp8, "float8_e4m3fn caches are supported on full layers (window = 0) only");
     detail::check_packed_cache(a);
     // device positions and loop bounds are int32; 2^30 leaves headroom for the tile strides
     require(a.cache_rows >= 1 && a.cache_rows <= (int64_t(1) << 30), "caches hold 1..2^30 positions");
@@ -559,6 +558,7 @@ void attn_decode(const DecodeArgs& a, cudaStream_t stream) {
     p.part = reinterpret_cast<float*>(static_cast<char*>(a.workspace) + WS_PART);
     p.out = a.out;
     const auto select_heads = [&]<int HKV>() {
+        if (!full && a.cache_fp8) return select<false, true, HKV>(M, cs, device);
         if (!full) return select<false, false, HKV>(M, cs, device);
         if (a.cache_kv12) return select<true, false, HKV, false, true>(M, cs, device);
         if (a.cache_q4) return select<true, false, HKV, true>(M, cs, device);
@@ -575,7 +575,7 @@ namespace {
 template <int CS, bool Full, bool Fp8, int Hkv, bool Q4 = false, bool KV12 = false>
 void launch_batch(BatchParams p, int batch, cudaStream_t stream, int device) {
     constexpr auto kernel = attn_decode_batch_kernel<CS, Full, Fp8, Hkv, Q4, KV12>;
-    constexpr auto smem = Smem<CS, 1, Fp8, Q4>::BYTES;
+    constexpr auto smem = Smem<CS, 1, Fp8 && Full, Q4>::BYTES;
     static thread_local int configured_device = -1;
     if (configured_device != device) {
         if constexpr (CS > 8)
@@ -602,7 +602,7 @@ void attn_decode_batch(const DecodeArgs& a, const BatchAttnSlot* slots, int batc
             "null batch argument");
     require(a.cache_rows >= 1 && a.cache_rows <= (int64_t(1) << 30), "caches hold 1..2^30 positions");
     detail::check_packed_cache(a, true);
-    require(full || (a.window == WIN && a.cache_rows == WIN && !a.cache_fp8), "invalid sliding cache");
+    require(full || (a.window == WIN && a.cache_rows == WIN), "invalid sliding cache");
 
     int device;
     CUDA_CHECK(cudaGetDevice(&device));
@@ -626,7 +626,8 @@ void attn_decode_batch(const DecodeArgs& a, const BatchAttnSlot* slots, int batc
     p.counter = static_cast<int*>(a.workspace);
     p.out = a.out;
     auto launch = [&]<int CS, int Hkv>() {
-        if (!full) launch_batch<CS, false, false, Hkv>(packet, batch, stream, device);
+        if (!full && a.cache_fp8) launch_batch<CS, false, true, Hkv>(packet, batch, stream, device);
+        else if (!full) launch_batch<CS, false, false, Hkv>(packet, batch, stream, device);
         else if (a.cache_kv12) launch_batch<CS, true, false, Hkv, false, true>(packet, batch, stream, device);
         else if (a.cache_q4) launch_batch<CS, true, false, Hkv, true>(packet, batch, stream, device);
         else if (a.cache_fp8) launch_batch<CS, true, true, Hkv>(packet, batch, stream, device);

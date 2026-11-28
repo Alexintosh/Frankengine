@@ -135,14 +135,15 @@ bool convolution(int batch, dense::ConvKind kind, bool bf16, cudaStream_t stream
 }  // namespace
 
 int main() {
+  if (skip_without_gpu()) return kSkip;
   Rng rng(181);
   cudaStream_t stream;
   INGINE_TEST_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
   bool ok = true;
   for (int batch : {2, 4, 8}) {
     for (int hkv : {4, 8}) {
-      for (int mode = 0; mode < 3; ++mode) {
-        if (!attention(batch, hkv, mode != 0, mode == 2, stream, rng)) {
+      for (int mode = 0; mode < 4; ++mode) {
+        if (!attention(batch, hkv, (mode == 1 || mode == 2), mode >= 2, stream, rng)) {
           std::fprintf(stderr, "attention mismatch batch=%d hkv=%d mode=%d\n", batch, hkv, mode);
           ok = false;
         }

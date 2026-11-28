@@ -24,6 +24,8 @@
 #include "kernels/dense/dense.cuh"
 #include "kernels/dense/dense.h"
 
+#include <type_traits>
+
 namespace ingine::kernels::dense {
 namespace {
 
@@ -493,10 +495,11 @@ void launch_mix_q(int Q, int M, const MixArgs& a, bool pdl, cudaStream_t stream)
 // thread t accumulates vectors t, t + BW, ... in 4 per-lane partials combined in order, then a shared
 // tree for offsets BW/2 .. 32 and a shuffle-down tree 16 .. 1), mean = sum * fl(1/2304), rsqrtf as
 // torch.rsqrt, and every product rounded separately (no FMA contraction) as torch's separate kernels.
-template <int BW>
-__global__ void __launch_bounds__(BW) embed_kernel(const int64_t* __restrict__ token,
+template <int BW, bool Block = false>
+__global__ void __launch_bounds__(BW) embed_kernel(const std::conditional_t<Block, int32_t, int64_t>* __restrict__ token,
                                                   const __nv_bfloat16* __restrict__ table,
-                                                  const float* __restrict__ norm_w, float* __restrict__ out) {
+                                                  const float* __restrict__ norm_w, std::conditional_t<Block, __nv_bfloat16, float>* __restrict__ out,
+                                                  int mask) {
   constexpr int NV = H / 4;                   // 576 four-element vectors
   constexpr int PER = (NV + BW - 1) / BW;     // vectors per thread (some threads one fewer)
   __shared__ float part[BW];
@@ -508,7 +511,7 @@ __global__ void __launch_bounds__(BW) embed_kernel(const int64_t* __restrict__ t
     if (t + k * BW < NV) g[k] = *reinterpret_cast<const float4*>(norm_w + 4 * (t + k * BW));
   pdl_wait();  // the token id comes from an earlier kernel
   pdl_trigger();
-  const __nv_bfloat16* row = table + size_t(token[m]) * H;
+  const __nv_bfloat16* row = table + size_t(Block ? (m % 8 ? mask : token[m / 8]) : token[m]) * H;
   float4 v[PER];
   float acc[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
@@ -542,14 +545,20 @@ __global__ void __launch_bounds__(BW) embed_kernel(const int64_t* __restrict__ t
   }
   __syncthreads();
   const float rinv = rinv_s;
-  float* o = out + size_t(m) * H;
+  auto* o = out + size_t(m) * H;
 #pragma unroll
   for (int k = 0; k < PER; ++k) {
     if (t + k * BW < NV) {
       const float4 x = v[k], w = g[k];
-      *reinterpret_cast<float4*>(o + 4 * (t + k * BW)) =
-          make_float4(round_bf16(__fmul_rn(__fmul_rn(x.x, rinv), w.x)), round_bf16(__fmul_rn(__fmul_rn(x.y, rinv), w.y)),
+      const float4 value = make_float4(round_bf16(__fmul_rn(__fmul_rn(x.x, rinv), w.x)), round_bf16(__fmul_rn(__fmul_rn(x.y, rinv), w.y)),
                       round_bf16(__fmul_rn(__fmul_rn(x.z, rinv), w.z)), round_bf16(__fmul_rn(__fmul_rn(x.w, rinv), w.w)));
+      if constexpr (Block) {
+        const __nv_bfloat162 lo = __floats2bfloat162_rn(value.x, value.y);
+        const __nv_bfloat162 hi = __floats2bfloat162_rn(value.z, value.w);
+        auto* pairs = reinterpret_cast<__nv_bfloat162*>(o + 4 * (t + k * BW));
+        pairs[0] = lo;
+        pairs[1] = hi;
+      } else *reinterpret_cast<float4*>(o + 4 * (t + k * BW)) = value;
     }
   }
 }
@@ -650,10 +659,17 @@ void embed(const std::int64_t* token, int M, const __nv_bfloat16* table, const f
   require(M >= 1, "embed: M must be >= 1");  // one CTA per row (prefill calls it with M = chunk length)
   require(token && table && norm_w && out, "embed: null argument");
   // torch's reduction block width for an [M, 2304] fp32 mean: 512 / last_pow2(M)
-  if (M == 1) launch_ex(embed_kernel<512>, dim3(M), 512, 0, 1, pdl, stream, token, table, norm_w, out);
-  else if (M < 4) launch_ex(embed_kernel<256>, dim3(M), 256, 0, 1, pdl, stream, token, table, norm_w, out);
-  else if (M < 8) launch_ex(embed_kernel<128>, dim3(M), 128, 0, 1, pdl, stream, token, table, norm_w, out);
-  else launch_ex(embed_kernel<64>, dim3(M), 64, 0, 1, pdl, stream, token, table, norm_w, out);
+  if (M == 1) launch_ex(embed_kernel<512>, dim3(M), 512, 0, 1, pdl, stream, token, table, norm_w, out, 0);
+  else if (M < 4) launch_ex(embed_kernel<256>, dim3(M), 256, 0, 1, pdl, stream, token, table, norm_w, out, 0);
+  else if (M < 8) launch_ex(embed_kernel<128>, dim3(M), 128, 0, 1, pdl, stream, token, table, norm_w, out, 0);
+  else launch_ex(embed_kernel<64>, dim3(M), 64, 0, 1, pdl, stream, token, table, norm_w, out, 0);
+}
+
+void batch_embed_block(const int32_t* anchors, int blocks, int mask, const __nv_bfloat16* table,
+                       const float* norm_w, __nv_bfloat16* out, cudaStream_t stream) {
+  require(blocks >= 1, "batch_embed_block: blocks must be >= 1");
+  require(anchors && table && norm_w && out, "batch_embed_block: null argument");
+  embed_kernel<64, true><<<blocks * 8, 64, 0, stream>>>(anchors, table, norm_w, out, mask);
 }
 
 }  // namespace ingine::kernels::dense

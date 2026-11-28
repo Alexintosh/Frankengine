@@ -5,13 +5,15 @@
                   OFF_SINK = layout.activation_offset(model::SEG_SINK), OFF_K = layout.activation_offset(model::SEG_K),
                   OFF_V = layout.activation_offset(model::SEG_V), OFF_KDYN = layout.activation_offset(model::SEG_K_DYN),
                   OFF_VDYN = layout.activation_offset(model::SEG_V_DYN);
-    static_assert(FULL || (!F8 && !Q4), "quantized caches are full-layer only");
+    static_assert(FULL || !Q4, "quantized caches are full-layer only");
     static_assert(!F8 || !Q4);
     static_assert(!KV12 || (FULL && !F8 && !Q4));
     using CT = std::conditional_t<F8, __nv_fp8_storage_t, __nv_bfloat16>;  // cache element
     using KV = std::conditional_t<F8, uint2, uint4>;                        // 8 dims of a cache row
     constexpr int KW = 8, ROWS = GQA * M;  // KW: key-slice warps of the M = 1 path
-    using L = Smem<CS, M, F8, Q4>;
+    // Sliding tiles keep kpos and relative-bias windows beside widened BF16 keys.
+    constexpr bool RawTiles = FULL && F8;
+    using L = Smem<CS, M, RawTiles, Q4>;
     constexpr int OD = L::OD;
     extern __shared__ __align__(16) float sm[];
     __nv_bfloat16(*s_nkv)[M][D] = reinterpret_cast<__nv_bfloat16(*)[M][D]>(sm + L::NKV);
@@ -122,6 +124,13 @@
                                 : detail::load_q4<false>(p.k_cache, p.k_scale, head, ch, kvpol);
                 }
                 *reinterpret_cast<uint4*>(kvs + kv_off(st, key, kv, ch)) = packed;
+            } else if constexpr (F8 && !FULL) {
+                const size_t off = (size_t(j) * HKV + g) * D + ch * 8;
+                const uint2 u = ok ? ld_kv8((kv ? vc : kc) + off, kvpol) : uint2{};
+                float f[8];
+                unpack8(u, f);
+                *reinterpret_cast<uint4*>(kvs + kv_off(st, key, kv, ch)) =
+                    make_uint4(pack2(f[0], f[1]), pack2(f[2], f[3]), pack2(f[4], f[5]), pack2(f[6], f[7]));
             } else {
                 cp16z(reinterpret_cast<float*>(kvs + kv_off(st, key, kv, ch)),
                       reinterpret_cast<const float*>((kv ? vc : kc) + (size_t(ok ? j : 0) * HKV + g) * D + ch * 8), ok,
@@ -149,7 +158,7 @@
     // q / rel and the owner's convs are done). Every call commits a group (empty past the end), so the
     // group count per tile is fixed.
     constexpr int NRAW = 2, RAWB = KT * 2 * D;  // E4M3 tiles in flight, bytes per tile
-    static_assert(!F8 || M == 1 || (NRAW * RAWB <= 2 * KT * 2 * D && KT * D * 2 <= L::UNION_END * 4),
+    static_assert(!RawTiles || M == 1 || (NRAW * RAWB <= 2 * KT * 2 * D && KT * D * 2 <= L::UNION_END * 4),
                   "E4M3 tiles and the widened V tile must fit the stage and staging regions");
     char* const raw = reinterpret_cast<char*>(sm + L::KVS);
     __half* const wv = reinterpret_cast<__half*>(sm);  // E4M3: the widened V tile [KT][D], chunks swizzled
@@ -207,7 +216,7 @@
         }
     }
 
-    if constexpr (M > 1 && F8) {  // staged inputs as the oldest group, then the first NRAW tiles behind them
+    if constexpr (M > 1 && RawTiles) {  // staged inputs as the oldest group, then the first NRAW tiles behind them
         asm volatile("cp.async.commit_group;" ::: "memory");
 #pragma unroll 1
         for (int t = 0; t < NRAW; ++t) issue_raw(t);
@@ -643,7 +652,7 @@
                 const int nn = nn0 + jt * nstep, r0 = nn * 8 + 2 * t4;
                 if (nn >= NTN) break;
                 const int dbase = dbase_of(base);
-                const bool staged = !F8 && !is_new && dbase < EXT;  // E4M3 tiles stage no rel_proj window
+                const bool staged = !RawTiles && !is_new && dbase < EXT;  // E4M3 tiles stage no rel_proj window
                 float sv[4];
 #pragma unroll
                 for (int v = 0; v < 4; ++v) {  // (key gid | gid + 8, row 2 t4 | 2 t4 + 1)
@@ -754,19 +763,19 @@
                 uint4 u = make_uint4(0u, 0u, 0u, 0u);
                 if (key < M) u = reinterpret_cast<const uint4*>(&s_nkv[kv][key][0])[ch];
                 if (!Q4 && kv) u = make_uint4(to_half(u.x), to_half(u.y), to_half(u.z), to_half(u.w));
-                uint4* dst = F8 ? reinterpret_cast<uint4*>(wv + (kv ? 0 : 32 * D) + roff(key, ch))
+                uint4* dst = RawTiles ? reinterpret_cast<uint4*>(wv + (kv ? 0 : 32 * D) + roff(key, ch))
                                 : reinterpret_cast<uint4*>(kvs + kv_off(1, key, kv, ch));
                 *dst = u;
             }
             __syncthreads();
-            if constexpr (F8)
+            if constexpr (RawTiles)
                 consume([&](int key, int ch) { return reinterpret_cast<const __nv_bfloat16*>(wv + 32 * D + roff(key, ch)); },
                         [&](int key, int ch) { return wv + roff(key, ch); }, SmemK{}, nullptr, 0, 0, true, nothing);
             else
                 consume([&](int key, int ch) { return kvs + kv_off(1, key, 0, ch); },
                         [&](int key, int ch) { return kvs + kv_off(1, key, 1, ch); }, SmemK{}, nullptr, 1, 0, true, nothing);
         }
-        if constexpr (F8) {
+        if constexpr (RawTiles) {
             int t = 0;
             for (int base = rank * KT; base < L_old; base += CS * KT, ++t) {
                 asm volatile("cp.async.wait_group %0;" ::"n"(NRAW - 1) : "memory");  // this thread's part of tile t

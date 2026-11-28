@@ -48,13 +48,13 @@ void conv_commit(const ConvStates& st, int n, const std::int32_t* slots, const C
                  const std::int32_t* rows, const std::int32_t* commit, cudaStream_t stream, int kv_dim = 1024, int visits = 48);
 // Save overwritten positions of a wrapped sliding ring, or restore the rejected rows after verification.
 struct RingRows {
-  __nv_bfloat16 *k, *v;
+  void *k, *v;
   std::int64_t* pos;
   int rows_per_ring;
 };
 void verify_rings(const RingRows& cache, const RingRows& backup, int rings, int kv_dim, int sequences, int max_m,
                   const std::int32_t* slots, const std::int64_t* pos, const std::int32_t* rows,
-                  const std::int32_t* commit, cudaStream_t stream);
+                  const std::int32_t* commit, cudaStream_t stream, bool fp8 = false);
 // dst row i = src row rows[i], rows of row_elems bf16 (a multiple of 8); rows: device int32 [count].
 void gather_rows(const __nv_bfloat16* src, int row_elems, const std::int32_t* rows, int count, __nv_bfloat16* dst,
                  cudaStream_t stream);

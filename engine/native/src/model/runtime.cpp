@@ -67,14 +67,14 @@ struct Carve {
 };
 constexpr std::size_t carved(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
 
-std::size_t undo_bytes(int visits, int rings) {
+std::size_t undo_bytes(int visits, int rings, int ring_bytes) {
   return carved(std::size_t(visits) * CONV_ROW_FLOATS * 4) +
-         2 * carved(std::size_t(rings) * KV_DIM * 2) + carved(std::size_t(rings) * 8);
+         2 * carved(std::size_t(rings) * KV_DIM * ring_bytes) + carved(std::size_t(rings) * 8);
 }
-std::size_t backup_bytes(int visits, int rings) {
-  return 2 * carved(std::size_t(visits) * 3 * KV_DIM * 4) +
+std::size_t backup_bytes(int visits, int rings, int ring_bytes, int kv_dim) {
+  return 2 * carved(std::size_t(visits) * 3 * kv_dim * 4) +
          2 * carved(std::size_t(visits) * 3 * HIDDEN * 4) +
-         2 * carved(std::size_t(rings) * kMaxWidth * KV_DIM * 2) +
+         2 * carved(std::size_t(rings) * kMaxWidth * kv_dim * ring_bytes) +
          carved(std::size_t(rings) * kMaxWidth * 8);
 }
 
@@ -127,9 +127,12 @@ void Runtime::init() {
   if (options.batch_spec == 0 && options.max_batch > 1 && options.tp.size > 1 && (!options.tp.serve || options.tp.profile))
     throw std::invalid_argument("TP batch graphs require unprofiled serving mode");
   const auto layout = runtime_layout(options);
-  state_ = make_state(options.max_ctx, options.kv_fp8, layout, options.kv_q4, options.kv_12, loopcd_config(options));
+  state_ = make_state(options.max_ctx, options.kv_fp8, layout, options.kv_q4, options.kv_12, loopcd_config(options), options.kv_ring_fp8);
   const int visits = state_.loopcd.visits();
   const int rings = state_.loopcd.ring_visits();
+  const int ring_bytes = dtype_size(state_.k_ring.dtype);
+  checkpoint_layout_ = {0x494b5632u, std::uint32_t(layout.kv_dim_local), std::uint32_t(visits),
+                        std::uint32_t(ring_bytes), std::uint32_t(options.kv_fp8 | (options.kv_q4 << 1) | (options.kv_12 << 2))};
   const bool ref_coda = state_.loopcd.uses_ref_coda();
   if (layout.tp_size > 1) tp_ = std::make_unique<TpRuntime>(options);
   if (state_.loopcd.auto_mode()) {
@@ -147,11 +150,11 @@ void Runtime::init() {
     for (cudaEvent_t& e : chain_done_) CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
     chain_host_ = MappedHostBuffer(2 * sizeof(std::int32_t));
     for (int i = 0; i < 2; ++i) {
-      undo_storage_[i] = DeviceBuffer(undo_bytes(visits, rings));
+      undo_storage_[i] = DeviceBuffer(undo_bytes(visits, rings, ring_bytes));
       Carve c{static_cast<char*>(undo_storage_[i].p)};
       undo_[i].conv = c.take<float>(std::size_t(visits) * CONV_ROW_FLOATS);
-      undo_[i].k = c.take<__nv_bfloat16>(std::size_t(rings) * KV_DIM);
-      undo_[i].v = c.take<__nv_bfloat16>(std::size_t(rings) * KV_DIM);
+      undo_[i].k = c.take<std::byte>(std::size_t(rings) * KV_DIM * ring_bytes);
+      undo_[i].v = c.take<std::byte>(std::size_t(rings) * KV_DIM * ring_bytes);
       undo_[i].pos = c.take<std::int64_t>(rings);
     }
   }
@@ -166,12 +169,12 @@ void Runtime::init() {
       }
       verify_widths_.push_back(w);
     }
-    backup_storage_ = DeviceBuffer(backup_bytes(visits, rings));
+    backup_storage_ = DeviceBuffer(backup_bytes(visits, rings, ring_bytes, layout.kv_dim_local));
     Carve c{static_cast<char*>(backup_storage_.p)};
     const int cols[] = {layout.kv_dim_local, layout.kv_dim_local, HIDDEN, HIDDEN};
     for (int i = 0; i < 4; ++i) backup_.conv[i] = c.take<float>(std::size_t(visits) * 3 * cols[i]);
-    backup_.k = c.take<__nv_bfloat16>(std::size_t(rings) * kMaxWidth * layout.kv_dim_local);
-    backup_.v = c.take<__nv_bfloat16>(std::size_t(rings) * kMaxWidth * layout.kv_dim_local);
+    backup_.k = c.take<std::byte>(std::size_t(rings) * kMaxWidth * layout.kv_dim_local * ring_bytes);
+    backup_.v = c.take<std::byte>(std::size_t(rings) * kMaxWidth * layout.kv_dim_local * ring_bytes);
     backup_.pos = c.take<std::int64_t>(std::size_t(rings) * kMaxWidth);
   }
   // every width reads its tokens from the shared buffer (set_inputs, chain_advance and the verify selector
@@ -242,7 +245,7 @@ void Runtime::set_batch_inputs(std::span<const BatchInput> rows) {
 void Runtime::init_batch(const TpLayout& layout) {
   decoder_->allocate_batch_workspace(options_.max_batch);
   for (int i = 1; i < options_.max_batch; ++i)
-    extra_slots_.push_back(make_state(options_.max_ctx, options_.kv_fp8, layout, options_.kv_q4, options_.kv_12, state_.loopcd));
+    extra_slots_.push_back(make_state(options_.max_ctx, options_.kv_fp8, layout, options_.kv_q4, options_.kv_12, state_.loopcd, options_.kv_ring_fp8));
   const bool ref_coda = state_.loopcd.uses_ref_coda();
   const std::size_t bytes = sizeof(BatchSlotTable) + (ref_coda ? sizeof(BatchRefSlotTable) : 0) +
       (state_.loopcd.auto_mode() ? options_.max_batch * sizeof(float) : 0);
@@ -322,13 +325,14 @@ Buffers& Runtime::buffers(int m) {
 StatePtrs Runtime::state_ptrs() const {
   StatePtrs p;
   p.kv_dim = state_.conv_k.ne[0];
+  p.kv_ring_fp8 = state_.kv_ring_fp8;
   p.ref_coda = state_.loopcd.uses_ref_coda();
   p.conv[0] = ptr<float>(state_.conv_k);
   p.conv[1] = ptr<float>(state_.conv_v);
   p.conv[2] = ptr<float>(state_.conv_attn);
   p.conv[3] = ptr<float>(state_.conv_mlp);
-  p.k_ring = ptr<__nv_bfloat16>(state_.k_ring);
-  p.v_ring = ptr<__nv_bfloat16>(state_.v_ring);
+  p.k_ring = state_.k_ring.data;
+  p.v_ring = state_.v_ring.data;
   p.ring_pos = ptr<std::int64_t>(state_.ring_pos);
   return p;
 }
@@ -431,13 +435,14 @@ std::array<const Tensor*, 7> checkpoint_tensors(const State& st) {
 }  // namespace
 
 std::size_t Runtime::checkpoint_bytes() const {
-  std::size_t n = 0;
+  std::size_t n = carved(sizeof(checkpoint_layout_));
   for (const Tensor* t : checkpoint_tensors(state_)) n += carved(t->bytes());
   return n;
 }
 
 void Runtime::save_checkpoint(void* dst) {
-  char* p = static_cast<char*>(dst);
+  CUDA_CHECK(cudaMemcpyAsync(dst, checkpoint_layout_.data(), sizeof(checkpoint_layout_), cudaMemcpyDefault, stream_));
+  char* p = static_cast<char*>(dst) + carved(sizeof(checkpoint_layout_));
   for (const Tensor* t : checkpoint_tensors(state_)) {
     CUDA_CHECK(cudaMemcpyAsync(p, t->data, t->bytes(), cudaMemcpyDefault, stream_));
     p += carved(t->bytes());
@@ -445,7 +450,11 @@ void Runtime::save_checkpoint(void* dst) {
 }
 
 void Runtime::restore_checkpoint(const void* src) {
-  const char* p = static_cast<const char*>(src);
+  decltype(checkpoint_layout_) layout{};
+  CUDA_CHECK(cudaMemcpyAsync(layout.data(), src, sizeof(layout), cudaMemcpyDefault, stream_));
+  CUDA_CHECK(cudaStreamSynchronize(stream_));
+  if (layout != checkpoint_layout_) throw std::invalid_argument("incompatible checkpoint cache layout");
+  const char* p = static_cast<const char*>(src) + carved(sizeof(layout));
   for (const Tensor* t : checkpoint_tensors(state_)) {
     CUDA_CHECK(cudaMemcpyAsync(t->data, p, t->bytes(), cudaMemcpyDefault, stream_));
     p += carved(t->bytes());

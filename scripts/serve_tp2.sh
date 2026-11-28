@@ -45,6 +45,7 @@ ARGS=(
 [[ "$DENSE_FP8" == "1" ]] && ARGS+=(--dense-fp8)
 [[ "$DENSE_PICO12" == "1" ]] && ARGS+=(--dense-pico12)
 [[ "$KV_FP8" == "1" ]] && ARGS+=(--kv-fp8)
+[[ "${KV_RING_FP8:-0}" == "1" ]] && ARGS+=(--kv-ring-fp8)
 [[ "$KV_Q4" == "1" ]] && ARGS+=(--kv-q4)
 [[ "$HEAD_NVFP4" == "1" ]] && ARGS+=(--head-nvfp4)
 [[ "$DRAFT_NVFP4" == "1" ]] && ARGS+=(--draft-nvfp4)

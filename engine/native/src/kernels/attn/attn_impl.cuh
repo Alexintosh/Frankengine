@@ -51,7 +51,6 @@ inline void check_args(const DecodeArgs& a) {
     require(a.q_scale && a.r_scale && a.rel_proj && a.k_conv && a.v_conv && a.conv_k_state && a.conv_v_state &&
                 a.k_cache && a.v_cache && a.pos && a.workspace && a.out,
             "null argument");
-    require(full || !a.cache_fp8, "float8_e4m3fn caches are supported on full layers (window = 0) only");
     check_packed_cache(a);
     require(!a.cache_q4 || (a.batch == 1 && !a.slots) || a.scale_stride > 0, "Q4 needs the slot scale stride");
     // device positions and loop bounds are int32; 2^30 leaves headroom for the tile strides

@@ -26,7 +26,7 @@ struct DecodeArgs {
   bool conv_write = true;
   void* k_cache = nullptr;          // [rows, hkv, 128] BF16/FP8, or packed U8 [rows, hkv, 64 (Q4) / 208 (KV12)]
   void* v_cache = nullptr;
-  bool cache_fp8 = false;
+  bool cache_fp8 = false;           // E4M3 for this visit (full cache or sliding ring)
   bool cache_q4 = false;
   void* k_scale = nullptr;          // Q4: FP16 [rows, hkv, 2]. KV12: U8 [rows, hkv, 52] overflow.
   void* v_scale = nullptr;

@@ -32,21 +32,25 @@ __global__ void gather_nvfp4_rows(head::Nvfp4Matrix source, const std::int32_t* 
   scales[std::size_t(row) * ScaleVectors + lane] = src_scales[std::size_t(source_row) * ScaleVectors + lane];
 }
 
-__global__ void remap_shortlist_ids(std::int32_t* ids, int count, const std::int32_t* token_ids) {
+__global__ void remap_shortlist_ids(std::int32_t* ids, int count, const std::int32_t* token_ids, int rows) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < count) ids[i] = token_ids[ids[i]];
+  if (i < count) {
+    const int row = ids[i];
+    ids[i] = unsigned(row) < unsigned(rows) ? token_ids[row] : -1;
+  }
 }
 
 }  // namespace
 
-DFlash2DraftHead::DFlash2DraftHead(head::Nvfp4Matrix source, cudaStream_t stream, bool use_shortlist)
+DFlash2DraftHead::DFlash2DraftHead(head::Nvfp4Matrix source, cudaStream_t stream, bool use_shortlist,
+                                 const char* shortlist_setting)
     : matrix_(source) {
   if (!use_shortlist || !source.codes || !source.scales || source.rows < CANDIDATES ||
       source.v_begin < 0 || source.v_begin > Vocab - source.rows)
     return;
   // Opt-in only: static 32K shortlist drops all-73 multilingual/rare-token acceptance (2.93 -> 2.58 tok/step).
   std::size_t hot_rows = HotRows;
-  const char* env = std::getenv("INGINE_DFLASH2_SHORTLIST");
+  const char* env = shortlist_setting ? shortlist_setting : std::getenv("INGINE_DFLASH2_SHORTLIST");
   if (!env || !*env || std::string_view(env) == "0") return;
   if (std::string_view(env) != "1") {
     const long parsed = std::strtol(env, nullptr, 10);
@@ -87,8 +91,8 @@ DFlash2DraftHead::DFlash2DraftHead(head::Nvfp4Matrix source, cudaStream_t stream
 }
 
 void DFlash2DraftHead::remap_ids(std::int32_t* ids, int count, cudaStream_t stream) const {
-  if (!token_ids_) return;
-  remap_shortlist_ids<<<(count + Threads - 1) / Threads, Threads, 0, stream>>>(ids, count, token_ids_);
+  if (!token_ids_ || count <= 0) return;
+  remap_shortlist_ids<<<(count + Threads - 1) / Threads, Threads, 0, stream>>>(ids, count, token_ids_, matrix_.rows);
   CUDA_CHECK(cudaGetLastError());
 }
 

@@ -51,12 +51,14 @@ HeadWeights load_head(const std::filesystem::path& model_dir, bool dense_fp8, bo
                       std::vector<DeviceBuffer>& storage, const TpLayout& tp = TpLayout{}, bool dense_pico12 = false);
 
 State make_state(int max_ctx, bool kv_fp8, const TpLayout& layout = TpLayout{}, bool kv_q4 = false,
-                 bool kv_12 = false, LoopCdConfig loopcd = {});
+                 bool kv_12 = false, LoopCdConfig loopcd = {}, bool kv_ring_fp8 = false);
 Buffers make_buffers(int m, const TpLayout& tp = TpLayout{}, bool full_logits = false, bool mixed = false,
                      bool cert_head = false, bool uses_ref_coda = false);
 
 // model.State.reset: ring_pos = -1, conv states = 0, length = 0 (caches keep their contents).
 void reset_state(State& state, cudaStream_t stream);
+// Clone or transfer the committed prefix between solo and batch slot views.
+void copy_state_prefix(const State& src, State& dst, int len, cudaStream_t stream);
 
 // Device table indexed by visit, then by compact batch row. Slots may move
 // between rows on successive graph launches. Auto appends one float per compact row after this table.
@@ -247,6 +249,8 @@ class Runtime {
   Weights weights_;
   Ablation ablation_;
   State state_;
+  // Stable source for asynchronous saves to both pinned host and device checkpoint buffers.
+  std::array<std::uint32_t, 5> checkpoint_layout_{};
   std::unique_ptr<TpRuntime> tp_;
   DeviceBuffer d_loopcd_omega_;
   float loopcd_omega_ = 0.f;

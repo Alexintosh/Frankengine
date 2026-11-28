@@ -165,6 +165,8 @@ void mix_router(const MixParams& mp, const __nv_bfloat16* router_w, const float*
 
 // embed: out[m] = float(bf16(rms_norm(float(table[token[m]])) * norm_w)), bit-exact with model.Model.embed.
 // token int64 [M] (device), table bf16 [V, H], norm_w fp32 [H], out fp32 [M, H].
+void batch_embed_block(const int32_t* anchors, int blocks, int mask, const __nv_bfloat16* table,
+                       const float* norm_w, __nv_bfloat16* out, cudaStream_t stream);
 void embed(const std::int64_t* token, int M, const __nv_bfloat16* table, const float* norm_w, float* out,
            bool pdl, cudaStream_t stream);
 

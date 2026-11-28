@@ -29,10 +29,11 @@ struct BatchProfile;
 // rows, conv states. Slot s's memory is slot 0's plus s times the slot stride of each tensor.
 struct BatchState {
   int slots = 0, ctx = 0, ring_rows = 0;
+  bool kv_ring_fp8 = false;  // E4M3 sliding rings, independent of the full-attention cache format
   bool kv_fp8 = false, kv_q4 = false, kv_12 = false;
   LoopCdConfig loopcd;
   int hkv_local = KV_HEADS, kv_dim_local = KV_DIM;
-  Tensor k_ring, v_ring;       // bf16 [slots * 40, ring_rows, 8, 128]
+  Tensor k_ring, v_ring;       // BF16 or E4M3 [slots * ring_visits, ring_rows, local KV heads, 128]
   Tensor ring_pos;             // int64 [slots * 40, ring_rows], -1 = empty
   Tensor k_full, v_full;       // [slots * full visits, ctx, local KV heads, head elements]
   Tensor k_full_scale, v_full_scale;  // FP16 Q4 scales or U8 KV12 overflow, same leading dimensions
@@ -54,7 +55,7 @@ struct BatchState {
 };
 
 BatchState make_batch_state(int slots, int ctx, bool kv_fp8, const TpLayout& layout = TpLayout{}, bool kv_q4 = false,
-                            bool kv_12 = false, LoopCdConfig loopcd = {});
+                            bool kv_12 = false, LoopCdConfig loopcd = {}, bool kv_ring_fp8 = false);
 // model.State.reset for one slot: ring positions -1, conv states 0. Stream-ordered.
 void reset_slot(BatchState& st, int s, cudaStream_t stream);
 

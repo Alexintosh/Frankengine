@@ -18,7 +18,8 @@ std::span<const std::uint32_t> draft_shortlist_ranks();
 class DFlash2DraftHead {
  public:
   DFlash2DraftHead() = default;
-  DFlash2DraftHead(head::Nvfp4Matrix source, cudaStream_t stream, bool use_shortlist = true);
+  DFlash2DraftHead(head::Nvfp4Matrix source, cudaStream_t stream, bool use_shortlist = true,
+                  const char* shortlist_setting = nullptr);
 
   head::Nvfp4Matrix matrix() const { return matrix_; }
   const std::int32_t* token_ids() const { return token_ids_; }

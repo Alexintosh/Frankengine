@@ -50,25 +50,6 @@ const RuntimeOptions& without_spec(const RuntimeOptions& options) {
   return options;
 }
 
-// Copy committed rows between cache views that may have different context capacities.
-void copy_full_prefix(const State& src, const State& dst, int len, cudaStream_t stream) {
-  if (len == 0) return;
-  auto copy = [&](const Tensor& from, const Tensor& to) {
-    const std::size_t bytes = std::size_t(len) * from.nb[2];
-    for (int visit = 0; visit < src.loopcd.full_visits(); ++visit) {
-      const auto* src_rows = ptr<const char>(from) + std::size_t(visit) * from.nb[3];
-      auto* dst_rows = ptr<char>(to) + std::size_t(visit) * to.nb[3];
-      CUDA_CHECK(cudaMemcpyAsync(dst_rows, src_rows, bytes, cudaMemcpyDeviceToDevice, stream));
-    }
-  };
-  copy(src.k_full, dst.k_full);
-  copy(src.v_full, dst.v_full);
-  if (src.kv_q4 || src.kv_12) {
-    copy(src.k_full_scale, dst.k_full_scale);
-    copy(src.v_full_scale, dst.v_full_scale);
-  }
-}
-
 class EngineGenerator final : public Generator {
  public:
   explicit EngineGenerator(const RuntimeOptions& options)
@@ -162,7 +143,7 @@ class EngineGenerator final : public Generator {
                                    batch_head_storage_, layout).dense;
       }
       batch_state_ = make_batch_state(options.max_batch, options.batch_ctx, options.kv_fp8, layout,
-                                     options.kv_q4, options.kv_12, rt_.state().loopcd);
+                                     options.kv_q4, options.kv_12, rt_.state().loopcd, options.kv_ring_fp8);
       batch_dec_ = std::make_unique<BatchDecoder>(rt_.weights(), rt_.ablation(), batch_state_, options.max_batch,
                                                   stream, 8, rt_.tp(),
                                                   batch_unembed_.w.data ? &batch_unembed_ : nullptr);
@@ -424,17 +405,7 @@ class EngineGenerator final : public Generator {
     const cudaStream_t stream = rt_.stream();
     const State& src = rt_.state();
     State dst = batch_state_.view(slot);
-    auto copy_same = [&](const Tensor& s_t, const Tensor& d_t) {
-      CUDA_CHECK(cudaMemcpyAsync(d_t.data, s_t.data, s_t.bytes(), cudaMemcpyDeviceToDevice, stream));
-    };
-    copy_same(src.k_ring, dst.k_ring);
-    copy_same(src.v_ring, dst.v_ring);
-    copy_same(src.ring_pos, dst.ring_pos);
-    copy_same(src.conv_k, dst.conv_k);
-    copy_same(src.conv_v, dst.conv_v);
-    copy_same(src.conv_attn, dst.conv_attn);
-    copy_same(src.conv_mlp, dst.conv_mlp);
-    copy_full_prefix(src, dst, len, stream);
+    copy_state_prefix(src, dst, len, stream);
     batch_spec_histories_.at(std::size_t(slot)) = tokens_in_state_;
     set_batch_loopcd_omega(slot, live_loopcd_omega_);
     reset_batch_spec_cost(slot);
@@ -467,17 +438,7 @@ class EngineGenerator final : public Generator {
     const cudaStream_t stream = rt_.stream();
     const State src = batch_state_.view(src_slot);
     State dst = batch_state_.view(dst_slot);
-    auto copy_same = [&](const Tensor& s_t, const Tensor& d_t) {
-      CUDA_CHECK(cudaMemcpyAsync(d_t.data, s_t.data, s_t.bytes(), cudaMemcpyDeviceToDevice, stream));
-    };
-    copy_same(src.k_ring, dst.k_ring);
-    copy_same(src.v_ring, dst.v_ring);
-    copy_same(src.ring_pos, dst.ring_pos);
-    copy_same(src.conv_k, dst.conv_k);
-    copy_same(src.conv_v, dst.conv_v);
-    copy_same(src.conv_attn, dst.conv_attn);
-    copy_same(src.conv_mlp, dst.conv_mlp);
-    copy_full_prefix(src, dst, len, stream);
+    copy_state_prefix(src, dst, len, stream);
     batch_spec_histories_.at(std::size_t(dst_slot)) = src_hist;
     set_batch_loopcd_omega(dst_slot, omega);
     // The cloned prefix has no pending proposal.

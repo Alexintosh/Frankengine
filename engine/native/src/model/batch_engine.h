@@ -136,6 +136,7 @@ struct BatchEngineOptions {
   TpOptions tp;
   // speculative: a line per sequence and step, "<slot> <drafts verified> <accepted> <conf of the 7 drafts>"
   std::filesystem::path spec_trace;
+  bool kv_ring_fp8 = false;  // E4M3 sliding rings, independent of the full-attention cache format
 };
 
 // BF16 dense weights (the checkpoint's), BF16 sliding caches, the checkpoint's NVFP4 / MXFP8 experts.

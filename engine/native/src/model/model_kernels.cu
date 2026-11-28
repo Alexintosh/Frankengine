@@ -1,3 +1,4 @@
+#include <type_traits>
 #include "model/model_kernels.h"
 
 #include "core/device.h"
@@ -19,7 +20,6 @@ __global__ void f32_to_bf16_rows_kernel(const float* __restrict__ src, int rows,
 constexpr int kThreads = 256;
 constexpr int kMaxRows = 8;                      // widest decode call
 constexpr int kRowVec = CONV_ROW_FLOATS / 4;     // float4 per visit across the four conv states (1664)
-constexpr int kRingVec = KV_DIM * 2 / 16;        // uint4 per ring slot row (128)
 
 // float4 q of [visit][k | v | attn | mlp] -> (tensor, visit, float4 column, float4 per row of the tensor)
 struct ConvAt {
@@ -39,8 +39,10 @@ __device__ __forceinline__ float4* conv_row(float* const* conv, const ConvAt& a,
   return reinterpret_cast<float4*>(conv[a.t]) + (std::size_t(a.v) * 3 + row) * a.cols + a.c;
 }
 
-__device__ __forceinline__ uint4* ring_row(__nv_bfloat16* ring, int r, int slot, int kv_dim = KV_DIM) {
-  return reinterpret_cast<uint4*>(ring + (std::size_t(r) * WINDOW + slot) * kv_dim);
+template <bool RingFp8>
+__device__ __forceinline__ uint4* ring_row(void* ring, int r, int slot, int kv_dim = KV_DIM) {
+  using Elem = std::conditional_t<RingFp8, std::uint8_t, __nv_bfloat16>;
+  return reinterpret_cast<uint4*>(static_cast<Elem*>(ring) + (std::size_t(r) * WINDOW + slot) * kv_dim);
 }
 
 unsigned blocks_for(long long items) { return unsigned((items + kThreads - 1) / kThreads); }
@@ -58,11 +60,12 @@ __global__ void set_step_inputs_kernel(StepInputs in, long long* __restrict__ to
 }
 
 // items: conv row 0 (kConvVecs float4), ring k and v slots (40 * 2 * kRingVec uint4), ring positions (40)
-template <bool RefCoda>
+template <bool RefCoda, bool RingFp8>
 __global__ void chain_advance_kernel(const int* __restrict__ sampled, long long* __restrict__ token,
                                      long long* __restrict__ pos, int position, volatile int* host_token,
                                      StatePtrs st, StepUndo undo) {
   constexpr int rings = NUM_SLIDING_VISITS + (RefCoda ? REF_RING_VISITS : 0);
+  constexpr int kRingVec = KV_DIM / (RingFp8 ? 16 : 8);
   constexpr int kConvVecs = (NUM_VISITS + (RefCoda ? CODA_VISITS : 0)) * kRowVec;
   const int i = blockIdx.x * kThreads + threadIdx.x;
   if (i == 0) {
@@ -81,18 +84,19 @@ __global__ void chain_advance_kernel(const int* __restrict__ sampled, long long*
   if (j < rings * 2 * kRingVec) {
     const int r = j / (2 * kRingVec), k = j % (2 * kRingVec);
     if (k < kRingVec)
-      reinterpret_cast<uint4*>(undo.k)[r * kRingVec + k] = ring_row(st.k_ring, r, slot)[k];
+      reinterpret_cast<uint4*>(undo.k)[r * kRingVec + k] = ring_row<RingFp8>(st.k_ring, r, slot)[k];
     else
-      reinterpret_cast<uint4*>(undo.v)[r * kRingVec + k - kRingVec] = ring_row(st.v_ring, r, slot)[k - kRingVec];
+      reinterpret_cast<uint4*>(undo.v)[r * kRingVec + k - kRingVec] = ring_row<RingFp8>(st.v_ring, r, slot)[k - kRingVec];
     return;
   }
   j -= rings * 2 * kRingVec;
   if (j < rings) undo.pos[j] = st.ring_pos[std::size_t(j) * WINDOW + slot];
 }
 
-template <bool RefCoda>
+template <bool RefCoda, bool RingFp8>
 __global__ void chain_undo_kernel(StatePtrs st, StepUndo undo, int position) {
   constexpr int rings = NUM_SLIDING_VISITS + (RefCoda ? REF_RING_VISITS : 0);
+  constexpr int kRingVec = KV_DIM / (RingFp8 ? 16 : 8);
   constexpr int kConvVecs = (NUM_VISITS + (RefCoda ? CODA_VISITS : 0)) * kRowVec;
   const int i = blockIdx.x * kThreads + threadIdx.x;
   const int slot = position % WINDOW;
@@ -111,9 +115,9 @@ __global__ void chain_undo_kernel(StatePtrs st, StepUndo undo, int position) {
   if (j < rings * 2 * kRingVec) {
     const int r = j / (2 * kRingVec), k = j % (2 * kRingVec);
     if (k < kRingVec)
-      ring_row(st.k_ring, r, slot)[k] = reinterpret_cast<const uint4*>(undo.k)[r * kRingVec + k];
+      ring_row<RingFp8>(st.k_ring, r, slot)[k] = reinterpret_cast<const uint4*>(undo.k)[r * kRingVec + k];
     else
-      ring_row(st.v_ring, r, slot)[k - kRingVec] = reinterpret_cast<const uint4*>(undo.v)[r * kRingVec + k - kRingVec];
+      ring_row<RingFp8>(st.v_ring, r, slot)[k - kRingVec] = reinterpret_cast<const uint4*>(undo.v)[r * kRingVec + k - kRingVec];
     return;
   }
   j -= rings * 2 * kRingVec;
@@ -121,13 +125,13 @@ __global__ void chain_undo_kernel(StatePtrs st, StepUndo undo, int position) {
 }
 
 // items: conv rows 1, 2 (2 * kConvVecs), ring k/v rows r < m (40 * m * 2 * kRingVec), positions (40 * m)
-template <bool RefCoda>
+template <bool RefCoda, bool RingFp8>
 __global__ void verify_save_kernel(StatePtrs st, VerifyBackup bk, const long long* __restrict__ pos_dev,
                                    int pos_host, int m) {
   constexpr int rings = NUM_SLIDING_VISITS + (RefCoda ? REF_RING_VISITS : 0);
   constexpr int visits = NUM_VISITS + (RefCoda ? CODA_VISITS : 0);
   const int conv_vecs = visits * 2 * (st.kv_dim + HIDDEN) / 4;
-  const int ring_vec = st.kv_dim / 8;
+  const int ring_vec = st.kv_dim / (RingFp8 ? 16 : 8);
   const int i = blockIdx.x * kThreads + threadIdx.x;
   if (i < 2 * conv_vecs) {
     const int row = 1 + i / conv_vecs;
@@ -144,9 +148,9 @@ __global__ void verify_save_kernel(StatePtrs st, VerifyBackup bk, const long lon
     const int slot = (P + row) % WINDOW;
     const std::size_t b = (std::size_t(r) * kMaxRows + row) * ring_vec;
     if (c < ring_vec)
-      reinterpret_cast<uint4*>(bk.k)[b + c] = ring_row(st.k_ring, r, slot, st.kv_dim)[c];
+      reinterpret_cast<uint4*>(bk.k)[b + c] = ring_row<RingFp8>(st.k_ring, r, slot, st.kv_dim)[c];
     else
-      reinterpret_cast<uint4*>(bk.v)[b + c - ring_vec] = ring_row(st.v_ring, r, slot, st.kv_dim)[c - ring_vec];
+      reinterpret_cast<uint4*>(bk.v)[b + c - ring_vec] = ring_row<RingFp8>(st.v_ring, r, slot, st.kv_dim)[c - ring_vec];
     return;
   }
   j -= rings * per_ring;
@@ -161,7 +165,7 @@ struct Hist {
 };
 
 // items: conv rows 0..2 (3 * conv_vecs), ring k/v rows r < m (only r >= commit restored), positions (40 * m)
-template <bool RefCoda>
+template <bool RefCoda, bool RingFp8>
 __global__ void verify_rollback_kernel(StatePtrs st, VerifyBackup bk, Hist hist, const long long* __restrict__ pos_dev,
                                        int pos_host, const int* __restrict__ accepted_dev, int commit_host, int m) {
   constexpr int rings = NUM_SLIDING_VISITS + (RefCoda ? REF_RING_VISITS : 0);
@@ -169,7 +173,7 @@ __global__ void verify_rollback_kernel(StatePtrs st, VerifyBackup bk, Hist hist,
   const int commit = accepted_dev ? *accepted_dev + 1 : commit_host;
   if (commit >= m) return;
   const int conv_vecs = visits * 2 * (st.kv_dim + HIDDEN) / 4;
-  const int ring_vec = st.kv_dim / 8;
+  const int ring_vec = st.kv_dim / (RingFp8 ? 16 : 8);
   const int i = blockIdx.x * kThreads + threadIdx.x;
   if (i < 3 * conv_vecs) {
     const int j = i / conv_vecs, src = commit + j;
@@ -189,9 +193,9 @@ __global__ void verify_rollback_kernel(StatePtrs st, VerifyBackup bk, Hist hist,
     const int slot = (P + row) % WINDOW;
     const std::size_t b = (std::size_t(r) * kMaxRows + row) * ring_vec;
     if (c < ring_vec)
-      ring_row(st.k_ring, r, slot, st.kv_dim)[c] = reinterpret_cast<const uint4*>(bk.k)[b + c];
+      ring_row<RingFp8>(st.k_ring, r, slot, st.kv_dim)[c] = reinterpret_cast<const uint4*>(bk.k)[b + c];
     else
-      ring_row(st.v_ring, r, slot, st.kv_dim)[c - ring_vec] = reinterpret_cast<const uint4*>(bk.v)[b + c - ring_vec];
+      ring_row<RingFp8>(st.v_ring, r, slot, st.kv_dim)[c - ring_vec] = reinterpret_cast<const uint4*>(bk.v)[b + c - ring_vec];
     return;
   }
   j -= rings * per_ring;
@@ -339,8 +343,10 @@ void chain_advance(const std::int32_t* sampled, std::int64_t* token, std::int64_
                    std::int32_t* host_token, const StatePtrs& st, const StepUndo& undo, cudaStream_t stream) {
   const int visits = NUM_VISITS + (st.ref_coda ? CODA_VISITS : 0);
   const int rings = NUM_SLIDING_VISITS + (st.ref_coda ? REF_RING_VISITS : 0);
-  const long long items = visits * kRowVec + rings * (2 * kRingVec + 1);
-  auto kernel = st.ref_coda ? chain_advance_kernel<true> : chain_advance_kernel<false>;
+  const long long items = visits * kRowVec + rings * (KV_DIM / (st.kv_ring_fp8 ? 8 : 4) + 1);
+  auto kernel = st.kv_ring_fp8
+      ? (st.ref_coda ? chain_advance_kernel<true, true> : chain_advance_kernel<false, true>)
+      : (st.ref_coda ? chain_advance_kernel<true, false> : chain_advance_kernel<false, false>);
   kernel<<<blocks_for(items), kThreads, 0, stream>>>(sampled, reinterpret_cast<long long*>(token),
                                                      reinterpret_cast<long long*>(pos), position,
                                                      host_token, checked(st), undo);
@@ -350,8 +356,10 @@ void chain_advance(const std::int32_t* sampled, std::int64_t* token, std::int64_
 void chain_undo(const StatePtrs& st, const StepUndo& undo, int position, cudaStream_t stream) {
   const int visits = NUM_VISITS + (st.ref_coda ? CODA_VISITS : 0);
   const int rings = NUM_SLIDING_VISITS + (st.ref_coda ? REF_RING_VISITS : 0);
-  const long long items = visits * kRowVec + rings * (2 * kRingVec + 1);
-  auto kernel = st.ref_coda ? chain_undo_kernel<true> : chain_undo_kernel<false>;
+  const long long items = visits * kRowVec + rings * (KV_DIM / (st.kv_ring_fp8 ? 8 : 4) + 1);
+  auto kernel = st.kv_ring_fp8
+      ? (st.ref_coda ? chain_undo_kernel<true, true> : chain_undo_kernel<false, true>)
+      : (st.ref_coda ? chain_undo_kernel<true, false> : chain_undo_kernel<false, false>);
   kernel<<<blocks_for(items), kThreads, 0, stream>>>(checked(st), undo, position);
   CUDA_CHECK(cudaGetLastError());
 }
@@ -361,8 +369,10 @@ void verify_save(const StatePtrs& st, const VerifyBackup& bk, const std::int64_t
   if (m < 1 || m > kMaxRows) throw std::invalid_argument("verify_save: width out of range");
   const int visits = NUM_VISITS + (st.ref_coda ? CODA_VISITS : 0);
   const int rings = NUM_SLIDING_VISITS + (st.ref_coda ? REF_RING_VISITS : 0);
-  const long long items = 2LL * visits * 2 * (st.kv_dim + HIDDEN) / 4 + rings * m * (st.kv_dim / 4 + 1);
-  auto kernel = st.ref_coda ? verify_save_kernel<true> : verify_save_kernel<false>;
+  const long long items = 2LL * visits * 2 * (st.kv_dim + HIDDEN) / 4 + rings * m * (st.kv_dim / (st.kv_ring_fp8 ? 8 : 4) + 1);
+  auto kernel = st.kv_ring_fp8
+      ? (st.ref_coda ? verify_save_kernel<true, true> : verify_save_kernel<false, true>)
+      : (st.ref_coda ? verify_save_kernel<true, false> : verify_save_kernel<false, false>);
   kernel<<<blocks_for(items), kThreads, 0, stream>>>(
       checked(st), bk, reinterpret_cast<const long long*>(pos_dev), pos_host, m);
   CUDA_CHECK(cudaGetLastError());
@@ -376,9 +386,11 @@ void verify_rollback(const StatePtrs& st, const VerifyBackup& bk, const float* c
     throw std::invalid_argument("verify_rollback: commit out of range");
   const int visits = NUM_VISITS + (st.ref_coda ? CODA_VISITS : 0);
   const int rings = NUM_SLIDING_VISITS + (st.ref_coda ? REF_RING_VISITS : 0);
-  const long long items = 3LL * visits * 2 * (st.kv_dim + HIDDEN) / 4 + rings * m * (st.kv_dim / 4 + 1);
+  const long long items = 3LL * visits * 2 * (st.kv_dim + HIDDEN) / 4 + rings * m * (st.kv_dim / (st.kv_ring_fp8 ? 8 : 4) + 1);
   const Hist h{{hist[0], hist[1], hist[2], hist[3]}};
-  auto kernel = st.ref_coda ? verify_rollback_kernel<true> : verify_rollback_kernel<false>;
+  auto kernel = st.kv_ring_fp8
+      ? (st.ref_coda ? verify_rollback_kernel<true, true> : verify_rollback_kernel<false, true>)
+      : (st.ref_coda ? verify_rollback_kernel<true, false> : verify_rollback_kernel<false, false>);
   kernel<<<blocks_for(items), kThreads, 0, stream>>>(
       checked(st), bk, h, reinterpret_cast<const long long*>(pos_dev), pos_host, accepted_dev, commit_host, m);
   CUDA_CHECK(cudaGetLastError());

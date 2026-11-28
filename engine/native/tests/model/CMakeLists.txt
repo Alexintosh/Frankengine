@@ -6,6 +6,11 @@ ingine_add_test(NAME model_layer SOURCES test_layer.cpp LIBS ingine_model GPU MO
 ingine_add_test(NAME model_runtime SOURCES test_runtime.cpp LIBS ingine_model GPU TIMEOUT 600)
 add_test(NAME model_runtime_batch COMMAND model_runtime --batch)
 set_tests_properties(model_runtime_batch PROPERTIES LABELS gpu RESOURCE_LOCK gpu SKIP_RETURN_CODE 77 TIMEOUT 120)
+ingine_add_test(NAME model_kv_ring_fp8 SOURCES test_kv_ring_fp8.cpp LIBS ingine_model GPU TIMEOUT 300)
+add_test(NAME model_kv_ring_layout COMMAND model_kv_ring_fp8 --layout)
+add_test(NAME model_runtime_kv_ring_fp8 COMMAND model_runtime --kv-ring-fp8)
+set_tests_properties(model_runtime_kv_ring_fp8 PROPERTIES LABELS gpu RESOURCE_LOCK gpu SKIP_RETURN_CODE 77 TIMEOUT 900)
+ingine_add_test(NAME model_dflash2_wave2 SOURCES test_batch_dflash2_wave2.cpp LIBS ingine_model GPU MODEL TIMEOUT 900)
 ingine_add_test(NAME model_dflash2_selector SOURCES test_dflash2_selector.cpp LIBS ingine_model
                 GPU TIMEOUT 300)
 add_test(NAME model_dflash2_env COMMAND model_dflash2_selector --env)
@@ -38,6 +43,8 @@ if(TARGET ingine_serve AND TARGET ingine_kernels_vision)
 endif()
 
 ingine_add_test(NAME model_loopcd SOURCES test_loopcd.cpp LIBS ingine_model GPU ORACLE TIMEOUT 120)
+add_test(NAME model_loopcd_ring_fp8 COMMAND model_loopcd --kv-ring-fp8)
+set_tests_properties(model_loopcd_ring_fp8 PROPERTIES LABELS "gpu;model" RESOURCE_LOCK gpu SKIP_RETURN_CODE 77 TIMEOUT 900)
 add_test(NAME model_loopcd_real COMMAND model_loopcd --real-model)
 set_tests_properties(model_loopcd_real PROPERTIES LABELS "gpu;model" RESOURCE_LOCK gpu SKIP_RETURN_CODE 77 TIMEOUT 900)
 

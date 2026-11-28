@@ -858,15 +858,16 @@ void phase0_head_replay(const std::filesystem::path& corpus, const std::filesyst
 }
 
 // Exercise the local KV stride and the replicated convolution stride across a sliding-ring wrap.
-void test_sharded_verify_rollback() {
+void test_sharded_verify_rollback(bool ring_fp8) {
   constexpr int width = 8, commit = 3, start = WINDOW - 2;
   const TpLayout layout(2);
   const int kv = layout.kv_dim_local;
-  State state = make_state(start + width, true, layout);
+  State state = make_state(start + width, true, layout, false, false, {}, ring_fp8);
+  const std::size_t row_bytes = kv * dtype_size(state.k_ring.dtype);
   StatePtrs st{{ptr<float>(state.conv_k), ptr<float>(state.conv_v), ptr<float>(state.conv_attn),
-                ptr<float>(state.conv_mlp)}, ptr<__nv_bfloat16>(state.k_ring), ptr<__nv_bfloat16>(state.v_ring),
-               ptr<std::int64_t>(state.ring_pos), kv};
-  DeviceArray<__nv_bfloat16> saved_k(NUM_SLIDING_VISITS * width * kv), saved_v(NUM_SLIDING_VISITS * width * kv);
+                ptr<float>(state.conv_mlp)}, state.k_ring.data, state.v_ring.data,
+               ptr<std::int64_t>(state.ring_pos), kv, false, ring_fp8};
+  DeviceArray<std::uint8_t> saved_k(NUM_SLIDING_VISITS * width * row_bytes), saved_v(saved_k.count);
   DeviceArray<std::int64_t> saved_pos(NUM_SLIDING_VISITS * width);
   VerifyBackup backup{{}, saved_k.get(), saved_v.get(), saved_pos.get()};
   std::vector<DeviceArray<float>> saved_conv, history;
@@ -882,10 +883,10 @@ void test_sharded_verify_rollback() {
   for (int visit = 0; visit < NUM_SLIDING_VISITS; ++visit) {
     for (int row = 0; row < width; ++row) {
       const int slot = (start + row) % WINDOW;
-      const std::size_t at = (std::size_t(visit) * WINDOW + slot) * kv;
+      const std::size_t at = (std::size_t(visit) * WINDOW + slot) * row_bytes;
       const std::int64_t pos = start + row;
       for (auto* ring : {st.k_ring, st.v_ring})
-        INGINE_TEST_CUDA(cudaMemsetAsync(ring + at, 0x3f, kv * sizeof(__nv_bfloat16), stream));
+        INGINE_TEST_CUDA(cudaMemsetAsync(static_cast<char*>(ring) + at, 0x3f, row_bytes, stream));
       INGINE_TEST_CUDA(cudaMemcpyAsync(state.ring_pos_at(visit) + slot, &pos, sizeof(pos), cudaMemcpyHostToDevice,
                                       stream));
     }
@@ -895,14 +896,14 @@ void test_sharded_verify_rollback() {
   for (int visit : {0, NUM_SLIDING_VISITS - 1}) {
     for (int row = 0; row < width; ++row) {
       const int slot = (start + row) % WINDOW;
-      const std::size_t at = (std::size_t(visit) * WINDOW + slot) * kv;
+      const std::size_t at = (std::size_t(visit) * WINDOW + slot) * row_bytes;
       std::int64_t pos;
-      std::uint16_t bits;
+      std::vector<std::uint8_t> bytes(row_bytes);
       INGINE_TEST_CUDA(cudaMemcpy(&pos, state.ring_pos_at(visit) + slot, sizeof(pos), cudaMemcpyDeviceToHost));
       INGINE_CHECK(pos == (row < commit ? start + row : -1));
       for (auto* ring : {st.k_ring, st.v_ring}) {
-        INGINE_TEST_CUDA(cudaMemcpy(&bits, ring + at + kv - 1, sizeof(bits), cudaMemcpyDeviceToHost));
-        INGINE_CHECK(bits == (row < commit ? 0x3f3f : 0));
+        INGINE_TEST_CUDA(cudaMemcpy(bytes.data(), static_cast<char*>(ring) + at, row_bytes, cudaMemcpyDeviceToHost));
+        INGINE_CHECK(std::all_of(bytes.begin(), bytes.end(), [row](auto b) { return b == (row < commit ? 0x3f : 0); }));
       }
     }
   }
@@ -912,21 +913,21 @@ void test_sharded_verify_rollback() {
     INGINE_TEST_CUDA(cudaMemcpy(host.data(), st.conv[i], host.size() * sizeof(float), cudaMemcpyDeviceToHost));
     INGINE_CHECK(std::all_of(host.begin(), host.end(), [i](float v) { return v == float(i + 1); }));
   }
-  std::printf("PASS TP=2 verify rollback across sliding-ring wrap\n");
+  std::printf("PASS TP=2 verify rollback across %s sliding-ring wrap\n", ring_fp8 ? "FP8" : "BF16");
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
   if (skip_without_gpu()) return kSkip;
-  if (!std::filesystem::exists(std::filesystem::path(INGINE_MODEL_DIR) / "model.safetensors.index.json")) {
+  const std::string_view mode = argc > 1 ? argv[1] : "";
+  if (mode != "--rollback-only" && !std::filesystem::exists(std::filesystem::path(INGINE_MODEL_DIR) / "model.safetensors.index.json")) {
     std::printf("skip: checkpoint missing at %s\n", INGINE_MODEL_DIR);
     return kSkip;
   }
   INGINE_TEST_CUDA(cudaSetDevice(0));
   INGINE_TEST_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
   std::setvbuf(stdout, nullptr, _IOLBF, 0);
-  const std::string_view mode = argc > 1 ? argv[1] : "";
   if (mode == "--phase0-head") {
     INGINE_CHECK(argc == 5);
     phase0_head_replay(argv[2], argv[3], std::stoi(argv[4]));
@@ -937,7 +938,10 @@ int main(int argc, char** argv) {
     test_tail(moe::Format::MXFP8);
   }
   if (mode.empty() || mode == "--head-only") test_head();
-  if (mode.empty() || mode == "--rollback-only") test_sharded_verify_rollback();
+  if (mode.empty() || mode == "--rollback-only") {
+    test_sharded_verify_rollback(false);
+    test_sharded_verify_rollback(true);
+  }
   if (mode.empty() || mode == "--simulation-only") {
     test_simulation(true, true, true, false);
     test_simulation(false, false, false, true);

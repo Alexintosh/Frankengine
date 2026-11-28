@@ -69,13 +69,14 @@ State BatchState::view(int s) const {
   v.max_ctx = ctx;
   v.loopcd = loopcd;
   v.kv_fp8 = kv_fp8;
+  v.kv_ring_fp8 = kv_ring_fp8;
   v.ring_rows = ring_rows;
   v.kv_q4 = kv_q4;
   v.kv_12 = kv_12;
   const std::size_t es = dtype_size(k_full.dtype);
   auto at = [](const Tensor& t, std::size_t bytes) { return static_cast<char*>(t.data) + bytes; };
-  v.k_ring = rm(at(k_ring, std::size_t(s) * ring_stride() * 2), DType::BF16, {loopcd.ring_visits(), ring_rows, hkv_local, HEAD_DIM});
-  v.v_ring = rm(at(v_ring, std::size_t(s) * ring_stride() * 2), DType::BF16, {loopcd.ring_visits(), ring_rows, hkv_local, HEAD_DIM});
+  v.k_ring = rm(at(k_ring, std::size_t(s) * ring_stride() * dtype_size(k_ring.dtype)), k_ring.dtype, {loopcd.ring_visits(), ring_rows, hkv_local, HEAD_DIM});
+  v.v_ring = rm(at(v_ring, std::size_t(s) * ring_stride() * dtype_size(v_ring.dtype)), v_ring.dtype, {loopcd.ring_visits(), ring_rows, hkv_local, HEAD_DIM});
   v.ring_pos = rm(at(ring_pos, std::size_t(s) * kpos_stride() * 8), DType::I64, {loopcd.ring_visits(), ring_rows});
   v.k_full = rm(at(k_full, std::size_t(s) * full_stride() * es), k_full.dtype, {loopcd.full_visits(), ctx, hkv_local, k_full.ne[0]});
   v.v_full = rm(at(v_full, std::size_t(s) * full_stride() * es), v_full.dtype, {loopcd.full_visits(), ctx, hkv_local, k_full.ne[0]});
@@ -92,7 +93,7 @@ State BatchState::view(int s) const {
   return v;
 }
 
-BatchState make_batch_state(int slots, int ctx, bool kv_fp8, const TpLayout& layout, bool kv_q4, bool kv_12, LoopCdConfig loopcd) {
+BatchState make_batch_state(int slots, int ctx, bool kv_fp8, const TpLayout& layout, bool kv_q4, bool kv_12, LoopCdConfig loopcd, bool kv_ring_fp8) {
   validate_kv_formats(kv_fp8, kv_q4, kv_12);
   if (slots < 1 || slots > 4096) throw std::invalid_argument("slots must be in 1..4096");
   if (ctx < 2 || ctx > (1 << 20)) throw std::invalid_argument("slot context must be in 2..2^20");
@@ -102,15 +103,17 @@ BatchState make_batch_state(int slots, int ctx, bool kv_fp8, const TpLayout& lay
   b.slots = slots;
   b.ctx = ctx;
   b.kv_fp8 = kv_fp8;
+  b.kv_ring_fp8 = kv_ring_fp8;
   b.kv_q4 = kv_q4;
   b.kv_12 = kv_12;
   b.ring_rows = std::min(ctx, WINDOW);
   b.hkv_local = layout.hkv_local;
   b.kv_dim_local = layout.kv_dim_local;
+  const DType ring = kv_ring_fp8 ? DType::FP8_E4M3FN : DType::BF16;
   const DType full = (kv_q4 || kv_12) ? DType::U8 : kv_fp8 ? DType::FP8_E4M3FN : DType::BF16;
   const int full_dim = kv_12 ? int(sizeof(kernels::kv12::Head)) : kv_q4 ? HEAD_DIM / 2 : HEAD_DIM;
-  b.k_ring = zeros(b.storage, DType::BF16, {slots * loopcd.ring_visits(), b.ring_rows, b.hkv_local, HEAD_DIM});
-  b.v_ring = zeros(b.storage, DType::BF16, {slots * loopcd.ring_visits(), b.ring_rows, b.hkv_local, HEAD_DIM});
+  b.k_ring = zeros(b.storage, ring, {slots * loopcd.ring_visits(), b.ring_rows, b.hkv_local, HEAD_DIM});
+  b.v_ring = zeros(b.storage, ring, {slots * loopcd.ring_visits(), b.ring_rows, b.hkv_local, HEAD_DIM});
   b.ring_pos = zeros(b.storage, DType::I64, {slots * loopcd.ring_visits(), b.ring_rows});
   CUDA_CHECK(cudaMemset(b.ring_pos.data, 0xff, b.storage.back().bytes));  // -1
   b.k_full = zeros(b.storage, full, {slots * loopcd.full_visits(), ctx, b.hkv_local, full_dim});
@@ -371,18 +374,18 @@ void BatchDecoder::verify_rings(int n, const std::int32_t* commit) {
   const int rings = st_.loopcd.ring_visits();
   const int rows_per_ring = max_seqs_ * (max_m_ - 2);
   const std::size_t rows = std::size_t(rings) * rows_per_ring;
-  const std::size_t kv = rows * layout_.kv_dim_local;
+  const std::size_t kv = rows * layout_.kv_dim_local * dtype_size(st_.k_ring.dtype);
   // Mapped host memory keeps this optional rollback workspace out of the device allocation budget.
   if (!pin_ring_backup_.data()) {
-    const std::size_t bytes = 2 * kv * sizeof(__nv_bfloat16) + rows * sizeof(std::int64_t);
+    const std::size_t bytes = 2 * kv + rows * sizeof(std::int64_t);
     pin_ring_backup_ = MappedHostBuffer(bytes);
   }
-  auto* backup = static_cast<__nv_bfloat16*>(pin_ring_backup_.device_ptr());
-  const kb::RingRows cache{ptr<__nv_bfloat16>(st_.k_ring), ptr<__nv_bfloat16>(st_.v_ring),
+  auto* backup = static_cast<std::byte*>(pin_ring_backup_.device_ptr());
+  const kb::RingRows cache{st_.k_ring.data, st_.v_ring.data,
                            ptr<std::int64_t>(st_.ring_pos), st_.ring_rows};
   const kb::RingRows saved{backup, backup + kv, reinterpret_cast<std::int64_t*>(backup + 2 * kv),
                            rows_per_ring};
-  kb::verify_rings(cache, saved, rings, layout_.kv_dim_local, n, max_m_, slots_, pos_, rows_, commit, stream_);
+  kb::verify_rings(cache, saved, rings, layout_.kv_dim_local, n, max_m_, slots_, pos_, rows_, commit, stream_, st_.kv_ring_fp8);
 }
 
 void BatchDecoder::accept(const std::int32_t* kept) {
@@ -434,7 +437,8 @@ std::span<const std::int32_t> BatchDecoder::enqueue(int n, const std::int32_t* m
   if (n < 1 || n > max_seqs_) throw std::invalid_argument("BatchDecoder::step: n outside 1..max_seqs");
   rows_host_.resize(std::size_t(n) + 1), last_m_.assign(m, m + n);
   rows_host_[0] = 0;
-  const bool may_wrap = (st_.loopcd.hidden() || st_.loopcd.auto_mode() || st_.loopcd.uses_ref_coda()) && st_.ring_rows == WINDOW;
+  const bool may_wrap = st_.ring_rows == WINDOW &&
+                        (st_.kv_ring_fp8 || st_.loopcd.hidden() || st_.loopcd.auto_mode() || st_.loopcd.uses_ref_coda());
   bool backup_rings = false;
   int M = 0;  // the most rows of a sequence
   for (int b = 0; b < n; ++b) {
@@ -931,7 +935,7 @@ void BatchDecoder::run_body(int n, int T, int M, bool verify, std::uint64_t seed
       a.v_conv = f32p(layer.v_conv);
       a.k_cache = s0.k_ring_at(ri).data;
       a.v_cache = s0.v_ring_at(ri).data;
-      a.cache_fp8 = false;
+      a.cache_fp8 = st_.kv_ring_fp8;
       a.cache_rows = st_.ring_rows;
       a.kpos = s0.ring_pos_at(ri);
       a.window = WINDOW;

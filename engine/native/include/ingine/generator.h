@@ -191,6 +191,7 @@ struct RuntimeOptions {
   bool cert_head = false;  // TP=1 exact greedy head; auto-enabled for PICO12; INGINE_CERT_HEAD overrides
   bool spec_audit = false;
   float spec_audit_probe_m8 = 0.f;
+  bool kv_ring_fp8 = false;  // E4M3 sliding rings, independent of the full-attention cache format
 };
 
 inline void set_loopcd_options(RuntimeOptions& options, std::string_view mode,

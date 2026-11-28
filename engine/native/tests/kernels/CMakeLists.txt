@@ -8,6 +8,8 @@ ingine_add_test(NAME kernels_bitlock SOURCES test_bitlock.cpp
   LIBS ingine_kernels_dense ingine_kernels_moe ingine_kernels_attn GPU TIMEOUT 600)
 
 ingine_add_test(NAME test_tp2_kernels SOURCES test_tp2_kernels.cu LIBS ingine_model GPU MODEL TIMEOUT 900)
+add_test(NAME kernels_tp2_ring_rollback COMMAND test_tp2_kernels --rollback-only)
+set_tests_properties(kernels_tp2_ring_rollback PROPERTIES LABELS gpu RESOURCE_LOCK gpu SKIP_RETURN_CODE 77 TIMEOUT 120)
 
 ingine_add_test(NAME kernels_batch SOURCES test_batch.cpp
   LIBS ingine_kernels_dense ingine_kernels_attn GPU TIMEOUT 120)

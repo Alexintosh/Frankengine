@@ -225,7 +225,9 @@ void conv_commit(const ConvStates& st, int n, const std::int32_t* slots, const C
 
 void verify_rings(const RingRows& cache, const RingRows& backup, int rings, int kv_dim, int sequences, int max_m,
                   const std::int32_t* slots, const std::int64_t* pos, const std::int32_t* rows,
-                  const std::int32_t* commit, cudaStream_t stream) {
+                  const std::int32_t* commit, cudaStream_t stream, bool fp8) {
+  // The opaque copy kernel measures each row in 16-bit lanes.
+  if (fp8) kv_dim /= 2;
   const dim3 grid(sequences * (max_m - 2), rings);
   const int threads = kv_dim / 8;
   if (commit)

@@ -143,6 +143,13 @@ __device__ __forceinline__ void split_half2(float a, float b, uint32_t& hi, uint
 }
 
 // RAG: ragged rows (p.rows); without, every per-sequence row bound folds to the compile-time M
+__device__ __forceinline__ uint2 pack_ring8(uint4 bf) {
+    float f[8];
+    unpack8(bf, f);
+    return make_uint2(pack_e4m3x2(f[0], f[1]) | pack_e4m3x2(f[2], f[3]) << 16,
+                      pack_e4m3x2(f[4], f[5]) | pack_e4m3x2(f[6], f[7]) << 16);
+}
+
 template <int HKV_L, int M, bool FULL, bool F8, bool RAG, bool Q4 = false, bool KV12 = false>
 __global__ void __launch_bounds__(NT, 4) attn_batch_kernel(const Params p) {
     constexpr int HQ_L = HKV_L * GQA;
@@ -154,7 +161,7 @@ __global__ void __launch_bounds__(NT, 4) attn_batch_kernel(const Params p) {
     constexpr int OFF_V_L = OFF_K_L + HKV_L * D;
     constexpr int OFF_KDYN_L = OFF_V_L + HKV_L * D;
     constexpr int OFF_VDYN_L = OFF_KDYN_L + HKV_L * 4;
-    static_assert(FULL || (!F8 && !Q4), "quantized caches are full-layer only");
+    static_assert(FULL || !Q4, "quantized caches are full-layer only");
     static_assert(!F8 || !Q4);
     static_assert(!KV12 || (FULL && !F8 && !Q4));
     using CT = std::conditional_t<F8, __nv_fp8_storage_t, __nv_bfloat16>;  // cache element
@@ -320,6 +327,16 @@ __global__ void __launch_bounds__(NT, 4) attn_batch_kernel(const Params p) {
                     *reinterpret_cast<uint4*>(cdst(c, st)) = key < mb ? kv12::load8(kv ? vc : kc, kv ? vspill : kspill,
                                                                                    head, cch) : uint4{};
                 } else {
+                    if constexpr (F8 && !FULL) {
+                        if (defer) {
+                            const auto* staged = reinterpret_cast<const uint4*>(
+                                p.nkv + ((size_t(z * HKV_L + g) * 2 + kv) * M + m) * D);
+                            auto* packed = reinterpret_cast<uint2*>(cdst(c, st));
+                            packed[0] = key < mb ? pack_ring8(__ldcg(staged + 2 * cch)) : uint2{};
+                            packed[1] = key < mb ? pack_ring8(__ldcg(staged + 2 * cch + 1)) : uint2{};
+                            continue;
+                        }
+                    }
                     const Cache* const src =
                         defer ? reinterpret_cast<const Cache*>(p.nkv + ((size_t(z * HKV_L + g) * 2 + kv) * M + m) * D)
                           : (kv ? vc : kc) + (size_t(FULL ? p0 + m : (p0 + m) & (WIN - 1)) * HKV_L + g) * D;
@@ -702,7 +719,7 @@ __global__ void __launch_bounds__(NT, 4) attn_batch_kernel(const Params p) {
                     *reinterpret_cast<uint4*>(stg + toff(key, kv, 2 * cch + h)) = make_uint4(u[0], u[1], u[2], u[3]);
                 }
             }
-            issue(t + NSTG, true);  // its raw chunks are widened (full layers: no kpos)
+            if constexpr (FULL) issue(t + NSTG, true);  // full layers have no position tags
         } else if constexpr (!Q4) {  // this thread's V chunks to fp16
 #pragma unroll
             for (int c = 2; c < NC; ++c) {
@@ -722,8 +739,8 @@ __global__ void __launch_bounds__(NT, 4) attn_batch_kernel(const Params p) {
         win_store(rwv);  // every warp is past its bias of tile t
         if constexpr (Q4) {
             __syncthreads();  // the single expanded tile can now be overwritten
-        } else if constexpr (!F8) {
-            __syncwarp();  // the warp is done with its part of the stage
+        } else if constexpr (!F8 || !FULL) {
+            __syncwarp();  // all lanes consumed the sliding stage, including position tags
             issue(t + NSTG, true);
         }
     }
@@ -883,7 +900,9 @@ __global__ void __launch_bounds__(NT, 4) attn_batch_kernel(const Params p) {
         for (int i = tid; i < 2 * mb * (D / 8); i += NT) {
             const int kv = i / (mb * (D / 8)), m = (i / (D / 8)) % mb, c8 = i % (D / 8);
             const uint4 u = __ldcg(reinterpret_cast<const uint4*>(p.nkv + ((size_t(z * HKV_L + g) * 2 + kv) * M + m) * D) + c8);
-            reinterpret_cast<uint4*>((kv ? vc : kc) + (size_t((p0 + m) & (WIN - 1)) * HKV_L + g) * D)[c8] = u;
+            auto* dst = (kv ? vc : kc) + (size_t((p0 + m) & (WIN - 1)) * HKV_L + g) * D;
+            if constexpr (F8) reinterpret_cast<uint2*>(dst)[c8] = pack_ring8(u);
+            else reinterpret_cast<uint4*>(dst)[c8] = u;
         }
         if (tid == 0) {  // kpos is read by every head: the last head writes it
             __threadfence();
@@ -934,6 +953,7 @@ Kernel select_one(int M, bool ragged) {
 
 template <int HKV_L>
 Kernel select_hkv(int M, bool full, bool f8, bool q4, bool kv12, bool rag) {
+    if (!full && f8) return select_one<HKV_L, false, true>(M, rag);
     if (!full) return select_one<HKV_L, false, false>(M, rag);
     if (kv12) return select_one<HKV_L, true, false, false, true>(M, rag);
     if (q4) return select_one<HKV_L, true, false, true>(M, rag);

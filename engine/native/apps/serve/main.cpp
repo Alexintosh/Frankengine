@@ -75,7 +75,7 @@ int main(int argc, char** argv) {
   int batch_ctx = 32768, batch_spec = 0, batch_spec_min = 2;
   double batch_spec_threshold = 0.50;
   bool engine = false, fake = false, spec = false, no_vision = false;
-  bool dense_fp8 = false, dense_pico12 = false, kv_fp8 = false, kv_q4 = false, kv_12 = false;
+  bool dense_fp8 = false, dense_pico12 = false, kv_fp8 = false, kv_ring_fp8 = false, kv_q4 = false, kv_12 = false;
   int image_max_tokens = 4096, max_images = 16, max_image_tokens = 32768;
   bool draft_nvfp4 = false, head_nvfp4 = false, cert_head = false;
   bool tp_profile = false;
@@ -109,6 +109,7 @@ int main(int argc, char** argv) {
   ap.flag("--spec", "DSpark speculative decoding (mtp.safetensors drafter)", &spec);
   ap.flag("--kv-fp8", "FP8 E4M3 full-attention KV caches (half the memory; needed for 262144 positions on 32 GB)",
           &kv_fp8);
+  ap.flag("--kv-ring-fp8", "FP8 E4M3 sliding-attention KV rings", &kv_ring_fp8);
   ap.flag("--kv-q4", "Q4_G64 INT4 full-attention KV caches", &kv_q4);
   ap.flag("--kv-12", "Bit-exact KV12 full-attention KV caches", &kv_12);
   ap.option("--loopcd", "{off,hidden,logits,adaptive,auto}", "LoopCD contrastive decoding (auto uses hidden when thinking is off, default off)", &loopcd,
@@ -219,6 +220,7 @@ int main(int argc, char** argv) {
       options.dense_fp8 = dense_fp8;
       options.dense_pico12 = dense_pico12;
       options.kv_fp8 = kv_fp8;
+      options.kv_ring_fp8 = kv_ring_fp8;
       options.kv_q4 = kv_q4;
       options.kv_12 = kv_12;
       options.spec = spec;

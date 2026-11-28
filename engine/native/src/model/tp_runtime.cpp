@@ -98,15 +98,10 @@ comm::CommPlan make_plan(const RuntimeOptions& options) {
       (std::uint64_t(options.max_ctx) << 17) | (std::uint64_t(options.prefill_chunk & 0xfff) << 5) |
       (std::uint64_t(options.prefill_chunk >> 12) << 40) |
       (options.spec << 4) | (options.head_nvfp4 << 3) | (options.dense_fp8 << 2) | (options.kv_fp8 << 1) | options.tp.full_logits;
-  const std::uint64_t wire_hash = bf16 ? 0x200b : options.tp.wire == TpWire::Bf16Moe ? 0x200c : 0x200f;
-  const std::uint64_t layout_hash = wire_hash | (std::uint64_t(options.kv_q4) << 15) |
-                                    (std::uint64_t(options.max_batch - 1) << 16) |
-                                    (std::uint64_t(options.dense_pico12) << 32) |
-                                    (std::uint64_t(options.kv_12) << 33);
   const auto gather_bytes = kVocabularyShard * sizeof(float) * options.max_batch;
   const bool dflash2_active = options.draft_type != "dspark";
   const bool shard_dflash2 = dflash2_active && dflash2_shard_backbone();
-  return {std::max(bytes, gather_bytes), layout_hash, checkpoint_fingerprint(options),
+  return {std::max(bytes, gather_bytes), tp_layout_hash(options), checkpoint_fingerprint(options),
           schedule | (std::uint64_t(dflash2_active &&
                     options.head_nvfp4 && !dflash2_full_head()) << 49) | (std::uint64_t(options.tp.serve) << 48) |
                     (std::uint64_t(options.spec_widths) << 46) | (std::uint64_t(shard_dflash2) << 45) |
@@ -124,6 +119,15 @@ comm::CommOptions transport_options(const RuntimeOptions& options) {
 #endif
 
 }  // namespace
+
+std::uint64_t tp_layout_hash(const RuntimeOptions& options) {
+  const std::uint64_t wire_hash = options.tp.wire == TpWire::Bf16 ? 0x200b : options.tp.wire == TpWire::Bf16Moe ? 0x200c : 0x200f;
+  return wire_hash | (std::uint64_t(options.kv_q4) << 15) |
+         (std::uint64_t(options.max_batch - 1) << 16) |
+         (std::uint64_t(options.dense_pico12) << 32) |
+         (std::uint64_t(options.kv_12) << 33) |
+         (std::uint64_t(options.kv_ring_fp8) << 34);
+}
 
 TpOptions tp_options(std::optional<int> size, std::optional<int> rank, std::string wire) {
   TpOptions options;

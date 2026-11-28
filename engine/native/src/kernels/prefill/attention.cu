@@ -1109,7 +1109,18 @@ void launch_fp8_64(const AttnParams& p, cudaStream_t stream) {
 
 // ---- sliding-visit key rows
 
-template <bool VFp16>
+template <bool Fp8>
+__device__ __forceinline__ uint4 gather_ring8(const uint4* base, size_t i) {
+  if constexpr (!Fp8) return base[i];
+  const uint2 codes = reinterpret_cast<const uint2*>(base)[i];
+  auto pair = [](uint16_t code) {
+    const float2 f = e4m3x2_to_float2(code);
+    return pack_bf16x2(f.x, f.y);
+  };
+  return make_uint4(pair(codes.x), pair(codes.x >> 16), pair(codes.y), pair(codes.y >> 16));
+}
+
+template <bool VFp16, bool Fp8>
 __global__ void ring_gather_kernel(const uint4* __restrict__ k_ring, const uint4* __restrict__ v_ring,
                                    const int64_t* __restrict__ ring_pos, int ring_rows, int pos0, int T,
                                    uint4* __restrict__ k_rows, uint4* __restrict__ v_rows, int* __restrict__ kpos,
@@ -1118,8 +1129,8 @@ __global__ void ring_gather_kernel(const uint4* __restrict__ k_ring, const uint4
   const int i = blockIdx.x;
   const int slot = ring_rows == kRelExtent ? ((pos0 + i) & (kRelExtent - 1)) : i;
   const bool has = slot < ring_rows;
-  k_rows[size_t(i) * kRowVecs + threadIdx.x] = has ? k_ring[size_t(slot) * kRowVecs + threadIdx.x] : make_uint4(0, 0, 0, 0);
-  uint4 v = has ? v_ring[size_t(slot) * kRowVecs + threadIdx.x] : make_uint4(0, 0, 0, 0);
+  k_rows[size_t(i) * kRowVecs + threadIdx.x] = has ? gather_ring8<Fp8>(k_ring, size_t(slot) * kRowVecs + threadIdx.x) : make_uint4(0, 0, 0, 0);
+  uint4 v = has ? gather_ring8<Fp8>(v_ring, size_t(slot) * kRowVecs + threadIdx.x) : make_uint4(0, 0, 0, 0);
   if constexpr (VFp16) v = bf16x8_to_half8(v);
   v_rows[size_t(i) * kRowVecs + threadIdx.x] = v;
   if (threadIdx.x == 0) kpos[i] = has ? int(ring_pos[slot]) : -1;
@@ -1127,14 +1138,25 @@ __global__ void ring_gather_kernel(const uint4* __restrict__ k_ring, const uint4
     kpos[r] = r - kRelExtent < T ? pos0 + r - kRelExtent : -1;
 }
 
+template <bool Fp8>
 __global__ void ring_update_kernel(const uint4* __restrict__ k_rows, const uint4* __restrict__ v_rows, int pos0, int T,
                                    uint4* __restrict__ k_ring, uint4* __restrict__ v_ring, int64_t* __restrict__ ring_pos) {
   const int kRowVecs = blockDim.x;
   const int n = min(T, kRelExtent);
   const int c = T - n + blockIdx.x;  // chunk row
   const int pos = pos0 + c, slot = pos & (kRelExtent - 1);
-  k_ring[size_t(slot) * kRowVecs + threadIdx.x] = k_rows[size_t(kRelExtent + c) * kRowVecs + threadIdx.x];
-  v_ring[size_t(slot) * kRowVecs + threadIdx.x] = v_rows[size_t(kRelExtent + c) * kRowVecs + threadIdx.x];
+  auto store = [&](uint4* ring, const uint4* rows) {
+    const size_t dst = size_t(slot) * kRowVecs + threadIdx.x;
+    const uint4 values = rows[size_t(kRelExtent + c) * kRowVecs + threadIdx.x];
+    if constexpr (Fp8) {
+      auto pair = [](uint32_t v) { return uint32_t(f2e4m3(bf2f(uint16_t(v)))) |
+                                         uint32_t(f2e4m3(bf2f(uint16_t(v >> 16)))) << 8; };
+      reinterpret_cast<uint2*>(ring)[dst] = make_uint2(pair(values.x) | pair(values.y) << 16,
+                                                       pair(values.z) | pair(values.w) << 16);
+    } else ring[dst] = values;
+  };
+  store(k_ring, k_rows);
+  store(v_ring, v_rows);
   if (threadIdx.x == 0) ring_pos[slot] = pos;
 }
 
@@ -1204,21 +1226,25 @@ void attention(const AttnParams& p, cudaStream_t stream) {
   else throw std::invalid_argument("prefill attention: unsupported KV head count");
 }
 
-void ring_gather(const __nv_bfloat16* k_ring, const __nv_bfloat16* v_ring, const int64_t* ring_pos, int pos0, int T,
+void ring_gather(const void* k_ring, const void* v_ring, const int64_t* ring_pos, int pos0, int T,
                  __nv_bfloat16* k_rows, __nv_bfloat16* v_rows, int* kpos, int kpos_rows, cudaStream_t stream,
-                 int hkv, int ring_rows, bool v_fp16) {
-  auto launch_gather = [&]<bool VFp16>() {
-    ring_gather_kernel<VFp16><<<kRelExtent, hkv * D / 8, 0, stream>>>(
+                 int hkv, int ring_rows, bool v_fp16, bool ring_fp8) {
+  auto launch_gather = [&]<bool VFp16, bool Fp8>() {
+    ring_gather_kernel<VFp16, Fp8><<<kRelExtent, hkv * D / 8, 0, stream>>>(
         reinterpret_cast<const uint4*>(k_ring), reinterpret_cast<const uint4*>(v_ring), ring_pos, ring_rows, pos0, T,
         reinterpret_cast<uint4*>(k_rows), reinterpret_cast<uint4*>(v_rows), kpos, kpos_rows);
   };
-  if (v_fp16) launch_gather.template operator()<true>();
-  else launch_gather.template operator()<false>();
+  if (ring_fp8) {
+    if (v_fp16) launch_gather.template operator()<true, true>();
+    else launch_gather.template operator()<false, true>();
+  } else if (v_fp16) launch_gather.template operator()<true, false>();
+  else launch_gather.template operator()<false, false>();
 }
 
-void ring_update(const __nv_bfloat16* k_rows, const __nv_bfloat16* v_rows, int pos0, int T, __nv_bfloat16* k_ring,
-                 __nv_bfloat16* v_ring, int64_t* ring_pos, cudaStream_t stream, int hkv) {
-  ring_update_kernel<<<std::min(T, kRelExtent), hkv * D / 8, 0, stream>>>(
+void ring_update(const __nv_bfloat16* k_rows, const __nv_bfloat16* v_rows, int pos0, int T, void* k_ring,
+                 void* v_ring, int64_t* ring_pos, cudaStream_t stream, int hkv, bool ring_fp8) {
+  auto kernel = ring_fp8 ? ring_update_kernel<true> : ring_update_kernel<false>;
+  kernel<<<std::min(T, kRelExtent), hkv * D / 8, 0, stream>>>(
       reinterpret_cast<const uint4*>(k_rows), reinterpret_cast<const uint4*>(v_rows), pos0, T,
       reinterpret_cast<uint4*>(k_ring), reinterpret_cast<uint4*>(v_ring), ring_pos);
 }

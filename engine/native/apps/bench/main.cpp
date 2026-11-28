@@ -143,7 +143,7 @@ int main(int argc, char** argv) {
   std::string tp_wire;
   bool tp_profile = false, cold_prefill = false;
   bool dense_fp8 = false, dense_pico12 = false, head_nvfp4 = false, cert_head = false;
-  bool kv_fp8 = false, kv_q4 = false, kv_12 = false, spec = false;
+  bool kv_fp8 = false, kv_ring_fp8 = false, kv_q4 = false, kv_12 = false, spec = false;
   bool draft_nvfp4 = false;
   std::string spec_widths = "coarse", loopcd = "off";
   double loopcd_omega = 0.0;
@@ -179,6 +179,7 @@ int main(int argc, char** argv) {
   ap.flag("--cert-head", "Certified TP=1 greedy head (automatic for PICO12, INGINE_CERT_HEAD=0/1 overrides)", &cert_head);
   ap.flag("--head-nvfp4", "Packed NVFP4 unembedding", &head_nvfp4);
   ap.flag("--kv-fp8", "FP8 full-attention KV caches", &kv_fp8);
+  ap.flag("--kv-ring-fp8", "FP8 E4M3 sliding-attention KV rings", &kv_ring_fp8);
   ap.flag("--kv-q4", "Q4_G64 INT4 full-attention KV caches", &kv_q4);
   ap.flag("--kv-12", "Bit-exact KV12 full-attention KV caches", &kv_12);
   ap.flag("--spec", "DSpark speculative decoding", &spec);
@@ -249,6 +250,7 @@ int main(int argc, char** argv) {
     options.head_nvfp4 = head_nvfp4;
     options.cert_head = cert_head;
     options.kv_fp8 = kv_fp8;
+    options.kv_ring_fp8 = kv_ring_fp8;
     options.kv_q4 = kv_q4;
     options.kv_12 = kv_12;
     options.spec = spec;

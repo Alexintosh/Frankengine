@@ -244,7 +244,7 @@ std::vector<float> stepwise(const Weights& w, const Ablation& abl, RuntimeOption
                             int passes = PASSES, std::vector<float>* reference = nullptr,
                             std::vector<std::uint16_t>* taps = nullptr) {
   const auto config = loopcd_config(options);
-  auto st = make_state(kCtx, true, TpLayout{}, false, false, config);
+  auto st = make_state(kCtx, options.kv_fp8, TpLayout{}, options.kv_q4, options.kv_12, config, options.kv_ring_fp8);
   Decoder dec(w, abl, st, false);
   Buffers b = make_buffers(1, TpLayout{}, false, false, false, config.uses_ref_coda());
   DeviceBuffer pos(sizeof(std::int64_t));
@@ -258,10 +258,11 @@ std::vector<float> stepwise(const Weights& w, const Ablation& abl, RuntimeOption
   return read_device(ptr<float>(b.logits), UNPADDED_VOCAB, stream);
 }
 
-void test_paths(const Weights& w, const Ablation& abl, const LoopCdConfig config,
+void test_paths(const Weights& w, const Ablation& abl, const RuntimeOptions& options,
                 std::span<const float> solo, cudaStream_t stream) {
+  const auto config = loopcd_config(options);
   constexpr int length = int(kTokens.size());
-  auto st = make_state(kCtx, true, TpLayout{}, false, false, config);
+  auto st = make_state(kCtx, options.kv_fp8, TpLayout{}, options.kv_q4, options.kv_12, config, options.kv_ring_fp8);
   Prefiller prefill(w, abl, length, stream, nullptr, config);
   auto tokens = upload<std::int32_t>(kTokens);
   DeviceBuffer logits(UNPADDED_VOCAB * sizeof(float));
@@ -278,7 +279,7 @@ void test_paths(const Weights& w, const Ablation& abl, const LoopCdConfig config
   compare_distributions("whole vs chunked", whole, chunked, 0.20, false);
   compare_distributions("whole vs stepwise solo", whole, solo, 0.25, false);
 
-  auto bstate = make_batch_state(2, kCtx, true, TpLayout{}, false, false, config);
+  auto bstate = make_batch_state(2, kCtx, options.kv_fp8, TpLayout{}, options.kv_q4, options.kv_12, config, options.kv_ring_fp8);
   BatchDecoder batch(w, abl, bstate, 2, stream, 4);
   INGINE_CHECK(!config.uses_ref_coda() || !batch.reject_enabled());
   batch.keep_logits(true);
@@ -317,9 +318,15 @@ void test_paths(const Weights& w, const Ablation& abl, const LoopCdConfig config
   const int ring = config.uses_ref_coda() ? NUM_SLIDING_VISITS : 0;
   const State slot = bstate.view(slots[0]);
   INGINE_CHECK(read_device(slot.ring_pos_at(ring) + 2, 1, stream)[0] == 2);
+  const std::size_t row_bytes = slot.k_ring_at(ring).nb[2];
+  auto saved_row = [&](const Tensor& tensor) {
+    return read_device(ptr<std::byte>(tensor) + 2 * row_bytes, row_bytes, stream);
+  };
+  const auto key = saved_row(slot.k_ring_at(ring)), value = saved_row(slot.v_ring_at(ring));
   positions = {WINDOW, WINDOW};
   batch.step(1, 3, proposed, slots.data(), positions.data(), 0.f, 43);
   batch.accept(kept);
+  INGINE_CHECK(saved_row(slot.k_ring_at(ring)) == key && saved_row(slot.v_ring_at(ring)) == value);
   INGINE_CHECK(read_device(slot.ring_pos_at(ring) + 2, 1, stream)[0] == 2);
 }
 
@@ -499,7 +506,7 @@ void test_auto_prefix_cache(const Weights& weights, RuntimeOptions options) {
   INGINE_CHECK(generator->reusable_prefix(1, extended, false) == 0);
 }
 
-int test_real_model() {
+int test_real_model(bool fp8_ring = false) {
   const char* env = std::getenv("INGINE_MODEL_DIR");
   const std::filesystem::path dir = env && *env ? env : INGINE_MODEL_DIR;
   if (!std::filesystem::exists(dir / "config.json")) {
@@ -515,6 +522,20 @@ int test_real_model() {
   options.kv_fp8 = true;
   options.dense_fp8 = false;
   options.head_nvfp4 = true;
+  if (fp8_ring) {
+    options.kv_ring_fp8 = true;
+    for (const auto mode : {LoopCdMode::Off, LoopCdMode::Logits}) {
+      options.loopcd_mode = mode;
+      options.loopcd_omega = 0.3f;
+      // Exercise independent full-cache codecs through prefill, verify, rejection and replay.
+      options.kv_q4 = mode == LoopCdMode::Off;
+      options.kv_fp8 = !options.kv_q4;
+      const auto solo = stepwise(weights, abl, options, stream);
+      test_paths(weights, abl, options, solo, stream);
+    }
+    INGINE_TEST_CUDA(cudaStreamDestroy(stream));
+    return 0;
+  }
   std::vector<std::uint16_t> baseline_taps;
   const auto baseline = stepwise(weights, abl, options, stream, PASSES, nullptr, &baseline_taps);
   const auto one_pass = stepwise(weights, abl, options, stream, 1);
@@ -551,7 +572,7 @@ int test_real_model() {
       } else {
         INGINE_CHECK(solo != baseline);
       }
-      if (ref == 1) test_paths(weights, abl, config, solo, stream);
+      if (ref == 1) test_paths(weights, abl, options, solo, stream);
       if (mode == LoopCdMode::Adaptive && ref == 1) adaptive = std::move(solo);
     }
   }
@@ -568,6 +589,7 @@ int test_real_model() {
 int main(int argc, char** argv) {
   test_options();
   if (skip_without_gpu()) return kSkip;
+  if (argc == 2 && std::string_view(argv[1]) == "--kv-ring-fp8") return test_real_model(true);
   if (argc == 2 && std::string_view(argv[1]) == "--real-model") return test_real_model();
   test_kernels(nullptr);
   return 0;

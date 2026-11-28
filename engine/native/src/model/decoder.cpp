@@ -338,7 +338,7 @@ void Decoder::decode_impl(Buffers& b, const std::int64_t* pos, bool history, cud
         a.v_conv = f32p(layer.v_conv);
         a.k_cache = st.k_ring_at(ri).data;
         a.v_cache = st.v_ring_at(ri).data;
-        a.cache_fp8 = false;
+        a.cache_fp8 = st.kv_ring_fp8;
         a.cache_rows = WINDOW;
         a.kpos = st.ring_pos_at(ri);
         a.window = WINDOW;

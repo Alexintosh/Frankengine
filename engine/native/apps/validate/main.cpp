@@ -65,7 +65,7 @@ struct Args {
   std::string tp_wire;
   bool dense_fp8 = false, dense_pico12 = false, head_nvfp4 = false;
   bool generate = false;
-  bool kv_fp8 = false, kv_q4 = false, kv_12 = false, kv_q4_kld = false;
+  bool kv_fp8 = false, kv_ring_fp8 = false, kv_q4 = false, kv_12 = false, kv_q4_kld = false;
   int kld_tokens = 7700;
   int dflash2_max_ctx = 1536;
   std::string draft_type = "dspark", dflash2_dir;
@@ -89,7 +89,7 @@ void usage() {
       "usage: ingine-validate [--model-dir DIR] [--ablation FILE] [--golden DIR] [--cases SUBSTR] [--generate [--spec] [--generate-tokens N] [--generate-trace FILE]]\n"
       "                       [--max-batch 1..8] [--spec-widths coarse|fine|fine2] [--draft-nvfp4] [--path N [--spec] [--tie-margin X] [--max-gap-rate R]] [--max-kl X] [--max-mean-kl X]\n"
       "                       [--greedy-witness FILE] [--spec-threshold P]\n"
-      "                       [--kv-fp8 | --kv-q4 | --kv-12] [--kv-q4-kld] [--kld-tokens N]\n"
+      "                       [--kv-fp8 | --kv-q4 | --kv-12] [--kv-ring-fp8] [--kv-q4-kld] [--kld-tokens N]\n"
       "                       [--min-top1 F] [--dense-fp8 | --dense-pico12] [--head-nvfp4] [--tp-size N] [--tp-rank N] [--tp-wire bf16|fp32|bf16-moe]\n"
       "--cases takes comma-separated name substrings; --ablation defaults to <golden>/ablation.safetensors, the\n"
       "plain-projection file the goldens of the abliterated model were made with\n");
@@ -430,6 +430,7 @@ bool score_greedy_witness(const Args& args, TpOptions tp) {
     opt.head_nvfp4 = args.head_nvfp4;
     opt.kv_fp8 = kv_fp8 && !args.kv_q4;
     opt.kv_q4 = args.kv_q4;
+    opt.kv_ring_fp8 = args.kv_ring_fp8;
     opt.kv_12 = args.kv_12;
     opt.tp = tp;
     opt.max_ctx = 0;
@@ -522,6 +523,7 @@ int main(int argc, char** argv) {
     else if (k == "--tp-wire") a.tp_wire = val();
     else if (k == "--dense-fp8") a.dense_fp8 = true;
     else if (k == "--dense-pico12") a.dense_pico12 = true;
+    else if (k == "--kv-ring-fp8") a.kv_ring_fp8 = true;
     else if (k == "--kv-fp8") a.kv_fp8 = true;
     else if (k == "--kv-q4") a.kv_q4 = true;
     else if (k == "--kv-12") a.kv_12 = true;
@@ -603,6 +605,7 @@ int main(int argc, char** argv) {
       opt.ablation = key.first ? a.ablation : fs::path();
       opt.kv_fp8 = key.second && !a.kv_q4;
       opt.kv_q4 = a.kv_q4;
+      opt.kv_ring_fp8 = a.kv_ring_fp8;
       opt.kv_12 = a.kv_12;
       opt.dense_fp8 = !a.dense_pico12 && (a.dense_fp8 || manifest.value("dense_fp8", true));
       opt.dense_pico12 = a.dense_pico12;

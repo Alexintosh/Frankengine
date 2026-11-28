@@ -55,14 +55,14 @@ void fp8_dense_gemm(const uint8_t* A_q, const float* a_scale, int lda,
 // row i holds slot (pos0 + i) % 1024 (position order for a filled ring), rows [1024, 1024 + T) the chunk.
 // ring_gather fills rows [0, 1024) and the positions of every row (kpos int32 [kpos_rows], -1 = empty, padding
 // rows -1). attn_prep writes the chunk rows. v_fp16 stores transient value rows as FP16.
-void ring_gather(const __nv_bfloat16* k_ring, const __nv_bfloat16* v_ring, const int64_t* ring_pos, int pos0, int T,
+void ring_gather(const void* k_ring, const void* v_ring, const int64_t* ring_pos, int pos0, int T,
                  __nv_bfloat16* k_rows, __nv_bfloat16* v_rows, int* kpos, int kpos_rows, cudaStream_t stream,
-                 int hkv = kKvHeads, int ring_rows = 1024, bool v_fp16 = false);
+                 int hkv = kKvHeads, int ring_rows = 1024, bool v_fp16 = false, bool ring_fp8 = false);
 
 // model.prefill's ring update: the last min(T, 1024) chunk rows (rows 1024.. of k_rows/v_rows) into their slots
 // (pos % 1024), ring_pos = pos.
-void ring_update(const __nv_bfloat16* k_rows, const __nv_bfloat16* v_rows, int pos0, int T, __nv_bfloat16* k_ring,
-                 __nv_bfloat16* v_ring, int64_t* ring_pos, cudaStream_t stream, int hkv = kKvHeads);
+void ring_update(const __nv_bfloat16* k_rows, const __nv_bfloat16* v_rows, int pos0, int T, void* k_ring,
+                 void* v_ring, int64_t* ring_pos, cudaStream_t stream, int hkv = kKvHeads, bool ring_fp8 = false);
 
 // Per key tile of kAttnKeyTile rows: int4 {min valid position, max valid position, all rows valid, any valid}.
 void key_tile_bounds(const int* kpos, int L, int4* bounds, cudaStream_t stream);
@@ -89,11 +89,12 @@ struct AttnPrepParams {
   void* k_scale_out = nullptr;    // Q4 scales or KV12 overflow
   void* v_scale_out = nullptr;
   // Optional sliding ring destination. Snapshot the incoming ring before launching attn_prep.
-  // Only the last min(T, 1024) rows are published, in BF16.
-  __nv_bfloat16* k_ring = nullptr;
-  __nv_bfloat16* v_ring = nullptr;
+  // Only the last min(T, 1024) rows are published.
+  void* k_ring = nullptr;
+  void* v_ring = nullptr;
   int64_t* ring_pos = nullptr;
   bool v_fp16 = false;  // Convert BF16 values to FP16 for the transient sliding v_out.
+  bool ring_fp8 = false;  // quantize both chunk rows and persistent rings at the same boundary
 };
 // model._qkv per token: q (scale, clip, tau, BF16), rel (scale, clip, tau, BF16), keys/values through the
 // static (sliding) or dynamic (full) conv, BF16, key clip / value RMS norm, stored at the cache precision.

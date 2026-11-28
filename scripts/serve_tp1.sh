@@ -41,8 +41,10 @@ auto_size_vram() {
     kv_format=Q4
     kv_bytes=$((8 * 2 * 8 * (128 / 2 + 2 * 2)))
   fi
-  # Forty sliding visits use BF16 K/V and int64 positions. Convolution state uses FP32.
-  local cache_fixed=$((40 * 1024 * (2 * 1024 * 2 + 8) + 48 * (2 * 1024 + 2 * 2304) * 4))
+  # Forty sliding visits store K/V and int64 positions. Convolution state uses FP32.
+  local ring_bytes=2
+  if [[ "${KV_RING_FP8:-0}" == 1 ]]; then ring_bytes=1; fi
+  local cache_fixed=$((40 * 1024 * (2 * 1024 * ring_bytes + 8) + 48 * (2 * 1024 + 2 * 2304) * 4))
   local solo=$((cache_fixed + MAX_CTX * kv_bytes))
   if [[ "$SPEC" == 1 && "$DRAFT_TYPE" != dflash2 ]]; then
     local draft_ctx=$((MAX_CTX < 65536 ? MAX_CTX : 65536))
@@ -146,6 +148,7 @@ fi
 [[ "$DENSE_PICO12" == "1" ]] && ARGS+=(--dense-pico12)
 [[ "$CERT_HEAD" == "1" ]] && ARGS+=(--cert-head)
 [[ "$KV_FP8" == "1" ]] && ARGS+=(--kv-fp8)
+[[ "${KV_RING_FP8:-0}" == "1" ]] && ARGS+=(--kv-ring-fp8)
 [[ "$KV_Q4" == "1" ]] && ARGS+=(--kv-q4)
 [[ "$HEAD_NVFP4" == "1" ]] && ARGS+=(--head-nvfp4)
 [[ "$DRAFT_NVFP4" == "1" ]] && ARGS+=(--draft-nvfp4)

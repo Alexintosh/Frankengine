@@ -173,7 +173,7 @@ std::vector<float> host(const float* d, std::size_t n, cudaStream_t s) {
 
 template <class T>
 std::vector<T> host_t(const Tensor& t, cudaStream_t s) {
-  std::vector<T> h(std::size_t(t.numel()));
+  std::vector<T> h(t.bytes() / sizeof(T));
   INGINE_TEST_CUDA(cudaMemcpyAsync(h.data(), t.data, h.size() * sizeof(T), cudaMemcpyDeviceToHost, s));
   INGINE_TEST_CUDA(cudaStreamSynchronize(s));
   return h;
@@ -206,7 +206,7 @@ bool report(bool ok, const std::string& what) {
 struct StateCopy {
   std::vector<float> conv_k, conv_v, conv_attn, conv_mlp;
   std::vector<std::int64_t> ring_pos;
-  std::vector<std::uint16_t> k_ring, v_ring;
+  std::vector<std::byte> k_ring, v_ring;
   bool operator==(const StateCopy&) const = default;
 };
 
@@ -214,8 +214,8 @@ StateCopy copy_state(Runtime& rt) {
   const State& st = rt.state();
   const cudaStream_t s = rt.stream();
   return {host_t<float>(st.conv_k, s),         host_t<float>(st.conv_v, s),         host_t<float>(st.conv_attn, s),
-          host_t<float>(st.conv_mlp, s),       host_t<std::int64_t>(st.ring_pos, s), host_t<std::uint16_t>(st.k_ring, s),
-          host_t<std::uint16_t>(st.v_ring, s)};
+          host_t<float>(st.conv_mlp, s),       host_t<std::int64_t>(st.ring_pos, s), host_t<std::byte>(st.k_ring, s),
+          host_t<std::byte>(st.v_ring, s)};
 }
 
 // all m rows of width-m logits (kVocab columns each)
@@ -228,12 +228,13 @@ std::vector<float> logits_rows(Runtime& rt, int m) {
   return all;
 }
 
-bool run(bool kv_fp8) {
+bool run(bool kv_fp8, bool ring_fp8 = false) {
   const std::string tag = kv_fp8 ? " (fp8 kv)" : " (bf16 kv)";
   RuntimeOptions opt;
   opt.max_ctx = 2048;
   opt.spec = true;
   opt.kv_fp8 = kv_fp8;
+  opt.kv_ring_fp8 = ring_fp8;
   cudaStream_t s0;
   INGINE_TEST_CUDA(cudaStreamCreate(&s0));
   Weights w = synthetic_weights(s0);
@@ -431,6 +432,14 @@ bool run(bool kv_fp8) {
     std::snprintf(buf, sizeof buf, "checkpoint round trip restores the state bit for bit (%.0f MB, save %.3f ms, restore %.3f ms)",
                   double(rt.checkpoint_bytes()) / 1e6, save_ms, restore_ms);
     ok &= report(copy_state(rt) == saved_state, buf + tag);
+    if (ring_fp8) {
+      // The checkpoint signature must be validated before touching the live tensors.
+      INGINE_TEST_CUDA(cudaMemsetAsync(ck.p, 0, sizeof(std::uint32_t), s));
+      bool rejected = false;
+      try { rt.restore_checkpoint(ck.p); }
+      catch (const std::invalid_argument&) { rejected = true; }
+      ok &= report(rejected && copy_state(rt) == saved_state, "incompatible checkpoint leaves live rings intact");
+    }
   }
 
   // 8b. conversation parking: A decodes 1100 positions, parks (checkpoint + full rows [0, 1100)); B starts
@@ -853,6 +862,7 @@ int main(int argc, char** argv) {
     std::printf("skip: %.2f GB of GPU memory free, need 1.75\n", double(free) / (1 << 30));
     return ingine::test::kSkip;
   }
+  if (argc == 2 && std::string_view(argv[1]) == "--kv-ring-fp8") return run(false, true) ? 0 : 1;
   if (argc == 2 && std::string_view(argv[1]) == "--batch") return run_batch_slots() ? 0 : 1;
   if (argc == 3 && std::string_view(argv[1]) == "--batch-tp2") return run_tp_batch_slots(argv[2]) ? 0 : 1;
   bool ok = run(false);

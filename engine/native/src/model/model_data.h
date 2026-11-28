@@ -288,8 +288,9 @@ struct State {
   int max_ctx = 0;
   int ring_rows = WINDOW;
   LoopCdConfig loopcd;
+  bool kv_ring_fp8 = false;  // E4M3 sliding rings, independent of the full-attention cache format
   bool kv_fp8 = false, kv_q4 = false, kv_12 = false;
-  Tensor k_ring, v_ring;      // bf16 [40, 1024, local KV heads, 128] (sliding visits, RING_INDEX)
+  Tensor k_ring, v_ring;      // BF16 or E4M3 [40, 1024, local KV heads, 128] (sliding visits, RING_INDEX)
   Tensor ring_pos;            // int64 [40, 1024], absolute position per slot, -1 = empty
   Tensor k_full, v_full;      // [full visits, max_ctx, local KV heads, head elements]
   Tensor k_full_scale, v_full_scale;  // FP16 Q4 scales or U8 KV12 overflow, same leading dimensions

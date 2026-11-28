@@ -83,6 +83,8 @@ class BatchDFlash2 {
   Drafts propose(int n, const std::int32_t* slots, const std::int32_t* anchors, const std::int64_t* pos,
                  const std::int32_t* max_drafts = nullptr, const float* temps = nullptr, std::uint64_t seed = 0);
 
+  // Read-only device view [layer, position % WINDOW, channel] for byte-level cache comparisons.
+  std::span<const std::byte> slot_ring(int slot, bool keys) const;
   int slots() const;
   int max_seqs() const;
   std::size_t device_bytes() const;

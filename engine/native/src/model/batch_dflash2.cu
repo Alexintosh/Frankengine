@@ -14,6 +14,7 @@
 #include "kernels/draft/dflash2_selector.h"
 #include "kernels/draft/gemm.h"
 #include "kernels/draft/shortlist.h"
+#include "kernels/prefill/prefill.h"
 
 #include <cuda_fp8.h>
 #include <math_constants.h>
@@ -39,6 +40,7 @@ namespace {
 
 using Bf = __nv_bfloat16;
 namespace head = kernels::head;
+namespace pk = kernels::prefill;
 namespace kbd = kernels::bdraft;
 
 constexpr int H = 2304, I = 6912, Q = 4096, KV = 1024, W = BatchDFlash2::WINDOW;
@@ -48,6 +50,14 @@ constexpr int Threads = 128;
 constexpr int Block = BatchDFlash2::BLOCK, Proposals = BatchDFlash2::GAMMA;
 constexpr int Rank = 256, Vocabulary = 201024;
 constexpr int NumLayers = 5;
+constexpr int CommitColumns = NumLayers * 2 * KV;
+constexpr int CommitTile = 256;
+static_assert(std::size_t(CommitTile) * CommitColumns * sizeof(Bf) <= 8 * 1024 * 1024);
+
+bool enabled(const char* name, bool fallback) {
+  const char* env = std::getenv(name);
+  return env && *env ? std::strcmp(env, "1") == 0 : fallback;
+}
 
 constexpr int GqaTile = 32;
 constexpr int GqaRows = Block * QPerKV;  // 8 * 4 = 32
@@ -89,6 +99,7 @@ __device__ __forceinline__ float rms_sum_squares(const Bf* values, int width, in
   return sum;
 }
 
+template <bool Cached = false>
 __device__ __forceinline__ void rmsnorm_row(const Bf* x, const Bf* weight, int width, Bf* out,
                                            float* sums, uint4* row_cache) {
   const int lane = threadIdx.x;
@@ -97,7 +108,8 @@ __device__ __forceinline__ void rmsnorm_row(const Bf* x, const Bf* weight, int w
   // Keep the scalar kernel's per-thread summation order and reduction tree.
   if (vectorized) {
     const auto* input = reinterpret_cast<const uint4*>(x);
-    for (int i = lane; i < width / 8; i += Threads) row_cache[i] = input[i];
+    if constexpr (!Cached)
+      for (int i = lane; i < width / 8; i += Threads) row_cache[i] = input[i];
     __syncthreads();
     sums[lane] = rms_sum_squares(reinterpret_cast<const Bf*>(row_cache), width, lane);
   } else {
@@ -146,21 +158,12 @@ __global__ void final_norm_compact(const Bf* __restrict__ x, const Bf* __restric
 // Commit scatter: kv [rows, 2*KV] (k | v) -> ring_k, ring_v at [slot, layer, pos % W, KV].
 // Applies k_norm + RoPE to K, copies V; stores as FP8 E4M3 or BF16.
 template <bool KV_FP8>
-__global__ void commit_store_kernel(const Bf* __restrict__ kv, const Bf* __restrict__ knorm,
-                                    const std::int32_t* __restrict__ row_slot,
-                                    const std::int32_t* __restrict__ row_pos, int layer,
-                                    void* __restrict__ k_rings, void* __restrict__ v_rings) {
+__device__ __forceinline__ void commit_store_head(const Bf* k_in, const Bf* knorm, int slot, int pos,
+                                                 int layer, int head_idx, void* k_rings, void* v_rings) {
   __shared__ float sums[Threads];
-  const int row = blockIdx.x / KVHeads;
-  const int head_idx = blockIdx.x % KVHeads;
-  const int lane = threadIdx.x;  // 0..127 == D
-  const int slot = row_slot[row];
-  const int pos = row_pos[row];
+  const int lane = threadIdx.x;
   const int ring_row = pos % W;
-
-  const Bf* k_in = kv + std::size_t(row) * (2 * KV) + head_idx * D;
-  const Bf* v_in = kv + std::size_t(row) * (2 * KV) + KV + head_idx * D;
-
+  const Bf* v_in = k_in + KV;
   const float kv_val = __bfloat162float(k_in[lane]);
   sums[lane] = kv_val * kv_val;
   __syncthreads();
@@ -188,6 +191,24 @@ __global__ void commit_store_kernel(const Bf* __restrict__ kv, const Bf* __restr
   }
 }
 
+template <bool Fp8>
+__global__ void commit_store_kernel(const Bf* kv, const Bf* knorm, const int* slots, const int* pos, int layer,
+                                    void* k_rings, void* v_rings) {
+  const int row = blockIdx.x / KVHeads, head = blockIdx.x % KVHeads;
+  commit_store_head<Fp8>(kv + std::size_t(row) * 2 * KV + head * D, knorm, slots[row], pos[row],
+                         layer, head, k_rings, v_rings);
+}
+
+struct CommitNorms { const Bf* weight[NumLayers]; };
+
+template <bool Fp8>
+__global__ void commit_store_all_layers_kernel(const Bf* kv, CommitNorms norms, const int* slots, const int* pos,
+                                               void* k_rings, void* v_rings) {
+  const int row = blockIdx.x / KVHeads, head = blockIdx.x % KVHeads, layer = blockIdx.y;
+  commit_store_head<Fp8>(kv + std::size_t(row) * CommitColumns + layer * 2 * KV + head * D, norms.weight[layer],
+                         slots[row], pos[row], layer, head, k_rings, v_rings);
+}
+
 // Build [n * 8] int64 token ids for kernels::dense::embed: [anchor_b, mask*7] per sequence b.
 __global__ void build_block_ids(const std::int32_t* __restrict__ anchors, std::int64_t* __restrict__ ids) {
   const int seq = blockIdx.x;
@@ -208,11 +229,7 @@ __global__ void f32_to_bf16(const float* __restrict__ x, Bf* __restrict__ out, i
 }
 
 // Batched 2-tap dynamic conv: resets shifted to 0 at every block boundary (row % 8 == 0).
-__global__ void batch_convolution(const Bf* __restrict__ x, const Bf* __restrict__ coeff,
-                                  const Bf* __restrict__ base, int part, Bf* __restrict__ out, bool residual) {
-  const int col = blockIdx.x * blockDim.x + threadIdx.x;
-  const int row = blockIdx.y;
-  if (col >= H) return;
+__device__ __forceinline__ Bf conv_value(const Bf* x, const Bf* coeff, const Bf* base, int part, int row, int col) {
   const int row_in_block = row % Block;
   coeff += std::size_t(row) * Coefficients + part * 2 * Groups + col / Group;
   base += part * 2 * H + col;
@@ -220,8 +237,40 @@ __global__ void batch_convolution(const Bf* __restrict__ x, const Bf* __restrict
   const Bf a = __hadd(base[0], coeff[0]);
   const Bf b = __hadd(base[H], coeff[Groups]);
   const Bf shifted = row_in_block ? x[index - H] : __float2bfloat16(0.f);
-  const Bf value = __hadd_rn(__hmul_rn(a, x[index]), __hmul_rn(b, shifted));
+  return __hadd_rn(__hmul_rn(a, x[index]), __hmul_rn(b, shifted));
+}
+
+__global__ void batch_convolution(const Bf* __restrict__ x, const Bf* __restrict__ coeff,
+                                  const Bf* __restrict__ base, int part, Bf* __restrict__ out, bool residual) {
+  const int col = blockIdx.x * blockDim.x + threadIdx.x;
+  const int row = blockIdx.y;
+  if (col >= H) return;
+  const std::size_t index = std::size_t(row) * H + col;
+  const Bf value = conv_value(x, coeff, base, part, row, col);
   out[index] = residual ? __hadd(out[index], value) : value;
+}
+
+// One CTA owns the residual and normalization of a row. The last MLP writes compact head rows.
+template <bool Compact>
+__global__ void residual_conv_norm(const Bf* projection, const Bf* coeff, const Bf* base, Bf* residual,
+                                   const Bf* weight, Bf* output, const int* offsets, const int* counts) {
+  __shared__ float sums[Threads];
+  extern __shared__ uint4 cache[];
+  const int row = blockIdx.x;
+  int dst = row;
+  if constexpr (Compact) {
+    const int edge = row % Block - 1;
+    if (edge < 0 || edge >= counts[row / Block]) return;
+    dst = offsets[row / Block] + edge;
+  }
+  Bf* values = reinterpret_cast<Bf*>(cache);
+  for (int c = threadIdx.x; c < H; c += Threads) {
+    const auto index = std::size_t(row) * H + c;
+    const Bf value = __hadd(residual[index], conv_value(projection, coeff, base, 1, row, c));
+    values[c] = value;
+    if constexpr (!Compact) residual[index] = value;
+  }
+  rmsnorm_row<true>(values, weight, H, output + std::size_t(dst) * H, sums, cache);
 }
 
 // QKV split + Q/K RMSNorm + RoPE for all n * 8 block rows.
@@ -734,10 +783,22 @@ struct LinearW {
   int rows = 0, cols = 0;
 };
 
+struct RowFp8 {
+  std::uint8_t* codes = nullptr;
+  float* scales = nullptr;
+};
+
+struct ConvProjection {
+  const Bf* bf16 = nullptr;
+  RowFp8 fp8;
+};
+
 struct LayerW {
   const Bf *pre = nullptr, *post = nullptr, *qnorm = nullptr, *knorm = nullptr;
-  const Bf *attn_conv_base = nullptr, *attn_conv_proj = nullptr;
-  const Bf *mlp_conv_base = nullptr, *mlp_conv_proj = nullptr;
+  const Bf* attn_conv_base = nullptr;
+  ConvProjection attn_conv_proj;
+  const Bf* mlp_conv_base = nullptr;
+  ConvProjection mlp_conv_proj;
   const Bf* kv_commit = nullptr;  // [2 * KV, H] BF16 for commit
   LinearW qkv, o, gate_up, down;
 };
@@ -797,7 +858,7 @@ struct BatchDFlash2Head::Impl {
   }
 
   Impl(TpRuntime& tp_in, head::Nvfp4Matrix m, int max_s, cudaStream_t s)
-      : tp(tp_in), draft_head(m, s), max_seqs(max_s), stream(s) {
+      : tp(tp_in), draft_head(m, s, true, std::getenv("INGINE_BATCH_DFLASH2_SHORTLIST")), max_seqs(max_s), stream(s) {
     if (!m.codes || !m.scales || m.rows < 16)
       throw std::invalid_argument("BatchDFlash2Head requires --head-nvfp4");
     const int mh_max = max_seqs * GAMMA;
@@ -862,6 +923,10 @@ struct BatchDFlash2::Impl {
   int slots, max_seqs;
   Precision precision;
   bool kv_fp8;
+  const bool fused_ops = enabled("INGINE_BATCH_DFLASH2_FUSED_OPS", true);
+  // Activation quantization can change committed ring bytes relative to the BF16 reference.
+  const bool fused_commit = enabled("INGINE_BATCH_DFLASH2_FUSED_COMMIT", false);
+  const bool fp8_conv = enabled("INGINE_BATCH_DFLASH2_FP8_CONV_PROJ", false);
   bool cumulative = false;
 
   std::vector<DeviceBuffer> storage;
@@ -887,6 +952,8 @@ struct BatchDFlash2::Impl {
   void* v_rings = nullptr;
   std::vector<int> valid_begin, valid_end;
 
+  RowFp8 commit_weights, activation;
+  CommitNorms commit_norms{};
   // Commit scratch
   Bf *ctx = nullptr, *commit_kv = nullptr;
   std::int32_t *d_commit_slot = nullptr, *d_commit_pos = nullptr;
@@ -923,6 +990,21 @@ struct BatchDFlash2::Impl {
     storage.emplace_back(n * sizeof(T));
     bytes += storage.back().bytes;
     return static_cast<T*>(storage.back().p);
+  }
+
+  RowFp8 alloc_fp8(int rows) {
+    return {alloc<std::uint8_t>(std::size_t(rows) * H), alloc<float>(rows)};
+  }
+
+  void run_fp8(const Bf* input, int rows, RowFp8 weights, int columns, Bf* out) {
+    pk::quantize_fp8_rows(input, H, rows, H, activation.codes, activation.scales, s);
+    pk::fp8_dense_gemm(activation.codes, activation.scales, H, weights.codes, weights.scales, H, out,
+                       columns, false, rows, columns, H, s);
+  }
+
+  void run_conv_projection(int rows, const ConvProjection& w) {
+    if (fp8_conv) run_fp8(normed, rows, w.fp8, Coefficients, coeff);
+    else gemm.run(normed, rows, w.bf16, Coefficients, H, coeff, s);
   }
 
   LinearW make_linear(const Bf* src_bf16, int rows, int cols) {
@@ -986,7 +1068,10 @@ struct BatchDFlash2::Impl {
       }
       if (target_head.v_begin != 0 || target_head.rows < 16 || target_head.rows > Vocabulary)
         throw std::invalid_argument("BatchDFlash2 TP=1 requires the complete NVFP4 target head");
-      draft_head = kernels::draft::DFlash2DraftHead(target_head, s, target_head.rows == Vocabulary);
+      // A padded override can include unused checkpoint rows after the tokenizer vocabulary.
+      target_head.rows = std::min(target_head.rows, UNPADDED_VOCAB);
+      draft_head = kernels::draft::DFlash2DraftHead(target_head, s, target_head.rows == UNPADDED_VOCAB,
+                                                  std::getenv("INGINE_BATCH_DFLASH2_SHORTLIST"));
     }
     if (precision == Precision::MXFP8) mx_gemm = std::make_unique<kbd::MxGemm>();
 
@@ -1011,6 +1096,19 @@ struct BatchDFlash2::Impl {
       return static_cast<const Bf*>(dst);
     };
 
+    auto load_conv_projection = [&](const std::string& name) {
+      ConvProjection w;
+      if (fp8_conv) {
+        DeviceBuffer tmp;
+        const Bf* src = upload_tmp(name, {Coefficients, H}, tmp);
+        w.fp8 = alloc_fp8(Coefficients);
+        kernels::dense::fp8_rows(src, Coefficients, H, w.fp8.codes, w.fp8.scales, s);
+        CUDA_CHECK(cudaStreamSynchronize(s));
+      } else w.bf16 = load_perm(name, {Coefficients, H});
+      return w;
+    };
+
+    if (fused_commit) commit_weights = alloc_fp8(CommitColumns);
     fc_bf16 = load_perm("fc.weight", {H, 4 * H});
     hidden_norm = load_perm("hidden_norm.weight", {H});
     final_norm = load_perm("norm.weight", {H});
@@ -1026,9 +1124,9 @@ struct BatchDFlash2::Impl {
       l.qnorm = load_perm(p + "self_attn.q_norm.weight", {D});
       l.knorm = load_perm(p + "self_attn.k_norm.weight", {D});
       l.attn_conv_base = load_perm(p + "attention_conv.base_kernel", {2, 2, H});
-      l.attn_conv_proj = load_perm(p + "attention_conv.kernel_projection.weight", {Coefficients, H});
+      l.attn_conv_proj = load_conv_projection(p + "attention_conv.kernel_projection.weight");
       l.mlp_conv_base = load_perm(p + "mlp_conv.base_kernel", {2, 2, H});
-      l.mlp_conv_proj = load_perm(p + "mlp_conv.kernel_projection.weight", {Coefficients, H});
+      l.mlp_conv_proj = load_conv_projection(p + "mlp_conv.kernel_projection.weight");
 
       // Fused QKV [6144, H] and KV commit [2048, H]
       {
@@ -1045,13 +1143,21 @@ struct BatchDFlash2::Impl {
                                    cudaMemcpyDeviceToDevice, s));
         l.qkv = make_linear(qp, Q + 2 * KV, H);
 
-        // Commit K/V uses FP8-row quantized & dequantized mirror, matching solo DFlash2 commit!
-        DeviceBuffer q8(std::size_t(2 * KV) * H), sc(std::size_t(2 * KV) * sizeof(float));
-        kernels::dense::fp8_rows(qp + std::size_t(Q) * H, 2 * KV, H, q8.p, static_cast<float*>(sc.p), s);
-        Bf* kv_c = alloc<Bf>(std::size_t(2 * KV) * H);
-        kernels::dense::dequant_rows(q8.p, static_cast<const float*>(sc.p), 2 * KV, H, kv_c, s);
-        CUDA_CHECK(cudaStreamSynchronize(s));
-        l.kv_commit = kv_c;
+        const Bf* kv_src = qp + std::size_t(Q) * H;
+        commit_norms.weight[i] = l.knorm;
+        if (fused_commit) {
+          const int first = i * 2 * KV;
+          kernels::dense::fp8_rows(kv_src, 2 * KV, H, commit_weights.codes + std::size_t(first) * H,
+                                   commit_weights.scales + first, s);
+          CUDA_CHECK(cudaStreamSynchronize(s));
+        } else {
+          DeviceBuffer q8(std::size_t(2 * KV) * H), sc(std::size_t(2 * KV) * sizeof(float));
+          kernels::dense::fp8_rows(kv_src, 2 * KV, H, q8.p, static_cast<float*>(sc.p), s);
+          Bf* kv_c = alloc<Bf>(std::size_t(2 * KV) * H);
+          kernels::dense::dequant_rows(q8.p, static_cast<const float*>(sc.p), 2 * KV, H, kv_c, s);
+          CUDA_CHECK(cudaStreamSynchronize(s));
+          l.kv_commit = kv_c;
+        }
       }
       {
         DeviceBuffer fo;
@@ -1086,7 +1192,9 @@ struct BatchDFlash2::Impl {
 
     // Commit scratch
     ctx = alloc<Bf>(std::size_t(COMMIT_PIECE) * H);
-    commit_kv = alloc<Bf>(std::size_t(COMMIT_PIECE) * 2 * KV);
+    commit_kv = alloc<Bf>(fused_commit ? CommitTile * CommitColumns : COMMIT_PIECE * 2 * KV);
+    if (fused_commit || fp8_conv)
+      activation = alloc_fp8(std::max(fused_commit ? CommitTile : 0, fp8_conv ? max_seqs * Block : 0));
     d_commit_slot = alloc<std::int32_t>(COMMIT_PIECE);
     d_commit_pos = alloc<std::int32_t>(COMMIT_PIECE);
     pin_commit_slot = MappedHostBuffer(std::size_t(COMMIT_PIECE) * sizeof(std::int32_t));
@@ -1102,8 +1210,10 @@ struct BatchDFlash2::Impl {
     pin_temps = MappedHostBuffer(std::size_t(max_seqs) * sizeof(float));
     d_seed_ = alloc<std::uint64_t>(1);
     pin_seed_ = MappedHostBuffer(sizeof(std::uint64_t));
-    ids = alloc<std::int64_t>(M);
-    embed_f32 = alloc<float>(std::size_t(M) * H);
+    if (!fused_ops) {
+      ids = alloc<std::int64_t>(M);
+      embed_f32 = alloc<float>(std::size_t(M) * H);
+    }
     x = alloc<Bf>(std::size_t(M) * H);
     normed = alloc<Bf>(std::size_t(M) * H);
     convolved = alloc<Bf>(std::size_t(M) * H);
@@ -1162,6 +1272,12 @@ struct BatchDFlash2::Impl {
     valid_end[std::size_t(slot)] = 0;
   }
 
+  std::span<std::byte> slot_ring(int slot, bool keys) const {
+    if (slot < 0 || slot >= slots) throw std::out_of_range("BatchDFlash2 ring slot");
+    const std::size_t bytes = std::size_t(NumLayers) * W * KV * (kv_fp8 ? 1 : sizeof(Bf));
+    return {static_cast<std::byte*>(keys ? k_rings : v_rings) + slot * bytes, bytes};
+  }
+
   void clone_slot(int src_slot, int dst_slot, int len) {
     if (src_slot < 0 || src_slot >= slots || dst_slot < 0 || dst_slot >= slots || len < 0)
       throw std::invalid_argument("BatchDFlash2::clone_slot: invalid args");
@@ -1178,25 +1294,14 @@ struct BatchDFlash2::Impl {
       valid_end[std::size_t(dst_slot)] = 0;
       return;
     }
-    const std::size_t es = kv_fp8 ? 1 : 2;
-    const std::size_t layer_bytes = std::size_t(W) * KV * es;
-    const std::size_t slot_bytes = std::size_t(NumLayers) * layer_bytes;
-    auto* kb = static_cast<std::byte*>(k_rings);
-    auto* vb = static_cast<std::byte*>(v_rings);
-    if (src_end >= W || src_begin > 0) {
-      // Ring may have wrapped or start at non-zero offset: copy all 5 layers in two contiguous D2D copies.
-      CUDA_CHECK(cudaMemcpyAsync(kb + std::size_t(dst_slot) * slot_bytes, kb + std::size_t(src_slot) * slot_bytes,
-                                 slot_bytes, cudaMemcpyDeviceToDevice, s));
-      CUDA_CHECK(cudaMemcpyAsync(vb + std::size_t(dst_slot) * slot_bytes, vb + std::size_t(src_slot) * slot_bytes,
-                                 slot_bytes, cudaMemcpyDeviceToDevice, s));
-    } else {
-      // Unwrapped prefix [0, dst_end): copy only valid rows per layer.
-      const std::size_t copy_bytes = std::size_t(dst_end) * KV * es;
-      for (int l = 0; l < NumLayers; ++l) {
-        const std::size_t src_off = std::size_t(src_slot) * slot_bytes + std::size_t(l) * layer_bytes;
-        const std::size_t dst_off = std::size_t(dst_slot) * slot_bytes + std::size_t(l) * layer_bytes;
-        CUDA_CHECK(cudaMemcpyAsync(kb + dst_off, kb + src_off, copy_bytes, cudaMemcpyDeviceToDevice, s));
-        CUDA_CHECK(cudaMemcpyAsync(vb + dst_off, vb + src_off, copy_bytes, cudaMemcpyDeviceToDevice, s));
+    for (bool keys : {true, false}) {
+      const auto src = slot_ring(src_slot, keys), dst = slot_ring(dst_slot, keys);
+      const std::size_t stride = src.size() / NumLayers;
+      if (src_end >= W || src_begin > 0) {
+        CUDA_CHECK(cudaMemcpyAsync(dst.data(), src.data(), src.size(), cudaMemcpyDeviceToDevice, s));
+      } else {
+        const std::size_t bytes = dst_end * (stride / W);
+        CUDA_CHECK(cudaMemcpy2DAsync(dst.data(), stride, src.data(), stride, bytes, NumLayers, cudaMemcpyDeviceToDevice, s));
       }
     }
     valid_begin[std::size_t(dst_slot)] = src_begin;
@@ -1267,6 +1372,16 @@ struct BatchDFlash2::Impl {
 
       gemm.run(taps + std::size_t(r0) * 4 * H, rows, fc_bf16, H, 4 * H, ctx, s);
       rmsnorm_rows<<<rows, Threads, H * sizeof(Bf), s>>>(ctx, hidden_norm, H, ctx);
+      if (fused_commit) {
+        for (int offset = 0; offset < rows; offset += CommitTile) {
+          const int tile = std::min(CommitTile, rows - offset);
+          run_fp8(ctx + std::size_t(offset) * H, tile, commit_weights, CommitColumns, commit_kv);
+          const auto scatter = kv_fp8 ? commit_store_all_layers_kernel<true> : commit_store_all_layers_kernel<false>;
+          scatter<<<dim3(tile * KVHeads, NumLayers), Threads, 0, s>>>(
+              commit_kv, commit_norms, d_commit_slot + offset, d_commit_pos + offset, k_rings, v_rings);
+        }
+        continue;
+      }
       for (int l = 0; l < NumLayers; ++l) {
         gemm.run(ctx, rows, layers[l].kv_commit, 2 * KV, H, commit_kv, s);
         if (kv_fp8) {
@@ -1379,9 +1494,13 @@ struct BatchDFlash2::Impl {
 
     if (profile) profile->propose.begin(s, "backbone");
     // 1. Embeddings: bit-exact with solo DFlash2 via kernels::dense::embed
-    build_block_ids<<<n, Block, 0, s>>>(d_anchors, ids);
-    kernels::dense::embed(ids, M, embed, embed_norm, embed_f32, false, s);
-    f32_to_bf16<<<(M * H + 4 * Threads - 1) / (4 * Threads), Threads, 0, s>>>(embed_f32, x, M * H);
+    if (fused_ops) {
+      kernels::dense::batch_embed_block(d_anchors, n, MASK_TOKEN, embed, embed_norm, x, s);
+    } else {
+      build_block_ids<<<n, Block, 0, s>>>(d_anchors, ids);
+      kernels::dense::embed(ids, M, embed, embed_norm, embed_f32, false, s);
+      f32_to_bf16<<<(M * H + 4 * Threads - 1) / (4 * Threads), Threads, 0, s>>>(embed_f32, x, M * H);
+    }
 
     // 2. Five DFlash2 layers batched across all M = n * 8 rows
     const dim3 conv_grid((H + Threads - 1) / Threads, M);
@@ -1389,8 +1508,8 @@ struct BatchDFlash2::Impl {
       const LayerW& L = layers[l];
 
       // Pre-norm + attention conv (part 0)
-      rmsnorm_rows<<<M, Threads, H * sizeof(Bf), s>>>(x, L.pre, H, normed);
-      gemm.run(normed, M, L.attn_conv_proj, Coefficients, H, coeff, s);
+      if (!fused_ops || l == 0) rmsnorm_rows<<<M, Threads, H * sizeof(Bf), s>>>(x, L.pre, H, normed);
+      run_conv_projection(M, L.attn_conv_proj);
       batch_convolution<<<conv_grid, Threads, 0, s>>>(normed, coeff, L.attn_conv_base, 0, convolved, false);
 
       // Fused QKV projection + Q/K norm + RoPE
@@ -1416,21 +1535,34 @@ struct BatchDFlash2::Impl {
       if (profile) profile->propose.mark(s, "backbone");
       // O projection + attention conv residual (part 1)
       run_linear(attn_out, M, L.o, mx_act_q, projection);
-      batch_convolution<<<conv_grid, Threads, 0, s>>>(projection, coeff, L.attn_conv_base, 1, x, true);
+      if (fused_ops) {
+        residual_conv_norm<false><<<M, Threads, H * sizeof(Bf), s>>>(
+            projection, coeff, L.attn_conv_base, x, L.post, normed, nullptr, nullptr);
+      } else {
+        batch_convolution<<<conv_grid, Threads, 0, s>>>(projection, coeff, L.attn_conv_base, 1, x, true);
+        rmsnorm_rows<<<M, Threads, H * sizeof(Bf), s>>>(x, L.post, H, normed);
+      }
 
       // Post-norm + MLP conv (part 0) + fused gate_up + SwiGLU + down + MLP conv residual (part 1)
-      rmsnorm_rows<<<M, Threads, H * sizeof(Bf), s>>>(x, L.post, H, normed);
-      gemm.run(normed, M, L.mlp_conv_proj, Coefficients, H, coeff, s);
+      run_conv_projection(M, L.mlp_conv_proj);
       batch_convolution<<<conv_grid, Threads, 0, s>>>(normed, coeff, L.mlp_conv_base, 0, convolved, false);
 
       run_linear(convolved, M, L.gate_up, mx_act_h, gate_up_buf);
       batch_swiglu<<<(M * I + 8 * Threads - 1) / (8 * Threads), Threads, 0, s>>>(gate_up_buf, act_buf, M * I);
       run_linear(act_buf, M, L.down, mx_act_i, projection);
-      batch_convolution<<<conv_grid, Threads, 0, s>>>(projection, coeff, L.mlp_conv_base, 1, x, true);
+      if (!fused_ops) {
+        batch_convolution<<<conv_grid, Threads, 0, s>>>(projection, coeff, L.mlp_conv_base, 1, x, true);
+      } else if (l + 1 < NumLayers) {
+        residual_conv_norm<false><<<M, Threads, H * sizeof(Bf), s>>>(
+            projection, coeff, L.mlp_conv_base, x, layers[l + 1].pre, normed, nullptr, nullptr);
+      } else {
+        residual_conv_norm<true><<<M, Threads, H * sizeof(Bf), s>>>(
+            projection, coeff, L.mlp_conv_base, x, final_norm, hidden_props, d_prop_off, d_prop_cnt);
+      }
     }
 
     // 3. Final norm + compact proposal rows into hidden_props [total_rows, H]
-    final_norm_compact<<<total_rows, Threads, H * sizeof(Bf), s>>>(x, final_norm, d_row_map, hidden_props);
+    if (!fused_ops) final_norm_compact<<<total_rows, Threads, H * sizeof(Bf), s>>>(x, final_norm, d_row_map, hidden_props);
 
     if (profile) profile->propose.mark(s, "head");
     // 4. Target NVFP4 head + top-16 (TP=1 or TP=2 sharded)
@@ -1477,6 +1609,10 @@ BatchDFlash2::Drafts BatchDFlash2::propose(int n, const std::int32_t* slots, con
                                          const float* temps, std::uint64_t seed) {
   return impl_->propose(n, slots, anchors, pos, max_drafts, temps, seed);
 }
+std::span<const std::byte> BatchDFlash2::slot_ring(int slot, bool keys) const {
+  return impl_->slot_ring(slot, keys);
+}
+
 int BatchDFlash2::slots() const { return impl_->slots; }
 int BatchDFlash2::max_seqs() const { return impl_->max_seqs; }
 std::size_t BatchDFlash2::device_bytes() const {

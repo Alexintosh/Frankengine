@@ -381,6 +381,7 @@ static std::unique_ptr<TpRuntime> make_batch_tp(const BatchEngineOptions& o) {
   ro.dense_fp8 = o.dense_fp8;
   ro.dense_pico12 = o.dense_pico12;
   ro.kv_fp8 = o.kv_fp8;
+  ro.kv_ring_fp8 = o.kv_ring_fp8;
   ro.kv_q4 = o.kv_q4;
   ro.kv_12 = o.kv_12;
   ro.head_nvfp4 = o.head_nvfp4;
@@ -401,7 +402,7 @@ BatchEngine::BatchEngine(const BatchEngineOptions& o)
       w_(load_weights(o.model_dir, o.dense_fp8, stream_.s, o.head_nvfp4,
                       tp_ ? tp_->layout : TpLayout{}, o.dense_pico12)),
       abl_(load_ablation(o.ablation)),
-      st_(make_batch_state(o.slots, o.ctx, o.kv_fp8, tp_ ? tp_->layout : TpLayout{}, o.kv_q4, o.kv_12)),
+      st_(make_batch_state(o.slots, o.ctx, o.kv_fp8, tp_ ? tp_->layout : TpLayout{}, o.kv_q4, o.kv_12, {}, o.kv_ring_fp8)),
       pf_(std::make_unique<Prefiller>(w_, abl_, o.prefill_chunk, stream_.s, tp_.get())),
       batch_head_(w_.unembed.fp8() && !w_.unembed_nvfp4.codes
                       ? load_head(o.model_dir, false, false, stream_.s, batch_head_storage_, tp_ ? tp_->layout : TpLayout{}).dense

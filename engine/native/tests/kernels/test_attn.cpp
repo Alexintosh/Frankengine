@@ -100,7 +100,7 @@ struct Case {
   std::vector<int64_t> kpos;  // sliding: ring positions before the call
 };
 
-bool run(Rng& rng, const Case& cs) {
+bool run(Rng& rng, const Case& cs, bool ragged = false) {
   const int M = cs.M, p0 = cs.p0;
   const bool full = cs.full, fp8 = cs.fp8;
   const int R = full ? 8664 : 8600, rows = full ? CAP : WIN;
@@ -127,7 +127,10 @@ bool run(Rng& rng, const Case& cs) {
   std::vector<int64_t> kpos = cs.kpos;
   if (full) kpos.assign(1, 0);
   DeviceArray<int64_t> dkpos(kpos), dpos(std::vector<int64_t>{p0});
-  DeviceArray<uint8_t> ws(attn::workspace_bytes(8));
+  DeviceArray<uint8_t> ws(ragged ? attn::workspace_bytes_batched(8, 1) : attn::workspace_bytes(8));
+  DeviceArray<int> row_offsets(std::vector<int>{0, M});
+  std::optional<DeviceArray<uint8_t>> guard_k, guard_v;
+  constexpr int guard = 256;
   DeviceArray<__nv_bfloat16> out(size_t(M) * HQ * D);
   attn::DecodeArgs a;
   a.proj = dproj.get();
@@ -150,6 +153,21 @@ bool run(Rng& rng, const Case& cs) {
   a.workspace = ws.get();
   a.workspace_size = ws.count;
   a.out = out.get();
+  if (ragged) {
+    // Run the ragged verifier with BF16-staged fresh rows and sentinel bytes on both sides.
+    a.conv_write = false;
+    a.M = 8;
+    a.rows = row_offsets.get();
+    auto guarded = [&](const DeviceArray<uint8_t>& data, std::optional<DeviceArray<uint8_t>>& buffer) {
+      const auto initial = data.download();
+      std::vector<uint8_t> bytes(initial.size() + 2 * guard, 0x45);
+      std::copy(initial.begin(), initial.end(), bytes.begin() + guard);
+      buffer.emplace(bytes);
+      return buffer->get() + guard;
+    };
+    a.k_cache = guarded(*cache.dk, guard_k);
+    a.v_cache = guarded(*cache.dv, guard_v);
+  }
   attn::attn_decode(a, g_stream);
   INGINE_TEST_CUDA(cudaStreamSynchronize(g_stream));
   const std::vector<__nv_bfloat16> out_first = out.download();
@@ -260,6 +278,23 @@ bool run(Rng& rng, const Case& cs) {
   const std::string n = cs.name;
   bool ok = Check{(n + " out").c_str(), 1.0 / 128, 2e-3, 0.02}(bf16_download(out), exact, &spec);
   // new cache rows (rare one-ulp flips of the BF16 rounding allowed)
+  if (ragged) {
+    auto verify = [&](const DeviceArray<uint8_t>& guarded, DeviceArray<uint8_t>& data) {
+      const auto bytes = guarded.download(), initial = data.download();
+      for (int j = 0; j < guard; ++j)
+        INGINE_CHECK(bytes[j] == 0x45 && bytes[guard + data.count + j] == 0x45);
+      const size_t row_bytes = size_t(C) * (fp8 ? 1u : 2u);
+      for (int row = 0; row < rows; ++row) {
+        if ((row - p0 % WIN + WIN) % WIN < M) continue;
+        const size_t off = size_t(row) * row_bytes;
+        INGINE_CHECK(std::equal(initial.begin() + off, initial.begin() + off + row_bytes,
+                                bytes.begin() + guard + off));
+      }
+      data.upload(std::vector<uint8_t>(bytes.begin() + guard, bytes.end() - guard));
+    };
+    verify(*guard_k, *cache.dk);
+    verify(*guard_v, *cache.dv);
+  }
   const auto gk = cache_values(*cache.dk, fp8), gv = cache_values(*cache.dv, fp8);
   std::vector<float> rk, rv;
   std::vector<double> wk, wv;
@@ -273,7 +308,9 @@ bool run(Rng& rng, const Case& cs) {
   const double ulp = fp8 ? 1.0 / 8 : 1.0 / 128;
   ok &= Check{(n + " new keys").c_str(), ulp, 1e-6, 2e-3}(rk, wk, &wk);
   ok &= Check{(n + " new values").c_str(), ulp, 1e-6, 2e-3}(rv, wv, &wv);
-  std::vector<double> sk(want_ck.begin(), want_ck.end()), sv(want_cv.begin(), want_cv.end());
+  const auto& expected_k = ragged ? ck0 : want_ck;
+  const auto& expected_v = ragged ? cv0 : want_cv;
+  std::vector<double> sk(expected_k.begin(), expected_k.end()), sv(expected_v.begin(), expected_v.end());
   ok &= Check{(n + " conv_k state").c_str(), 0, 0, 0}(dck.download(), sk);
   ok &= Check{(n + " conv_v state").c_str(), 0, 0, 0}(dcv.download(), sv);
   if (!full) {
@@ -418,6 +455,16 @@ int main() {
     c.kpos = ring("stale", c.p0);
     c.name = "sliding stale M=" + std::to_string(M);
     ok &= run(rng, c);
+  }
+  for (int p0 : {0, 1023, 1024, 1025, 2077}) {
+    for (int M : {1, 3, 8}) {
+      Case c{"sliding fp8 p0=" + std::to_string(p0) + " M=" + std::to_string(M), false, true, M, p0,
+             std::vector<int64_t>(WIN, -1)};
+      for (int p = std::max(0, p0 - WIN); p < p0; ++p)
+        if (p % 17) c.kpos[p % WIN] = p;
+      ok &= run(rng, c);
+      if (M > 1) ok &= run(rng, c, true);
+    }
   }
   for (bool fp8 : {false, true})
     for (int p0 : {0, 3000, 9000})
