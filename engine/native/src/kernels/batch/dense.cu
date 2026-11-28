@@ -39,6 +39,7 @@ struct HeadArgs {
   int v_begin;
   const std::uint64_t* d_seed;
   pico12::DeviceView pico;
+  const int* rng_rows;
 };
 
 __device__ __forceinline__ float bf16r(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
@@ -373,7 +374,7 @@ __global__ void __launch_bounds__(C::NT) head_kernel(const HeadKernelArgs<HeadAr
       const float t = p.temps[grow];
       const bool greedy = !(t > 0.f);
       const float inv_t = greedy ? 1.f : 1.f / t;
-      const std::uint64_t rkey = row_key(seed, grow);
+      const std::uint64_t rkey = row_key(seed, p.rng_rows ? p.rng_rows[grow] : grow);
 #pragma unroll
       for (int j = 0; j < NF; ++j) {
         const int col = warp_n * NF * 8 + j * 8 + (lane & 3) * 2;
@@ -430,6 +431,7 @@ struct HeadNvfp4Args {
   int2* partials;
   int ntiles;
   const std::uint64_t* d_seed;
+  const int* rng_rows;
 };
 
 __device__ __forceinline__ std::uint32_t decode_e2m1_byte_scaled(std::uint8_t code_byte, __half2 sc_h2, float factor) {
@@ -527,10 +529,10 @@ __global__ void __launch_bounds__(NVFP4_SMALL_SPLIT * 32)
                 key = gumbel_key(z, row_key(seed, m), v);
               }
             } else {
-              key = pick_key(dot, greedy, inv_t, row_key(seed, m), v);
+              key = pick_key(dot, greedy, inv_t, row_key(seed, p.rng_rows ? p.rng_rows[m] : m), v);
             }
           } else {
-            key = pick_key(dot, greedy, inv_t, row_key(seed, m), v);
+            key = pick_key(dot, greedy, inv_t, row_key(seed, p.rng_rows ? p.rng_rows[m] : m), v);
           }
         }
         sk[m][r - blockIdx.x * NVFP4_SMALL_TILE] = key;
@@ -695,7 +697,7 @@ __global__ void __launch_bounds__(C::NT, 2)
       const float t = p.temps[grow];
       const bool greedy = !(t > 0.f);
       const float inv_t = greedy ? 1.f : 1.f / t;
-      const std::uint64_t rkey = row_key(seed, grow);
+      const std::uint64_t rkey = row_key(seed, p.rng_rows ? p.rng_rows[grow] : grow);
 #pragma unroll
       for (int j = 0; j < NF; ++j) {
         const int col = warp_n * NF * 8 + j * 8 + t4 * 2;
@@ -1451,20 +1453,22 @@ void head_reject_merge_tp2(const RejectShardPartial* gathered, int v_split, cons
 void head_sample(const __nv_bfloat16* A, int lda, const void* B, int ldb, int M, int N, int K,
                  const float* temps, std::uint64_t seed, float* logits, int ldc, int2* partials, std::int32_t* out,
                  cudaStream_t stream, int v_begin, void* cand_out, const std::uint64_t* d_seed,
-                 const pico12::Layout* packed, const RejectSpec* reject, RejectShardPartial* reject_shard_out) {
+                 const pico12::Layout* packed, const RejectSpec* reject, RejectShardPartial* reject_shard_out, const int* rng_rows, int original_rows) {
+  if (reject && rng_rows)
+    throw std::invalid_argument("batch head_sample: reject with rng_rows is unsupported");
   if (M <= 0 || N <= 0 || K % BK || lda % 8 || ldb % 8 || (logits && (N % 2 || ldc % 2)) ||
       (packed && (packed->rows != N || packed->cols != K)))
     throw std::invalid_argument("batch head_sample: unsupported shape");
   const auto pico = packed ? pico12::device_view(*packed, static_cast<const std::uint8_t*>(B)) : pico12::DeviceView{};
   const HeadArgs a{A, B, logits, lda, ldb, ldc, M, N, K, temps, seed, partials, (N + HEAD_TN - 1) / HEAD_TN, v_begin,
-                   d_seed, pico};
+                   d_seed, pico, rng_rows};
   auto dispatch = [&]<bool Reject>(const HeadKernelArgs<HeadArgs, Reject>& args) {
     auto launch_tile = [&]<class C>() {
       if (!packed) launch<C, false, false, Reject>(args, stream);
       else if (packed->escapes) launch<C, true, true, Reject>(args, stream);
       else launch<C, true, false, Reject>(args, stream);
     };
-    if (M <= 32) launch_tile.template operator()<Cfg32>();
+    if (std::max(original_rows, M) <= 32) launch_tile.template operator()<Cfg32>();
     else launch_tile.template operator()<Cfg64>();
   };
   if (reject && (reject_shard_out || (!cand_out && v_begin == 0))) {
@@ -1484,15 +1488,18 @@ void head_sample(const __nv_bfloat16* A, int lda, const void* B, int ldb, int M,
 void head_sample_nvfp4(const __nv_bfloat16* A, int lda, kernels::head::Nvfp4Matrix w, int M, const float* temps,
                        std::uint64_t seed, float* logits, int ldc, int2* partials, std::int32_t* out,
                        cudaStream_t stream, void* cand_out, const std::uint64_t* d_seed, const RejectSpec* reject,
-                       RejectShardPartial* reject_shard_out) {
+                       RejectShardPartial* reject_shard_out, const int* rng_rows, int original_rows) {
+  if (reject && rng_rows)
+    throw std::invalid_argument("batch head_sample_nvfp4: reject with rng_rows is unsupported");
   if (M <= 0 || !A || !w.codes || !w.scales || w.rows <= 0 || lda % 8)
     throw std::invalid_argument("batch head_sample_nvfp4: unsupported shape");
-  const int tile = M <= NVFP4_SMALL_M ? NVFP4_SMALL_TILE : NVFP4_TILED_TN;
+  const int dispatch_rows = std::max(original_rows, M);
+  const int tile = dispatch_rows <= NVFP4_SMALL_M ? NVFP4_SMALL_TILE : NVFP4_TILED_TN;
   const int ntiles = (w.rows + tile - 1) / tile;
-  const HeadNvfp4Args a{A, w, logits, lda, ldc, M, temps, seed, partials, ntiles, d_seed};
+  const HeadNvfp4Args a{A, w, logits, lda, ldc, M, temps, seed, partials, ntiles, d_seed, rng_rows};
   auto dispatch = [&]<bool Reject>(const HeadKernelArgs<HeadNvfp4Args, Reject>& args) {
-    if (M <= NVFP4_SMALL_M) launch_nvfp4_small<Reject>(args, stream);
-    else if (M <= 32) launch_nvfp4_tiled<Nvfp4Cfg32, Reject>(args, stream);
+    if (dispatch_rows <= NVFP4_SMALL_M) launch_nvfp4_small<Reject>(args, stream);
+    else if (dispatch_rows <= 32) launch_nvfp4_tiled<Nvfp4Cfg32, Reject>(args, stream);
     else launch_nvfp4_tiled<Nvfp4Cfg64, Reject>(args, stream);
   };
   if (reject && (reject_shard_out || (!cand_out && w.v_begin == 0))) {

@@ -4,6 +4,7 @@
 #include "kernels/prefill/prefill.h"
 
 #include <algorithm>
+#include <stdexcept>
 #include <cmath>
 #include <cstdlib>
 #include <string>
@@ -176,6 +177,12 @@ int moe_tile_rows(int T) {
   return 128;
 }
 
+int moe_tile_rows(int T, int override_rows) {
+  if (!override_rows) return moe_tile_rows(T);
+  if (override_rows == 32 || override_rows == 128 || override_rows == 256) return override_rows;
+  throw std::invalid_argument("unsupported grouped MoE tile height");
+}
+
 // The maximum can occur immediately before either change in default tile height.
 int moe_tiles_capacity(int max_T) {
   return std::max({moe_max_tiles(std::min(max_T, 512)), moe_max_tiles(std::min(max_T, 2047)), moe_max_tiles(max_T)});
@@ -186,7 +193,7 @@ void moe_topk(const float* logits, const float* bias, int T, int* idx, float* wt
 }
 
 void moe_route(const int* idx, int T, const MoeWork& w, cudaStream_t stream) {
-  route_layout_kernel<<<1, kExperts, 0, stream>>>(idx, T, moe_tile_rows(T), w);
+  route_layout_kernel<<<1, kExperts, 0, stream>>>(idx, T, moe_tile_rows(T, w.tile_rows), w);
   constexpr int block = 256, chunk = 4 * block;
   if (w.cursors)
     route_scatter_kernel<<<(T * kTopK + chunk - 1) / chunk, block, 0, stream>>>(idx, T, w);

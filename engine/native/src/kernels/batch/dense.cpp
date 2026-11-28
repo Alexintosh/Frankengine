@@ -285,9 +285,15 @@ void TunedGemm::run(const __nv_bfloat16* A, int lda, const __nv_bfloat16* B, int
   if (timed) cuda_check(cudaEventRecord(t.stop, stream), "event record");
 }
 
-void TunedGemm::collect() {
+void TunedGemm::collect(bool wait) {
   for (Group* g : used_) ++g->steps, g->used = false;
   used_.clear();
+  deferred_timings_ = !wait && !pending_.empty();
+  if (!deferred_timings_) collect_timings();
+}
+
+void TunedGemm::collect_timings() {
+  deferred_timings_ = false;
   for (const Timing& t : pending_) {
     cuda_check(cudaEventSynchronize(t.stop), "event synchronize");
     float ms = 0.f;

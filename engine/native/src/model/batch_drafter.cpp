@@ -376,26 +376,29 @@ void BatchDrafter::clone_slot(int src_slot, int dst_slot, int len) {
 }
 
 void BatchDrafter::commit(int n, const std::int32_t* slots, const std::int64_t* start, const std::int32_t* count,
-                          const __nv_bfloat16* feats) {
+                          const __nv_bfloat16* feats, std::span<int> pinned_metadata) {
   if (n < 0 || n > slots_) throw std::invalid_argument("BatchDrafter::commit: n out of range");
-  // per-sequence arrays of the sequences with rows: slot | start | count | row0, slots_ entries each
-  host_params_.assign(4 * std::size_t(slots_), 0);
+  // per-sequence arrays of the sequences with rows: slot | start | count | row0, n entries each
+  const auto fields = std::size_t(n) * 4;
+  if (!pinned_metadata.empty() && pinned_metadata.size() < fields)
+    throw std::invalid_argument("BatchDrafter::commit: short metadata buffer");
+  if (pinned_metadata.empty()) host_params_.resize(fields);
+  int* params = pinned_metadata.empty() ? host_params_.data() : pinned_metadata.data();
   int m = 0, total = 0;
   for (int i = 0; i < n; ++i) {
     if (slots[i] < 0 || slots[i] >= slots_ || start[i] < 0 || count[i] < 0 || start[i] + count[i] > (std::int64_t(1) << 30))
       throw std::invalid_argument("BatchDrafter::commit: bad slot/start/count");
     if (count[i] == 0) continue;
-    host_params_[m] = slots[i];
-    host_params_[slots_ + m] = std::int32_t(start[i]);
-    host_params_[2 * slots_ + m] = count[i];
-    host_params_[3 * slots_ + m] = total;
+    params[m] = slots[i];
+    params[n + m] = std::int32_t(start[i]);
+    params[2 * n + m] = count[i];
+    params[3 * n + m] = total;
     total += count[i];
     ++m;
   }
   if (total == 0) return;
-  // pageable source: CUDA stages <= 64 KB synchronously before returning, avoiding races with subsequent draft()
-  CUDA_CHECK(cudaMemcpyAsync(d_params_, host_params_.data(), host_params_.size() * 4, cudaMemcpyHostToDevice, stream_));
-  const kbd::CommitSeqs S{d_params_, d_params_ + slots_, d_params_ + 2 * slots_, d_params_ + 3 * slots_, m};
+  CUDA_CHECK(cudaMemcpyAsync(d_params_, params, fields * sizeof(int), cudaMemcpyHostToDevice, stream_));
+  const kbd::CommitSeqs S{d_params_, d_params_ + n, d_params_ + 2 * n, d_params_ + 3 * n, m};
   const __nv_bfloat16* ctx_norm[3] = {layers_[0].ctx_norm, layers_[1].ctx_norm, layers_[2].ctx_norm};
   const __nv_bfloat16* k_norm[3] = {layers_[0].k_norm_ctx, layers_[1].k_norm_ctx, layers_[2].k_norm_ctx};
   const kbd::Ring rings[3] = {layers_[0].ring, layers_[1].ring, layers_[2].ring};

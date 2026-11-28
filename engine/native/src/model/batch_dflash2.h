@@ -12,10 +12,12 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <span>
 
 namespace ingine::model {
 
 class TpRuntime;
+struct BatchProfile;
 
 class BatchDFlash2Head {
  public:
@@ -56,7 +58,7 @@ class BatchDFlash2 {
   BatchDFlash2(const std::filesystem::path& checkpoint, const Weights& w, int slots, int max_seqs,
                cudaStream_t stream, Precision precision = Precision::MXFP8, bool kv_fp8 = true,
                const kernels::head::Nvfp4Matrix* head_override = nullptr,
-               BatchDFlash2Head* sharded_head = nullptr);
+               BatchDFlash2Head* sharded_head = nullptr, BatchProfile* profile = nullptr);
   ~BatchDFlash2();
   BatchDFlash2(const BatchDFlash2&) = delete;
   BatchDFlash2& operator=(const BatchDFlash2&) = delete;
@@ -65,8 +67,9 @@ class BatchDFlash2 {
   void clone_slot(int src_slot, int dst_slot, int len);
 
   // Target taps [sum count, 4, H] become draft context for each sequence i in 0..n-1.
+  // Optional pinned_metadata holds 2*sum(count) ints and must remain untouched until the stream completes.
   void commit(int n, const std::int32_t* slots, const std::int64_t* start, const std::int32_t* count,
-              const __nv_bfloat16* taps);
+              const __nv_bfloat16* taps, std::span<int> pinned_metadata = {});
 
   struct Drafts {
     const std::int32_t* tokens;          // device int32 [n, 7]

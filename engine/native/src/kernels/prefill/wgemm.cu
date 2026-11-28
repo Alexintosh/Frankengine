@@ -945,13 +945,13 @@ void launch_row_tiles(const GemmArgs& g, int tm, int row_tiles, bool use_native,
 }
 
 bool native_mx(const MoeWork& w) {
-  const MmaBackend backend = select_backend();
+  const MmaBackend backend = w.force_native ? MmaBackend::Native : select_backend();
   return w.a_codes && w.a_scales && (backend == MmaBackend::Native || backend == MmaBackend::Mxfp8Only);
 }
 
 template <int FMT, Mode MODE, int K, int I = kInter>
 void launch_rows(const GemmArgs& g, int a_rows, int T, cudaStream_t stream) {
-  const auto backend = select_backend();
+  const auto backend = g.w.force_native ? MmaBackend::Native : select_backend();
   const bool use_native = FMT == FMT_MXFP8 ? native_mx(g.w) :
       g.w.a_codes && g.w.a_scales && g.w.a_factors && (backend == MmaBackend::Native || backend == MmaBackend::Nvfp4Only);
   if constexpr (MODE != Mode::Up) {
@@ -971,7 +971,8 @@ void launch_rows(const GemmArgs& g, int a_rows, int T, cudaStream_t stream) {
       quantize_mxfp8_rows_kernel<K><<<a_rows, threads, 0, stream>>>(g.a, g.w.a_codes, g.w.a_scales);
     }
   }
-  launch_row_tiles<FMT, MODE, K, I>(g, moe_tile_rows(T), moe_max_tiles(T), use_native, stream);
+  const int tr = moe_tile_rows(T, g.w.tile_rows);
+  launch_row_tiles<FMT, MODE, K, I>(g, tr, moe_max_tiles(T, tr), use_native, stream);
 }
 
 __global__ void fp32_to_bf16(const float4* __restrict__ acc, uint2* __restrict__ out) {

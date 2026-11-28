@@ -64,12 +64,15 @@ void head_reject_merge_tp2(const RejectShardPartial* gathered, int v_split, cons
 // [M]. With a RejectSpec, active rows sample using the draft proposal and its target residual. On a vocabulary
 // shard, provide reject_shard_out [M] in place of out and cand_out to export the row statistics for the merge.
 // With packed metadata, B is a PICO12 blob decoded into BF16 tiles. Requires K % 64 == 0, lda and ldb multiples of 8, N (and ldc) even, A, B 16-byte and logits 8-byte aligned.
+// With compacted inputs, rng_rows supplies the original sampler row, and original_rows preserves
+// the full batch kernel selection (in particular the split-K small NVFP4 head).
 std::size_t head_partials(int M, int N);
 void head_sample(const __nv_bfloat16* A, int lda, const void* B, int ldb, int M, int N, int K,
                  const float* temps, std::uint64_t seed, float* logits, int ldc, int2* partials, std::int32_t* out,
                  cudaStream_t stream, int v_begin = 0, void* cand_out = nullptr,
                  const std::uint64_t* d_seed = nullptr, const pico12::Layout* packed = nullptr,
-                 const RejectSpec* reject = nullptr, RejectShardPartial* reject_shard_out = nullptr);
+                 const RejectSpec* reject = nullptr, RejectShardPartial* reject_shard_out = nullptr,
+                 const int* rng_rows = nullptr, int original_rows = 0);
 
 // NVFP4 unembedding head with kernels::batch::sample fused: reads NVFP4 weights (3.56x smaller than BF16) with
 // exact nvfp4::decode arithmetic, supporting any M >= 1, greedy or Gumbel-max sampling, and CUDA-graph capture via d_seed.
@@ -77,7 +80,8 @@ std::size_t head_partials_nvfp4(int M, int N);
 void head_sample_nvfp4(const __nv_bfloat16* A, int lda, kernels::head::Nvfp4Matrix w, int M, const float* temps,
                        std::uint64_t seed, float* logits, int ldc, int2* partials, std::int32_t* out,
                        cudaStream_t stream, void* cand_out = nullptr, const std::uint64_t* d_seed = nullptr,
-                       const RejectSpec* reject = nullptr, RejectShardPartial* reject_shard_out = nullptr);
+                       const RejectSpec* reject = nullptr, RejectShardPartial* reject_shard_out = nullptr,
+                       const int* rng_rows = nullptr, int original_rows = 0);
 
 // Fused NVFP4 head + exact top-16 candidate selection per row (raw logits before softcap, tie-break by lowest global id).
 // Supports arbitrary M >= 1 (K = 2304). ws must hold head_topk16_nvfp4_workspace_bytes(M, w.rows) bytes.
@@ -115,9 +119,13 @@ class TunedGemm {
   void run(const __nv_bfloat16* A, int lda, const __nv_bfloat16* B, int ldb, void* C, int ldc, bool c_fp32, int M,
            int N, int K, cudaStream_t stream, const Strided& batch = {});
   // Folds in the timings of the calls since the last collect() (waits for their events); ends a step.
-  void collect();
+  // A queued prompt slice can defer reading events until the next GEMM needs the measured plan.
+  void collect(bool wait = true);
   // When true, run() skips event-based candidate timing so calls are CUDA-graph capturable.
   void set_capturing(bool c) noexcept { capturing_ = c; }
+  void settle_deferred_timings() {
+    if (deferred_timings_) collect_timings();
+  }
   bool capturing() const noexcept { return capturing_; }
 
   // the M an algorithm group is measured at (M rounded up: 8, 16, 32, 48, 64, 96, ..., 256, 320, ..., multiples of
@@ -145,6 +153,8 @@ class TunedGemm {
   int configurable_[2] = {-2, -2};  // the configurable algorithm id per C type (-2: not looked up, -1: none)
   std::map<Key, Plan*> plans_;
   std::map<Key, Group*> groups_;  // keyed with bucket(M), ldc and the strides of A and C zeroed
+  void collect_timings();
+  bool deferred_timings_ = false;
   std::vector<Group*> used_;  // since the last collect()
   std::vector<Timing> pending_;
   std::vector<cudaEvent_t> events_;  // idle

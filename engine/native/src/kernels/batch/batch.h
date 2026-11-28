@@ -22,7 +22,7 @@ void conv(const __nv_bfloat16* x, int ld, int n, const std::int32_t* rows, int C
 // temps[r] (device fp32 [n]) or `temperature`: <= 0 is the argmax of s (lowest v on ties), else a sample of
 // softmax(s / T) by the Gumbel-max trick, the noise a function of (seed, row, v). out int32 [n].
 void sample(const float* logits, int ld, int n, int V, bool raw, const float* temps, std::uint64_t seed,
-            std::int32_t* out, cudaStream_t stream, const std::uint64_t* d_seed = nullptr);
+            std::int32_t* out, cudaStream_t stream, const std::uint64_t* d_seed = nullptr, const int* rng_rows = nullptr);
 void sample(const float* logits, int ld, int n, int V, bool raw, float temperature, std::uint64_t seed,
             std::int32_t* out, cudaStream_t stream);
 

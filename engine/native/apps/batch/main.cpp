@@ -13,6 +13,7 @@
 #include "ingine/generator.h"
 #include "kernels/batch/batch.h"
 #include "model/batch.h"
+#include "model/batch_profile.h"
 #include "model/batch_engine.h"
 #include "model/prefill.h"
 #include "model/runtime.h"
@@ -57,6 +58,8 @@ int main(int argc, char** argv) {
   int seed = 1, tp_size = 0, tp_rank = -1;
   std::string tp_wire, batch_draft_type, dflash2_dir;
   int dflash2_max_ctx = 6144;
+  bool profile = false, profile_routes = false;
+  bool dense_fp8 = false, dense_pico12 = false;
   bool reference = false, ignore_eos = false, kv_fp8 = false, kv_q4 = false, head_nvfp4 = false, accept_all = false;
 
   ingine::serve::ArgParser ap("ingine-batch-bench", "Many requests at once: aggregate decode throughput on one GPU.");
@@ -78,6 +81,10 @@ int main(int argc, char** argv) {
   ap.flag("--ignore-eos", "always generate --tokens tokens", &ignore_eos);
   ap.flag("--kv-fp8", "FP8 full-attention caches", &kv_fp8);
   ap.flag("--kv-q4", "Q4_G64 INT4 full-attention KV caches", &kv_q4);
+  ap.flag("--profile", "CUDA stage times, graph use, and a warm repeat of admission", &profile);
+  ap.flag("--profile-routes", "also measure expert routing and tile occupancy at each visit", &profile_routes);
+  ap.flag("--dense-fp8", "FP8 dense projections", &dense_fp8);
+  ap.flag("--dense-pico12", "losslessly packed BF16 dense projections", &dense_pico12);
   ap.flag("--head-nvfp4", "NVFP4 unembedding head", &head_nvfp4);
   ap.flag("--reference", "the same prompts one at a time through the single-request Generator", &reference);
   ap.option("--forced", "",
@@ -100,6 +107,12 @@ int main(int argc, char** argv) {
   ap.flag("--accept-all", "with --spec, timing only: keep every verified row (the drafts are copies of the anchor)",
           &accept_all);
   ap.parse(argc, argv);
+  const char* profile_env = std::getenv("INGINE_BATCH_PROFILE");
+  profile = profile || profile_routes || (profile_env && std::string_view(profile_env) == "1");
+  if (profile && (reference || accept_all || !forced_file.empty() || !oracle_file.empty())) {
+    std::fprintf(stderr, "--profile requires the BatchEngine benchmark mode\n");
+    return 2;
+  }
   if (slots == 0) slots = seqs;
   if (spec < 0 || spec > 7 || (spec > 0 && (!forced_file.empty() || reference)) ||
       (!oracle_file.empty() && accept_all) || ((accept_all || !oracle_file.empty()) && spec == 0)) {
@@ -110,6 +123,7 @@ int main(int argc, char** argv) {
   try {
     if (kv_fp8 && kv_q4) throw std::invalid_argument("--kv-fp8 and --kv-q4 are mutually exclusive");
     namespace m = ingine::model;
+    m::validate_dense_formats(dense_fp8, dense_pico12);
     std::vector<std::string> prompts;
     {
       std::ifstream f(prompts_file);
@@ -189,11 +203,13 @@ int main(int argc, char** argv) {
       o.model_dir = model_dir;
       o.ablation = ablation;
       o.max_ctx = ctx;
-      o.dense_fp8 = false;
+      o.dense_fp8 = dense_fp8;
+      o.dense_pico12 = dense_pico12;
+      o.head_nvfp4 = head_nvfp4;
       o.kv_fp8 = kv_fp8;
       o.kv_q4 = kv_q4;
-    o.tp = m::tp_options(ap.given("--tp-size") ? std::optional<int>(tp_size) : std::nullopt,
-                         ap.given("--tp-rank") ? std::optional<int>(tp_rank) : std::nullopt, tp_wire);
+      o.tp = m::tp_options(ap.given("--tp-size") ? std::optional<int>(tp_size) : std::nullopt,
+                           ap.given("--tp-rank") ? std::optional<int>(tp_rank) : std::nullopt, tp_wire);
       o.spec = false;
       o.prefill_chunk = prefill_chunk;
       auto gen = m::make_generator(o);
@@ -219,10 +235,16 @@ int main(int argc, char** argv) {
       report["output_tokens"] = total_out;
       report["wall_s"] = wall;
     } else if (forced.empty() && oracle.empty() && !accept_all) {
+      auto telemetry = profile ? std::make_unique<m::BatchProfile>() : nullptr;
+      if (telemetry) telemetry->routes = profile_routes;
       m::BatchEngineOptions options;
+      options.seed = std::uint64_t(seed);
+      options.profile = telemetry.get();
       options.model_dir = model_dir;
       options.tp = m::tp_options(ap.given("--tp-size") ? std::optional<int>(tp_size) : std::nullopt,
                                  ap.given("--tp-rank") ? std::optional<int>(tp_rank) : std::nullopt, tp_wire);
+      options.dense_fp8 = dense_fp8;
+      options.dense_pico12 = dense_pico12;
       options.ablation = ablation;
       options.slots = slots;
       options.ctx = ctx;
@@ -238,6 +260,7 @@ int main(int argc, char** argv) {
       options.dflash2_dir = dflash2_dir;
       options.dflash2_max_ctx = dflash2_max_ctx;
       m::BatchEngine engine(options);
+      if (profile) telemetry->sample_memory();
       std::size_t free1 = 0;
       cudaMemGetInfo(&free1, &total);
       std::printf("engine: load %.1fs, GPU %.2f GB (slots %d x %d tokens, spec %d: %.2f GB besides the weights), "
@@ -245,11 +268,13 @@ int main(int argc, char** argv) {
                   double(engine.device_bytes()) / 1e9, double(free1) / 1e9);
       std::fflush(stdout);
 
-      const auto t0 = Clock::now();
       std::vector<m::BatchBackend::Admission> admissions;
       for (int b = 0; b < seqs; ++b) admissions.push_back({b, ids[b], float(temperature)});
+      const auto t0 = Clock::now();
       const std::vector<std::int32_t> first = engine.admit(admissions);
       const double prefill_s = since(t0);
+      const auto admission_draft_calls = engine.draft_calls();
+      const auto admission_draft_seconds = engine.draft_seconds();
       std::vector<m::BatchBackend::Seq> running;
       for (int b = 0; b < seqs; ++b) {
         out[b].push_back(first[b]);
@@ -259,6 +284,7 @@ int main(int argc, char** argv) {
       std::vector<std::vector<std::int32_t>> emitted;
       std::vector<double> step_s;
       std::vector<int> step_n;
+      if (telemetry) telemetry->phase = "decode";
       const auto t_dec = Clock::now();
       while (!running.empty()) {
         const auto ts = Clock::now();
@@ -290,20 +316,69 @@ int main(int argc, char** argv) {
                   "with all %d)\n", seqs, total_out, prefill_s, decode_s, step_s.size(), full ? full_ms / full : 0.0,
                   seqs);
       if (spec > 0) {
-        const double draft_ms = engine.draft_calls() ? 1e3 * engine.draft_seconds() / double(engine.draft_calls()) : 0.0;
+        const auto calls = engine.draft_calls() - admission_draft_calls;
+        const double draft_ms = calls ? 1e3 * (engine.draft_seconds() - admission_draft_seconds) / double(calls) : 0.0;
+        const double rows = engine.spec_steps() ? double(engine.spec_rows()) / double(engine.spec_steps()) : 0.0;
+        const double accepted = engine.spec_steps() ? double(engine.spec_accepted()) / double(engine.spec_steps()) : 0.0;
+        const double emitted_per_step = seq_steps ? double(total_out - std::size_t(seqs)) / double(seq_steps) : 0.0;
         const double verify_ms = step_s.empty() ? 0.0 : 1e3 * engine.verify_seconds() / double(step_s.size());
         std::printf("spec: up to %d drafts per step (threshold %.2f), %.3f rows, %.3f tokens per sequence and step "
                     "(%.3f drafts accepted), draft %.2f ms, verify %.2f ms\n", spec, spec_threshold,
-                    double(engine.spec_rows()) / double(engine.spec_steps()),
-                    double(total_out - std::size_t(seqs)) / double(seq_steps),
-                    double(engine.spec_accepted()) / double(engine.spec_steps()), draft_ms, verify_ms);
+                    rows, emitted_per_step, accepted, draft_ms, verify_ms);
         report["draft_ms"] = draft_ms;
         report["verify_ms"] = verify_ms;
-        report["tokens_per_step"] = double(total_out - std::size_t(seqs)) / double(seq_steps);
-        report["accepted_per_step"] = double(engine.spec_accepted()) / double(engine.spec_steps());
+        report["tokens_per_step"] = emitted_per_step;
+        report["accepted_per_step"] = accepted;
       }
       std::printf("AGGREGATE %.1f tok/s (%zu output tokens / %.2fs from the first prefill to the last token)\n",
                   double(total_out) / wall, total_out, wall);
+      report["decode_tps"] = decode_s > 0 ? double(total_out - std::size_t(seqs)) / decode_s : 0.0;
+      if (profile) {
+        // Repeat the same requests after the timed round. Slots start empty; kernel plans and graphs are warm.
+        telemetry->phase = "warm_admission";
+        engine.set_seed(options.seed);
+        const auto warm_start = Clock::now();
+        const auto warm_first = engine.admit(admissions);
+        auto& p = report["profile"];
+        p["cold_admission_s"] = prefill_s;
+        p["warm_admission_s"] = since(warm_start);
+        p["warm_first_tokens_match"] = warm_first == first;
+        p["pure_decode_s"] = decode_s;
+        telemetry->sample_memory();
+        p["peak_sampled_device_used_bytes"] = telemetry->peak_used_bytes;
+        for (const auto& [name, phase] : telemetry->phases) {
+          auto& phase_report = p["phases"][name];
+          phase_report["stage_ms"] = phase.ms;
+          phase_report["graph_hits"] = phase.graph_hits;
+          phase_report["graph_misses"] = phase.graph_misses;
+          phase_report["graph_bypassed"] = phase.graph_bypassed;
+          phase_report["proposed_drafts"] = phase.proposed_drafts;
+          for (const auto& step : phase.steps)
+            phase_report["target_steps"].push_back({{"n", step.n}, {"T", step.target_rows},
+                                                    {"accepted_drafts", step.accepted_drafts}});
+          phase_report["verified_drafts"] = phase.verified_drafts;
+          phase_report["accepted_drafts"] = phase.accepted_drafts;
+          for (const auto& call : phase.calls)
+            phase_report["calls"].push_back({{"body", call.body}, {"n", call.n}, {"T", call.rows},
+                                             {"head_rows", call.head_rows}});
+          if (phase.active_experts.count) {
+            auto range = [](const m::BatchProfile::Phase::Range& r) -> nlohmann::json {
+              return {{"min", r.min}, {"mean", r.sum / r.count}, {"max", r.max}, {"visits", r.count}};
+            };
+            phase_report["active_experts"] = range(phase.active_experts);
+            phase_report["tile_occupancy"] = range(phase.tile_occupancy);
+          }
+          std::printf("profile %s proposed %d, verified %d, accepted %d\n", name.c_str(), phase.proposed_drafts,
+                      phase.verified_drafts, phase.accepted_drafts);
+          std::printf("profile %s stage_ms %s graphs_hit %s graphs_missed %s\n", name.c_str(),
+                      phase_report["stage_ms"].dump().c_str(), phase_report["graph_hits"].dump().c_str(),
+                      phase_report["graph_misses"].dump().c_str());
+        }
+        if (out_file.empty()) std::printf("profile_json %s\n", p.dump().c_str());
+        std::printf("profile: cold admission %.3fs, warm admission %.3fs, pure decode %.3fs, peak sampled %.3f GB\n",
+                    prefill_s, p["warm_admission_s"].get<double>(), decode_s, double(telemetry->peak_used_bytes) / 1e9);
+      }
+      report["dense"] = dense_pico12 ? "pico12" : dense_fp8 ? "fp8" : "bf16";
       report["mode"] = "engine";
       report["spec"] = spec;
       report["output_tokens"] = total_out;
@@ -317,7 +392,7 @@ int main(int argc, char** argv) {
     } else {
       cudaStream_t stream;
       CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-      m::Weights w = m::load_weights(model_dir, /*dense_fp8=*/false, stream, head_nvfp4);
+      m::Weights w = m::load_weights(model_dir, dense_fp8, stream, head_nvfp4, m::TpLayout{}, dense_pico12);
       m::Ablation abl = m::load_ablation(ablation);
       m::BatchState st = m::make_batch_state(slots, ctx, kv_fp8, m::TpLayout{}, kv_q4);
       m::Prefiller pf(w, abl, prefill_chunk, stream);

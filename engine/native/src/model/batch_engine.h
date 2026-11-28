@@ -24,6 +24,10 @@ namespace ingine::model {
 class BatchDrafter;
 class Prefiller;
 
+bool batch_short_prefill_enabled(bool tp);
+void commit_prompt_taps(BatchDrafter* dspark, BatchDFlash2* dflash2, int n, const int* slots,
+                        const std::int64_t* pos, const int* count, const BatchDecoder& decoder);
+
 struct BatchSpecConfig {
   int adaptive = 1;
   int dcut = 1;
@@ -49,7 +53,8 @@ class BatchDraftSupport {
   std::vector<float> proposal_temperatures(std::span<const std::int32_t> slots) const;
 
   // With TP, both ranks enqueue the broadcast and download. Store after the stream has synchronized.
-  void download(const BatchDFlash2::Drafts& drafts, std::size_t sequences, cudaStream_t stream);
+  void download(const BatchDFlash2::Drafts& drafts, std::size_t sequences, cudaStream_t stream,
+                BatchProfile* profile = nullptr);
   void store(std::span<const std::int32_t> slots);
   std::size_t device_bytes() const { return broadcast_.bytes; }
 
@@ -118,6 +123,9 @@ struct BatchEngineOptions {
   bool kv_fp8 = false;             // FP8 E4M3 full-attention caches
   bool kv_q4 = false;              // Q4_G64 full-attention caches
   bool kv_12 = false;              // Bit-exact BF16 full-attention caches
+  BatchProfile* profile = nullptr;
+  std::uint64_t seed = 1;
+  bool dense_fp8 = false;
   bool dense_pico12 = false;       // Bit-exact BF16 projections and dense unembedding
   bool head_nvfp4 = false;         // NVFP4 unembedding head
   // Batched speculative drafter: "dspark", "dflash2", or "hybrid" (empty: INGINE_BATCH_DRAFT_TYPE, or "dflash2" if
@@ -162,6 +170,7 @@ class BatchEngine final : public BatchBackend {
   std::uint64_t spec_accepted() const { return spec_accepted_; }
   double draft_seconds() const { return draft_seconds_; }
   double verify_seconds() const { return verify_seconds_; }
+  void set_seed(std::uint64_t seed) { draws_ = seed - 1; }
   std::uint64_t draft_calls() const { return draft_calls_; }
 
  private:
@@ -170,7 +179,8 @@ class BatchEngine final : public BatchBackend {
     Stream();
     ~Stream();
   } stream_;
-  const bool ablated_;
+  BatchProfile* profile_;
+  const bool ablated_, short_prefill_;
   const int prefill_chunk_, spec_;
   const float spec_threshold_;
   const int spec_min_;
@@ -179,6 +189,8 @@ class BatchEngine final : public BatchBackend {
   Ablation abl_;
   BatchState st_;
   std::unique_ptr<Prefiller> pf_;
+  std::vector<DeviceBuffer> batch_head_storage_;
+  Dense batch_head_;
   std::unique_ptr<BatchDecoder> dec_;  // 8 rows per sequence at most (admissions, verify steps)
   std::string batch_draft_type_;
   int dflash2_max_ctx_ = 6144;

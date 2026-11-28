@@ -605,11 +605,8 @@ class EngineGenerator final : public Generator {
 
   bool supports_batch_short_prefill() const override {
     if (options_.batch_spec <= 0 || !batch_dec_) return false;
-    const char* enabled = std::getenv("INGINE_BATCH_SHORT_PREFILL");
-    // Default ON for TP=1; opt-in (=1) for TP=2 because 8-tok BatchDecoder steps multiply 96 RoCE
-    // AllReduces per step and raise c=24 TTFT (+0.29..0.55 s vs chunked Prefiller).
-    if (rt_.tp()) return enabled && std::string_view(enabled) == "1";
-    return !enabled || std::string_view(enabled) != "0";
+    // TP=2 defaults to the chunked Prefiller to avoid 96 RoCE reductions per eight tokens.
+    return batch_short_prefill_enabled(rt_.tp() != nullptr);
   }
 
   std::vector<PrefillChunkResult> prefill_batch_short(std::span<const BatchPrefillSlot> slots,
@@ -639,6 +636,8 @@ class EngineGenerator final : public Generator {
     std::vector<std::int32_t> m, tok, slot_ids, off, finished_slots, anchors;
     std::vector<std::int64_t> pos, finished_pos;
     std::vector<float> temp, omegas;
+    std::vector<int> finishing;
+    std::vector<std::pair<std::size_t, const int*>> pending;
     try {
       for (const auto& input : slots) {
         const float omega = rt_.state().loopcd.effective_omega(input.sampling->params.thinking_enabled);
@@ -647,6 +646,7 @@ class EngineGenerator final : public Generator {
       }
       for (int step = 0; max_steps == 0 || step < max_steps; ++step) {
         members.clear();
+        finishing.clear();
         m.clear();
         tok.clear();
         slot_ids.clear();
@@ -664,17 +664,18 @@ class EngineGenerator final : public Generator {
           tok.insert(tok.end(), input.prompt.begin() + offset, input.prompt.begin() + offset + count);
           slot_ids.push_back(input.slot);
           off.push_back(int(tok.size()));
+          if (offset + count == int(input.prompt.size())) finishing.push_back(off.back() - 1);
           pos.push_back(offset);
           temp.push_back(input.sampling->params.temperature);
           if (!batch_slot_loopcd_omega_.empty()) omegas.push_back(*batch_slot_loopcd_omega_[input.slot]);
         }
         if (members.empty()) break;
-        const auto got = batch_dec_->step(int(members.size()), m.data(), tok.data(), slot_ids.data(), pos.data(),
-                                          temp.data(), batch_seed(++batch_draws_), nullptr,
-                                          omegas.empty() ? nullptr : omegas.data());
-        // A multi-row step defers conv updates for every lane, including one-row lanes.
-        batch_dec_->accept(m.data());
-        commit_batch_taps(slot_ids, pos, m, off);
+        const int n = int(members.size());
+        const auto got = batch_dec_->prompt_step(n, m.data(), tok.data(), slot_ids.data(), pos.data(),
+            temp.data(), batch_seed(++batch_draws_), finishing, omegas.empty() ? nullptr : omegas.data());
+        commit_prompt_taps(batch_drafter_.get(), batch_dflash2_.get(), n, slot_ids.data(), pos.data(), m.data(),
+                           *batch_dec_);
+        int head_row = 0;
         for (std::size_t i = 0; i < members.size(); ++i) {
           const std::size_t j = members[i];
           auto& history = batch_spec_histories_[slot_ids[i]];
@@ -682,22 +683,26 @@ class EngineGenerator final : public Generator {
           auto& result = results[j];
           result.offset += m[i];
           if (result.offset == int(slots[j].prompt.size())) {
-            result.token = got[off[i + 1] - 1];
+            pending.emplace_back(j, got.data() + head_row++);
             batch_draft_support_.set_temperature(slot_ids[i], temp[i]);
             finished_slots.push_back(slot_ids[i]);
-            anchors.push_back(*result.token);
             finished_pos.push_back(result.offset);
           }
         }
       }
+      // A paced window may finish no lanes. Its KV, conv and drafter writes stay ordered ahead
+      // of the scheduler's next decode on the same stream.
+      if (pending.empty()) return results;
+      batch_dec_->finish_prompts();
+      for (const auto& [j, id] : pending) {
+        results[j].token = *id;
+        anchors.push_back(*id);
+      }
       if (!finished_slots.empty())
         batch_draft_slots(int(finished_slots.size()), finished_slots.data(), anchors.data(), finished_pos.data());
-      else if (rt_.tp())
-        rt_.tp()->wait(rt_.stream());
-      else
-        CUDA_CHECK(cudaStreamSynchronize(rt_.stream()));
     } catch (...) {
       // A failed step may have written part of a slot's state. Force a cold restart on reuse.
+      if (batch_dec_) batch_dec_->abort_prompts();
       for (const auto& input : slots) {
         batch_spec_histories_[input.slot].clear();
         if (!batch_slot_loopcd_omega_.empty()) batch_slot_loopcd_omega_[input.slot].reset();
@@ -837,6 +842,12 @@ class EngineGenerator final : public Generator {
     remove_release_hook(release_hook_);
     // nothing queued may outlive the graphs and buffers of the members destroyed below
     if (rt_.stream()) cudaStreamSynchronize(rt_.stream());
+    // Destroy batch components before runtime_ destroys the shared CUDA stream.
+    if (batch_dec_) batch_dec_->abort_prompts();
+    batch_dflash2_.reset();
+    batch_dflash2_head_.reset();
+    batch_drafter_.reset();
+    batch_dec_.reset();
   }
 
  private:

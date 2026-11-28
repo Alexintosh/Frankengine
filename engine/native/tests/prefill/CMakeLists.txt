@@ -1,4 +1,4 @@
-foreach(name attention moe rows)
+foreach(name attention moe rows batch_moe)
   if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/test_${name}.cpp)
     ingine_add_test(NAME prefill_${name} SOURCES test_${name}.cpp LIBS ingine_kernels_prefill GPU ORACLE TIMEOUT 600)
   endif()

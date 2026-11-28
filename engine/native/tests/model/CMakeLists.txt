@@ -40,3 +40,9 @@ endif()
 ingine_add_test(NAME model_loopcd SOURCES test_loopcd.cpp LIBS ingine_model GPU ORACLE TIMEOUT 120)
 add_test(NAME model_loopcd_real COMMAND model_loopcd --real-model)
 set_tests_properties(model_loopcd_real PROPERTIES LABELS "gpu;model" RESOURCE_LOCK gpu SKIP_RETURN_CODE 77 TIMEOUT 900)
+
+ingine_add_test(NAME model_batch_admission SOURCES test_batch_admission.cpp LIBS ingine_model GPU MODEL TIMEOUT 900)
+add_test(NAME model_batch_admission_draft COMMAND model_batch_admission --draft)
+add_test(NAME model_batch_admission_dspark COMMAND model_batch_admission --dspark)
+set_tests_properties(model_batch_admission_draft model_batch_admission_dspark PROPERTIES LABELS "gpu;model" RESOURCE_LOCK gpu
+                     SKIP_RETURN_CODE 77 TIMEOUT 900)

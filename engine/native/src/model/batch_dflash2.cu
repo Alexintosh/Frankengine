@@ -1,4 +1,5 @@
 #include "model/batch_dflash2.h"
+#include "model/batch_profile.h"
 #include "model/tp_runtime.h"
 
 #include "core/arena.h"
@@ -850,6 +851,7 @@ std::size_t BatchDFlash2Head::device_bytes() const { return impl_->bytes + impl_
 // =================================================================================================
 
 struct BatchDFlash2::Impl {
+  BatchProfile* profile = nullptr;
   struct ProposeGraphKey {
     int n, total_rows, chunks, chunk_keys;
     auto operator<=>(const ProposeGraphKey&) const = default;
@@ -954,8 +956,8 @@ struct BatchDFlash2::Impl {
 
   Impl(const std::filesystem::path& checkpoint, const Weights& w, int slots_in, int max_seqs_in,
        cudaStream_t stream, Precision prec, bool kv_fp8_in, const head::Nvfp4Matrix* head_override,
-       BatchDFlash2Head* sharded)
-      : s(stream),
+       BatchDFlash2Head* sharded, BatchProfile* telemetry)
+      : profile(telemetry), s(stream),
         slots(slots_in),
         max_seqs(max_seqs_in),
         precision(prec),
@@ -1202,7 +1204,7 @@ struct BatchDFlash2::Impl {
   }
 
   void commit(int n, const std::int32_t* slot_ids, const std::int64_t* start, const std::int32_t* count,
-              const Bf* taps) {
+              const Bf* taps, std::span<int> pinned_metadata) {
     if (n <= 0) return;
     if (n > slots) throw std::invalid_argument("BatchDFlash2::commit: n exceeds slots");
 
@@ -1236,9 +1238,16 @@ struct BatchDFlash2::Impl {
     int total = 0;
     for (int i = 0; i < n; ++i) total += count[i];
     if (total == 0) return;
+    if (profile) profile->commit.begin(s, "commit");
 
-    std::vector<std::int32_t> all_slot(static_cast<std::size_t>(total));
-    std::vector<std::int32_t> all_pos(static_cast<std::size_t>(total));
+    std::vector<int> owned;
+    if (pinned_metadata.empty()) {
+      owned.resize(2 * std::size_t(total));
+      pinned_metadata = owned;
+    }
+    if (pinned_metadata.size() < 2 * std::size_t(total))
+      throw std::invalid_argument("BatchDFlash2::commit: short metadata buffer");
+    auto all_slot = pinned_metadata.first(total), all_pos = pinned_metadata.subspan(total);
     int cursor = 0;
     for (int i = 0; i < n; ++i) {
       for (int r = 0; r < count[i]; ++r) {
@@ -1250,7 +1259,7 @@ struct BatchDFlash2::Impl {
 
     for (int r0 = 0; r0 < total; r0 += COMMIT_PIECE) {
       const int rows = std::min(COMMIT_PIECE, total - r0);
-      // Pageable <= 8 KB source: CUDA stages synchronously before returning, safe for back-to-back async commits.
+      // Admission owns pinned metadata until finish_prompts. Other callers use pageable staging.
       CUDA_CHECK(cudaMemcpyAsync(d_commit_slot, all_slot.data() + r0, std::size_t(rows) * sizeof(std::int32_t),
                                  cudaMemcpyHostToDevice, s));
       CUDA_CHECK(cudaMemcpyAsync(d_commit_pos, all_pos.data() + r0, std::size_t(rows) * sizeof(std::int32_t),
@@ -1270,6 +1279,10 @@ struct BatchDFlash2::Impl {
       }
     }
     CUDA_CHECK(cudaGetLastError());
+    if (profile) {
+      profile->commit.mark(s, nullptr);
+      profile->collect(profile->commit, "dflash2");
+    }
   }
 
   Drafts propose(int n, const std::int32_t* slot_ids, const std::int32_t* anchors, const std::int64_t* pos,
@@ -1327,6 +1340,7 @@ struct BatchDFlash2::Impl {
     if (propose_graph_enabled) {
       if (auto it = propose_graphs.find(key); it != propose_graphs.end()) {
         it->second.launch(s);
+        if (profile) profile->body(profile->propose, "dflash2", n, n * Block, total_rows, true, true);
         return drafts;
       }
       if (propose_graphs.size() < MaxProposeGraphs && warmed_propose_shapes.contains(key)) {
@@ -1338,12 +1352,14 @@ struct BatchDFlash2::Impl {
         warmed_propose_shapes.erase(key);
         if (propose_graphs.size() == MaxProposeGraphs) warmed_propose_shapes.clear();
         it->second.launch(s);
+        if (profile) profile->body(profile->propose, "dflash2", n, n * Block, total_rows, propose_graph_enabled, false);
         return drafts;
       }
     }
 
     // The first eager visit initializes the GEMM plans and head kernel attributes.
     run_propose(key);
+    if (profile) profile->body(profile->propose, "dflash2", n, n * Block, total_rows, propose_graph_enabled, false);
     if (propose_graph_enabled && propose_graphs.size() < MaxProposeGraphs) warmed_propose_shapes.insert(key);
     return drafts;
   }
@@ -1361,6 +1377,7 @@ struct BatchDFlash2::Impl {
 
     const int M = n * Block;
 
+    if (profile) profile->propose.begin(s, "backbone");
     // 1. Embeddings: bit-exact with solo DFlash2 via kernels::dense::embed
     build_block_ids<<<n, Block, 0, s>>>(d_anchors, ids);
     kernels::dense::embed(ids, M, embed, embed_norm, embed_f32, false, s);
@@ -1381,12 +1398,14 @@ struct BatchDFlash2::Impl {
       if (kv_fp8) {
         batch_qkv_rope<true><<<M * (QHeads + KVHeads), Threads, 0, s>>>(
             qkv_buf, d_pos, L.qnorm, L.knorm, q, block_k, block_v);
+        if (profile) profile->propose.mark(s, "gqa");
         batch_gqa_attention<true><<<dim3(chunks, KVHeads, n), Threads, 0, s>>>(
             q, k_rings, v_rings, l, block_k, block_v, d_slots, d_pos, d_vbegin, d_vend, chunks, chunk_keys,
             attn_partial_o, attn_partial_ml);
       } else {
         batch_qkv_rope<false><<<M * (QHeads + KVHeads), Threads, 0, s>>>(
             qkv_buf, d_pos, L.qnorm, L.knorm, q, block_k, block_v);
+        if (profile) profile->propose.mark(s, "gqa");
         batch_gqa_attention<false><<<dim3(chunks, KVHeads, n), Threads, 0, s>>>(
             q, k_rings, v_rings, l, block_k, block_v, d_slots, d_pos, d_vbegin, d_vend, chunks, chunk_keys,
             attn_partial_o, attn_partial_ml);
@@ -1394,6 +1413,7 @@ struct BatchDFlash2::Impl {
       batch_merge_attention<<<dim3(Block * QHeads, n), Threads, 0, s>>>(
           attn_partial_o, attn_partial_ml, d_pos, d_vbegin, d_vend, chunks, chunk_keys, attn_out);
 
+      if (profile) profile->propose.mark(s, "backbone");
       // O projection + attention conv residual (part 1)
       run_linear(attn_out, M, L.o, mx_act_q, projection);
       batch_convolution<<<conv_grid, Threads, 0, s>>>(projection, coeff, L.attn_conv_base, 1, x, true);
@@ -1412,6 +1432,7 @@ struct BatchDFlash2::Impl {
     // 3. Final norm + compact proposal rows into hidden_props [total_rows, H]
     final_norm_compact<<<total_rows, Threads, H * sizeof(Bf), s>>>(x, final_norm, d_row_map, hidden_props);
 
+    if (profile) profile->propose.mark(s, "head");
     // 4. Target NVFP4 head + top-16 (TP=1 or TP=2 sharded)
     const std::int32_t* cand_ids = nullptr;
     const float* cand_vals = nullptr;
@@ -1427,27 +1448,29 @@ struct BatchDFlash2::Impl {
       cand_vals = top_vals;
     }
 
+    if (profile) profile->propose.mark(s, "selector");
     // 5. Batched DFlash2 path selector
     gemm.run(hidden_props, total_rows, selector_w, Rank, H, projected, s);
     batch_dflash2_detail::launch_selector(n, total_rows, cand_ids, cand_vals, projected, pred, succ, d_anchors,
                                          d_row_map, d_prop_off, d_prop_cnt, d_temps_, d_seed_, cumulative, lattice,
                                          tokens, conf, {support_ids_, support_probs_, support_picked_}, s);
+    if (profile) profile->propose.mark(s, nullptr);
   }
 };
 
 BatchDFlash2::BatchDFlash2(const std::filesystem::path& checkpoint, const Weights& w, int slots, int max_seqs,
                            cudaStream_t stream, Precision precision, bool kv_fp8,
-                           const head::Nvfp4Matrix* head_override, BatchDFlash2Head* sharded_head)
+                           const head::Nvfp4Matrix* head_override, BatchDFlash2Head* sharded_head, BatchProfile* profile)
     : impl_(std::make_unique<Impl>(checkpoint, w, slots, max_seqs, stream, precision, kv_fp8, head_override,
-                                   sharded_head)) {}
+                                   sharded_head, profile)) {}
 
 BatchDFlash2::~BatchDFlash2() = default;
 
 void BatchDFlash2::reset_slot(int slot) { impl_->reset_slot(slot); }
 void BatchDFlash2::clone_slot(int src_slot, int dst_slot, int len) { impl_->clone_slot(src_slot, dst_slot, len); }
 void BatchDFlash2::commit(int n, const std::int32_t* slots, const std::int64_t* start, const std::int32_t* count,
-                          const Bf* taps) {
-  impl_->commit(n, slots, start, count, taps);
+                          const Bf* taps, std::span<int> pinned_metadata) {
+  impl_->commit(n, slots, start, count, taps, pinned_metadata);
 }
 BatchDFlash2::Drafts BatchDFlash2::propose(int n, const std::int32_t* slots, const std::int32_t* anchors,
                                          const std::int64_t* pos, const std::int32_t* max_drafts,

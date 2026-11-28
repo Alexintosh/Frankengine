@@ -49,11 +49,11 @@ constexpr int SAMPLE_T = 1024;
 template <bool DeviceSeed = false>
 __global__ void __launch_bounds__(SAMPLE_T) sample_kernel(const float* __restrict__ logits, int ld, int V, int raw,
                                                           const float* __restrict__ temps, float temperature,
-                                                          std::uint64_t seed, std::int32_t* __restrict__ out, const std::uint64_t* d_seed) {
+                                                          std::uint64_t seed, std::int32_t* __restrict__ out, const std::uint64_t* d_seed, const int* rng_rows) {
   if constexpr (DeviceSeed) seed = *d_seed;
   const int row = blockIdx.x;
   const float* const l = logits + std::size_t(row) * ld;
-  const std::uint64_t row_key = mix64(seed ^ (std::uint64_t(row) * 0xD1B54A32D192ED03ull));
+  const std::uint64_t row_key = mix64(seed ^ (std::uint64_t(rng_rows ? rng_rows[row] : row) * 0xD1B54A32D192ED03ull));
   const float t = temps ? temps[row] : temperature;
   const bool greedy = !(t > 0.f);
   const float inv_t = greedy ? 1.f : 1.f / t;
@@ -236,13 +236,13 @@ void verify_rings(const RingRows& cache, const RingRows& backup, int rings, int 
 }
 
 void sample(const float* logits, int ld, int n, int V, bool raw, const float* temps, std::uint64_t seed,
-            std::int32_t* out, cudaStream_t stream, const std::uint64_t* d_seed) {
+            std::int32_t* out, cudaStream_t stream, const std::uint64_t* d_seed, const int* rng_rows) {
   if (n <= 0) return;
   if (V <= 0 || V > ld) throw std::invalid_argument("batch::sample: V outside 1..ld");
   if (d_seed)
-    sample_kernel<true><<<n, SAMPLE_T, 0, stream>>>(logits, ld, V, raw ? 1 : 0, temps, 0.f, seed, out, d_seed);
+    sample_kernel<true><<<n, SAMPLE_T, 0, stream>>>(logits, ld, V, raw ? 1 : 0, temps, 0.f, seed, out, d_seed, rng_rows);
   else
-    sample_kernel<false><<<n, SAMPLE_T, 0, stream>>>(logits, ld, V, raw ? 1 : 0, temps, 0.f, seed, out, nullptr);
+    sample_kernel<false><<<n, SAMPLE_T, 0, stream>>>(logits, ld, V, raw ? 1 : 0, temps, 0.f, seed, out, nullptr, rng_rows);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -250,7 +250,7 @@ void sample(const float* logits, int ld, int n, int V, bool raw, float temperatu
             std::int32_t* out, cudaStream_t stream) {
   if (n <= 0) return;
   if (V <= 0 || V > ld) throw std::invalid_argument("batch::sample: V outside 1..ld");
-  sample_kernel<false><<<n, SAMPLE_T, 0, stream>>>(logits, ld, V, raw ? 1 : 0, nullptr, temperature, seed, out, nullptr);
+  sample_kernel<false><<<n, SAMPLE_T, 0, stream>>>(logits, ld, V, raw ? 1 : 0, nullptr, temperature, seed, out, nullptr, nullptr);
   CUDA_CHECK(cudaGetLastError());
 }
 

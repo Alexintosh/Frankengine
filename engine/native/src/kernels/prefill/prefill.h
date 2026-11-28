@@ -193,10 +193,14 @@ struct MoeWork {
   uint8_t* a_scales = nullptr;
   float* a_factors = nullptr;
   int* cursors = nullptr;     // optional [kExperts], parallel routing reservations
+  int tile_rows = 0;          // per-call override; zero uses the Prefiller policy
+  bool force_native = false;  // BatchDecoder has an independent, opt-in numerical policy
 };
-// Native tiles use 256 rows for T >= 2048 and 128 otherwise. INGINE_MOE_TILE_ROWS accepts 32, 128 or 256.
+// Native prefill tiles default to 128 rows. INGINE_MOE_TILE_ROWS accepts 32, 128 or 256.
 int moe_tile_rows(int T);
-inline int moe_max_tiles(int T) { return (T * kTopK + moe_tile_rows(T) - 1) / moe_tile_rows(T) + kExperts; }
+int moe_tile_rows(int T, int override_rows);
+inline int moe_max_tiles(int T, int rows) { return (T * kTopK + rows - 1) / rows + kExperts; }
+inline int moe_max_tiles(int T) { return moe_max_tiles(T, moe_tile_rows(T)); }
 // tile-list capacity for every chunk size up to max_T
 int moe_tiles_capacity(int max_T);
 

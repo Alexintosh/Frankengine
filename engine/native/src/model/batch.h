@@ -22,6 +22,8 @@
 
 namespace ingine::model {
 
+struct BatchProfile;
+
 // The caches of `slots` request slots (one model.State each) for contexts of up to `ctx` tokens (prompt and
 // generated): sliding rings of min(ctx, WINDOW) rows (a ring below WINDOW never wraps), full-attention caches of ctx
 // rows, conv states. Slot s's memory is slot 0's plus s times the slot stride of each tensor.
@@ -79,7 +81,8 @@ struct BatchRejectInputs {
 class BatchDecoder {
  public:
   BatchDecoder(const Weights& w, const Ablation& abl, BatchState& st, int max_seqs, cudaStream_t stream,
-               int max_m = 1, TpRuntime* tp = nullptr, const Dense* unembed_override = nullptr);
+               int max_m = 1, TpRuntime* tp = nullptr, const Dense* unembed_override = nullptr,
+               BatchProfile* profile = nullptr);
   ~BatchDecoder();
   BatchDecoder(const BatchDecoder&) = delete;
   BatchDecoder& operator=(const BatchDecoder&) = delete;
@@ -94,6 +97,16 @@ class BatchDecoder {
                                      const std::int32_t* slots, const std::int64_t* pos, const float* temperature,
                                      std::uint64_t seed, const BatchRejectInputs* reject = nullptr,
                                      const float* omegas = nullptr);
+  // Queue a prompt slice. finishing_rows indexes the flattened input, in desired output order.
+  // Every input row advances its slot and produces taps. Read the returned compact IDs only after
+  // finish_prompts(); they remain valid until the next prompt_step after that wait.
+  std::span<const std::int32_t> prompt_step(int n, const std::int32_t* m, const std::int32_t* tokens,
+      const std::int32_t* slots, const std::int64_t* pos, const float* temperature, std::uint64_t seed,
+      std::span<const int> finishing_rows, const float* omegas = nullptr);
+  void finish_prompts();
+  void abort_prompts() noexcept;
+  // Per-slice pinned metadata space for back-to-back tap commits (DSpark descriptors, then DFlash2 rows).
+  std::span<int> prompt_commit_staging() const { return prompt_commit_staging_; }
   // every sequence with M rows
   std::span<const std::int32_t> step(int n, int M, const std::int32_t* tokens, const std::int32_t* slots,
                                      const std::int64_t* pos, const float* temperature, std::uint64_t seed) {
@@ -132,13 +145,18 @@ class BatchDecoder {
 
  private:
   const float* const* block_table(const std::vector<const float*>& blocks);
+  std::span<const std::int32_t> enqueue(int n, const std::int32_t* m, const std::int32_t* tokens,
+      const std::int32_t* slots, const std::int64_t* pos, const float* temperature, std::uint64_t seed,
+      const BatchRejectInputs* reject, const float* omegas, const std::span<const int>* finishing_rows);
   void run_body(int n, int T, int M, bool verify, std::uint64_t seed,
-                const kernels::batch::RejectSpec* reject);
+                const kernels::batch::RejectSpec* reject, int prompt_heads);
   void verify_rings(int n, const std::int32_t* commit);
   kernels::batch::ConvStates conv_states() const;  // slot 0's conv states and the slot strides
 
   const Weights& w_;
   const Dense* unembed_override_ = nullptr;
+  BatchProfile* profile_ = nullptr;
+  MappedHostBuffer route_profile_;
   TpRuntime* tp_ = nullptr;
   TpLayout layout_{};
   const Ablation& abl_;
@@ -156,16 +174,27 @@ class BatchDecoder {
   bool batch_fp8_dense_ = false;
   bool batch_pico12_gemm_ = false;
   bool batch_gate_fuse_ = false;
+  bool batch_tc_moe_ = false, batch_fused_combine_ = false;
+  int batch_tc_tile_ = 0, batch_tc_min_t_ = 1;
+  std::uint8_t *a_codes_ = nullptr, *a_scales_ = nullptr;
+  float *a_factors_ = nullptr, *down_acc_ = nullptr;
+  int* cursors_ = nullptr;
   bool graph_enabled_ = true;
   int graph_warmup_ = 1;
   int graph_max_seqs_ = 32;
   int graph_max_tokens_ = 256;
-  using GraphKey = std::tuple<int, int, int, bool, bool>;
+  using GraphKey = std::tuple<int, int, int, bool, bool, int>;
   std::map<GraphKey, int> graph_seen_;
   std::map<GraphKey, DecodeGraphExecutable> graphs_;
   MappedHostBuffer pin_ring_backup_;
   MappedHostBuffer pin_tokens_, pin_slots_, pin_pos_, pin_rows_, pin_temps_, pin_seed_, pin_sampled_;
   MappedHostBuffer pin_omegas_;
+  // Each in-flight slice owns its pinned inputs and output until finish_prompts drains the stream.
+  std::vector<MappedHostBuffer> prompt_pages_;
+  std::size_t prompt_slices_ = 0;
+  bool pending_prompt_ids_ = false;
+  int* finishing_rows_ = nullptr;
+  std::span<int> prompt_commit_staging_;
   std::vector<std::int32_t> sampled_host_;
   std::vector<float> temps_host_;            // per row
   std::vector<std::int32_t> rows_host_, last_m_;  // the last step's row offsets [n + 1] and rows per sequence

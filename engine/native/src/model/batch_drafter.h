@@ -31,6 +31,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <span>
 #include <vector>
 
 namespace ingine::kernels::prefill {
@@ -71,8 +72,9 @@ class BatchDrafter {
   // Target taps become draft context: sequence i of n has count[i] >= 0 rows at positions start[i].. of slot
   // slots[i]; feats = device bf16 [sum count, 4, H] (sequence i's rows after those of sequences < i), the
   // Prefiller's taps. Host arrays (read before return); n <= slots, distinct slots.
+  // Optional pinned_metadata holds 4*n ints and must remain untouched until the stream completes.
   void commit(int n, const std::int32_t* slots, const std::int64_t* start, const std::int32_t* count,
-              const __nv_bfloat16* feats);
+              const __nv_bfloat16* feats, std::span<int> pinned_metadata = {});
 
   // gamma (1..GAMMA) drafts after anchor token anchors[i] at position P[i] of slot slots[i] (every position < P[i]
   // committed), n <= max_seqs: a block of 1 + gamma rows (anchor + gamma masks; the bidirectional attention sees only

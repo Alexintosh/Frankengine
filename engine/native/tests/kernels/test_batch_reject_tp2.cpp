@@ -30,6 +30,58 @@ struct PackedShard {
   }
 };
 
+// Compaction can cross both dispatch boundaries. Pin the reduction order (all raw FP32 logits)
+// as well as the sampled ID, including positive temperatures on nonconsecutive original rows.
+void check_compact_head(Format format, int rows, cudaStream_t stream) {
+  Rng rng(983);
+  std::vector<__nv_bfloat16> weights(V * H), input(rows * H);
+  for (auto& x : weights) x = float_to_bf16(float(rng.uniform(-0.1, 0.1)));
+  for (auto& x : input) x = float_to_bf16(float(rng.uniform(-1, 1)));
+  const PackedShard packed(weights.data(), V);
+  const DeviceArray<__nv_bfloat16> d_weight(weights), d_input(input);
+  std::vector<uint8_t> codes(V * H / 2);
+  for (auto& byte : codes) byte = uint8_t(rng.next());
+  const DeviceArray<uint8_t> d_codes(codes), scales(std::vector<uint8_t>(V * H / 16, 0x30));
+  const head::Nvfp4Matrix nv{d_codes.get(), scales.get(), 0.125f, V, 0};
+  const std::vector<int> map{rows - 1, 2, 1};
+  std::vector<float> temps(rows, 0.9f);
+  temps[2] = 0.f;
+  std::vector<__nv_bfloat16> compact;
+  for (int r : map) compact.insert(compact.end(), input.begin() + r * H, input.begin() + (r + 1) * H);
+  const DeviceArray<__nv_bfloat16> d_compact(compact);
+  const DeviceArray<int> d_map(map);
+  const DeviceArray<float> d_temp(temps), short_temp(std::vector<float>{0.9f, 0.f, 0.9f});
+  DeviceArray<float> logits(rows * V);
+  DeviceArray<int> ids(rows);
+  DeviceArray<int2> parts(std::max(batch::head_partials(rows, V), batch::head_partials_nvfp4(rows, V)));
+  auto score = [&](bool selected) {
+    const auto* x = selected ? d_compact.get() : d_input.get();
+    const auto* t = selected ? short_temp.get() : d_temp.get();
+    const auto* indices = selected ? d_map.get() : nullptr;
+    const int m = selected ? int(map.size()) : rows;
+    if (format == Format::nvfp4)
+      batch::head_sample_nvfp4(x, H, nv, m, t, 97, logits.get(), V, parts.get(), ids.get(), stream,
+                               nullptr, nullptr, nullptr, nullptr, indices, rows);
+    else {
+      const bool pico = format == Format::pico12;
+      const void* w = pico ? static_cast<const void*>(packed.device.get()) : d_weight.get();
+      batch::head_sample(x, H, w, H, m, V, H, t, 97, logits.get(), V, parts.get(), ids.get(), stream,
+                         0, nullptr, nullptr, pico ? &packed.host.layout : nullptr, nullptr, nullptr, indices, rows);
+    }
+    INGINE_TEST_CUDA(cudaStreamSynchronize(stream));
+  };
+  score(false);
+  const auto full = logits.download();
+  const auto sampled = ids.download();
+  score(true);
+  const auto actual = logits.download();
+  const auto selected = ids.download();
+  for (std::size_t i = 0; i < map.size(); ++i) {
+    INGINE_CHECK(selected[i] == sampled[map[i]]);
+    INGINE_CHECK(std::memcmp(actual.data() + i * V, full.data() + map[i] * V, V * sizeof(float)) == 0);
+  }
+}
+
 void check_shards(Format format, int rows, int split, cudaStream_t stream) {
   std::vector<__nv_bfloat16> weights(V * H, float_to_bf16(0.f));
   std::vector<uint8_t> codes(V * (H / 2));
@@ -166,6 +218,7 @@ int main() {
   cudaStream_t stream;
   INGINE_TEST_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
   for (const Format format : {Format::bf16, Format::pico12, Format::nvfp4}) {
+    for (int rows : {6, 17, 43}) check_compact_head(format, rows, stream);
     check_shards(format, 6, 7, stream);
     check_shards(format, 17, 137, stream);
     check_shards(format, 43, 137, stream);

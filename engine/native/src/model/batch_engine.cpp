@@ -1,4 +1,5 @@
 #include "model/batch_engine.h"
+#include "model/batch_profile.h"
 
 #include "core/device.h"
 #include "kernels/batch/batch.h"
@@ -135,7 +136,8 @@ std::vector<float> BatchDraftSupport::proposal_temperatures(std::span<const std:
   return temperatures;
 }
 
-void BatchDraftSupport::download(const BatchDFlash2::Drafts& drafts, std::size_t sequences, cudaStream_t stream) {
+void BatchDraftSupport::download(const BatchDFlash2::Drafts& drafts, std::size_t sequences, cudaStream_t stream,
+                                 BatchProfile* profile) {
   const std::size_t count = sequences * G;
   const std::size_t ids_bytes = count * kSupport * sizeof(std::int32_t);
   const std::size_t probs_bytes = count * kSupport * sizeof(float);
@@ -157,9 +159,14 @@ void BatchDraftSupport::download(const BatchDFlash2::Drafts& drafts, std::size_t
     probs = probs_base;
     picked = picked_base;
   }
+  if (profile) profile->transfer.begin(stream, "d2h");
   CUDA_CHECK(cudaMemcpyAsync(download_ids_.data(), ids, ids_bytes, cudaMemcpyDeviceToHost, stream));
   CUDA_CHECK(cudaMemcpyAsync(download_probs_.data(), probs, probs_bytes, cudaMemcpyDeviceToHost, stream));
   CUDA_CHECK(cudaMemcpyAsync(download_picked_.data(), picked, picked_bytes, cudaMemcpyDeviceToHost, stream));
+  if (profile) {
+    profile->transfer.mark(stream, nullptr);
+    profile->collect(profile->transfer, "dflash2");
+  }
 }
 
 void BatchDraftSupport::store(std::span<const std::int32_t> slots) {
@@ -371,7 +378,7 @@ static std::unique_ptr<TpRuntime> make_batch_tp(const BatchEngineOptions& o) {
   RuntimeOptions ro;
   ro.model_dir = o.model_dir;
   ro.max_ctx = o.ctx;
-  ro.dense_fp8 = false;
+  ro.dense_fp8 = o.dense_fp8;
   ro.dense_pico12 = o.dense_pico12;
   ro.kv_fp8 = o.kv_fp8;
   ro.kv_q4 = o.kv_q4;
@@ -385,21 +392,28 @@ static std::unique_ptr<TpRuntime> make_batch_tp(const BatchEngineOptions& o) {
 }
 
 BatchEngine::BatchEngine(const BatchEngineOptions& o)
-    : ablated_(!o.ablation.empty()),
+    : profile_(o.profile), ablated_(!o.ablation.empty()), short_prefill_(batch_short_prefill_enabled(o.tp.size > 1)),
       prefill_chunk_(o.prefill_chunk),
       spec_(o.spec),
       spec_threshold_(o.spec_threshold),
       spec_min_(std::max(0, std::min(o.spec_min, o.spec))),
       tp_(make_batch_tp(o)),
-      w_(load_weights(o.model_dir, /*dense_fp8=*/false, stream_.s, o.head_nvfp4,
+      w_(load_weights(o.model_dir, o.dense_fp8, stream_.s, o.head_nvfp4,
                       tp_ ? tp_->layout : TpLayout{}, o.dense_pico12)),
       abl_(load_ablation(o.ablation)),
       st_(make_batch_state(o.slots, o.ctx, o.kv_fp8, tp_ ? tp_->layout : TpLayout{}, o.kv_q4, o.kv_12)),
       pf_(std::make_unique<Prefiller>(w_, abl_, o.prefill_chunk, stream_.s, tp_.get())),
-      dec_(std::make_unique<BatchDecoder>(w_, abl_, st_, o.slots, stream_.s, 8, tp_.get())),
+      batch_head_(w_.unembed.fp8() && !w_.unembed_nvfp4.codes
+                      ? load_head(o.model_dir, false, false, stream_.s, batch_head_storage_, tp_ ? tp_->layout : TpLayout{}).dense
+                      : Dense{}),
+      dec_(std::make_unique<BatchDecoder>(w_, abl_, st_, o.slots, stream_.s, 8, tp_.get(),
+                                          batch_head_.w.data ? &batch_head_ : nullptr, profile_)),
       chunk_(std::size_t(std::max(o.prefill_chunk, 1)) * 4),
       logits_(std::size_t(UNPADDED_VOCAB) * 4),
-      first_(4) {
+      first_(4), draws_(o.seed - 1) {
+  const unsigned admission_policy = unsigned(short_prefill_) | (unsigned(profile_ != nullptr) << 1);
+  if (tp_ && !tp_->agree(admission_policy, stream_.s))
+    throw std::invalid_argument("BatchEngine: TP ranks disagree on profiling or short admission");
   if (spec_ < 0 || spec_ > G) throw std::invalid_argument("BatchEngine: spec must be in 0..7");
   if (!(spec_threshold_ >= 0.f && spec_threshold_ < 1.f))
     throw std::invalid_argument("BatchEngine: spec_threshold must be in [0, 1)");
@@ -439,7 +453,7 @@ BatchEngine::BatchEngine(const BatchEngineOptions& o)
         }
         dflash2_ = std::make_unique<BatchDFlash2>(dir, w_, o.slots, o.slots, stream_.s,
                                                   BatchDFlash2::default_precision(), BatchDFlash2::default_kv_fp8(),
-                                                  head_ovr, dflash2_head_.get());
+                                                  head_ovr, dflash2_head_.get(), profile_);
       }
     }
     if (use_dflash2 && dec_->reject_enabled()) draft_support_ = BatchDraftSupport(o.slots, tp_.get());
@@ -467,11 +481,24 @@ std::string BatchEngine::model_id() const { return ablated_ ? "inkling-2-mini-ab
 
 std::size_t BatchEngine::device_bytes() const {
   std::size_t extra = 0;
+  for (const auto& b : batch_head_storage_) extra += b.bytes;
   for (const auto& b : dflash2_head_storage_) extra += b.bytes;
   return st_.device_bytes() + dec_->device_bytes() + pf_->device_bytes() + chunk_.bytes + logits_.bytes + first_.bytes +
          (drafter_ ? drafter_->device_bytes() : 0) + (dflash2_ ? dflash2_->device_bytes() : 0) +
          (dflash2_head_ ? dflash2_head_->device_bytes() : 0) + extra + taps_chunk_.bytes + gathered_.bytes +
          rows_.bytes + draft_bcast_.bytes + draft_support_.device_bytes();
+}
+
+bool batch_short_prefill_enabled(bool tp) {
+  const char* enabled = std::getenv("INGINE_BATCH_SHORT_PREFILL");
+  return tp ? enabled && std::string_view(enabled) == "1" : !enabled || std::string_view(enabled) != "0";
+}
+
+void commit_prompt_taps(BatchDrafter* dspark, BatchDFlash2* dflash2, int n, const int* slots,
+                        const std::int64_t* pos, const int* count, const BatchDecoder& decoder) {
+  const auto staging = decoder.prompt_commit_staging();
+  if (dspark) dspark->commit(n, slots, pos, count, decoder.taps(), staging.first(4 * n));
+  if (dflash2) dflash2->commit(n, slots, pos, count, decoder.taps(), staging.subspan(4 * n));
 }
 
 std::vector<std::int32_t> BatchEngine::admit(std::span<const Admission> requests) {
@@ -494,11 +521,11 @@ std::vector<std::int32_t> BatchEngine::admit(std::span<const Admission> requests
     }
     if (drafter_) drafter_->reset_slot(a.slot);
     if (dflash2_) dflash2_->reset_slot(a.slot);
-    if (P <= kStepPrefill && P + 8 <= st_.ctx) together.push_back(i);
+    if (short_prefill_ && P <= kStepPrefill && P + 8 <= st_.ctx) together.push_back(i);
     else prefill_one(a, first[i]);
   }
   if (!together.empty()) prefill_together(requests, together, first);
-  CUDA_CHECK(cudaStreamSynchronize(stream_.s));
+  else CUDA_CHECK(cudaStreamSynchronize(stream_.s));
   if (spec_ > 0 && !requests.empty()) {  // drafts after the first tokens
     const int n = int(requests.size());
     slot_.resize(std::size_t(n)), anchor_.resize(std::size_t(n)), next_pos_.resize(std::size_t(n));
@@ -551,32 +578,39 @@ void BatchEngine::prefill_together(std::span<const Admission> requests, std::spa
                                    std::vector<std::int32_t>& first) {
   // per step, every prompt with tokens left feeds its next min(8, left) of them
   std::vector<int> done(which.size(), 0);
-  std::vector<std::size_t> member;  // the step's sequence i is which[member[i]]
-  for (;;) {
-    tok_.clear(), slot_.clear(), pos_.clear(), temp_.clear(), m_.clear(), member.clear();
-    for (std::size_t j = 0; j < which.size(); ++j) {
-      const Admission& a = requests[which[j]];
-      const int left = int(a.prompt.size()) - done[j];
-      if (left <= 0) continue;
-      const int k = std::min(left, 8);
-      tok_.insert(tok_.end(), a.prompt.begin() + done[j], a.prompt.begin() + done[j] + k);
-      slot_.push_back(a.slot), pos_.push_back(done[j]), temp_.push_back(a.temperature), m_.push_back(k);
-      member.push_back(j);
+  std::vector<const int*> pending(which.size());
+  std::vector<int> finishing;
+  std::vector<std::size_t> finished;
+  try {
+    for (;;) {
+      tok_.clear(), slot_.clear(), pos_.clear(), temp_.clear(), m_.clear();
+      finishing.clear(), finished.clear();
+      for (std::size_t j = 0; j < which.size(); ++j) {
+        const Admission& a = requests[which[j]];
+        const int left = int(a.prompt.size()) - done[j];
+        if (left <= 0) continue;
+        const int k = std::min(left, 8);
+        tok_.insert(tok_.end(), a.prompt.begin() + done[j], a.prompt.begin() + done[j] + k);
+        slot_.push_back(a.slot), pos_.push_back(done[j]), temp_.push_back(a.temperature), m_.push_back(k);
+        done[j] += k;
+        if (k == left) {
+          finishing.push_back(int(tok_.size()) - 1);
+          finished.push_back(j);
+        }
+      }
+      const int n = int(slot_.size());
+      if (n == 0) break;
+      const auto got = dec_->prompt_step(n, m_.data(), tok_.data(), slot_.data(), pos_.data(), temp_.data(),
+                                         seed_of(++draws_), finishing);
+      commit_prompt_taps(drafter_.get(), dflash2_.get(), n, slot_.data(), pos_.data(), m_.data(), *dec_);
+      for (std::size_t i = 0; i < finished.size(); ++i) pending[finished[i]] = got.data() + i;
     }
-    const int n = int(slot_.size());
-    if (n == 0) break;
-    const auto got = dec_->step(n, m_.data(), tok_.data(), slot_.data(), pos_.data(), temp_.data(), seed_of(++draws_));
-    offsets(n);
-    for (int i = 0; i < n; ++i) {
-      const std::size_t j = member[std::size_t(i)];
-      done[j] += m_[std::size_t(i)];
-      if (done[j] == int(requests[which[j]].prompt.size()))
-        first[which[j]] = got[std::size_t(off_[std::size_t(i) + 1]) - 1];
-    }
-    keep_ = m_;
-    dec_->accept(keep_.data());  // every prompt row is kept
-    if (drafter_ || dflash2_) commit_kept(n);
+    dec_->finish_prompts();
+  } catch (...) {
+    dec_->abort_prompts();
+    throw;
   }
+  for (std::size_t j = 0; j < which.size(); ++j) first[which[j]] = *pending[j];
 }
 
 void BatchEngine::offsets(int n) {
@@ -629,7 +663,7 @@ void BatchEngine::draft(int n) {
     }
   };
 
-  auto scatter_sync = [&](const std::vector<int>& idx, const std::int32_t* dev_tok, const float* dev_conf) {
+  auto scatter_sync = [&](const std::vector<int>& idx, const std::int32_t* dev_tok, const float* dev_conf, bool profile_transfer = false) {
     const std::size_t sub_cnt = idx.size() * G;
     std::vector<std::int32_t> dt(sub_cnt);
     std::vector<float> dc(sub_cnt);
@@ -640,12 +674,16 @@ void BatchEngine::draft(int n) {
         CUDA_CHECK(cudaMemcpyAsync(base + sub_cnt * 4, dev_conf, sub_cnt * 4, cudaMemcpyDeviceToDevice, stream_.s));
       }
       tp_->broadcast_proposal(draft_bcast_.p, sub_cnt * 8, stream_.s);
+      if (profile_transfer) profile_->transfer.begin(stream_.s, "d2h");
       CUDA_CHECK(cudaMemcpyAsync(dt.data(), base, sub_cnt * 4, cudaMemcpyDeviceToHost, stream_.s));
       CUDA_CHECK(cudaMemcpyAsync(dc.data(), base + sub_cnt * 4, sub_cnt * 4, cudaMemcpyDeviceToHost, stream_.s));
+      if (profile_transfer) profile_->transfer.mark(stream_.s, nullptr);
       tp_->wait(stream_.s);
     } else {
+      if (profile_transfer) profile_->transfer.begin(stream_.s, "d2h");
       CUDA_CHECK(cudaMemcpyAsync(dt.data(), dev_tok, sub_cnt * 4, cudaMemcpyDeviceToHost, stream_.s));
       CUDA_CHECK(cudaMemcpyAsync(dc.data(), dev_conf, sub_cnt * 4, cudaMemcpyDeviceToHost, stream_.s));
+      if (profile_transfer) profile_->transfer.mark(stream_.s, nullptr);
       CUDA_CHECK(cudaStreamSynchronize(stream_.s));
     }
     for (std::size_t k = 0; k < idx.size(); ++k) {
@@ -686,13 +724,22 @@ void BatchEngine::draft(int n) {
     } else if (dflash2_head_) {
       dflash2_head_->run_rows(total_rows);
     }
-    if (sampled) draft_support_.download(d, sl.size(), stream_.s);
-    scatter_sync(df_idx, d.tokens, d.conf);
+    if (profile_) profile_->phases[profile_->phase].proposed_drafts += total_rows;
+    if (sampled) draft_support_.download(d, sl.size(), stream_.s, profile_);
+    scatter_sync(df_idx, d.tokens, d.conf, profile_ != nullptr);
+    if (profile_) {
+      profile_->collect(profile_->transfer, "dflash2");
+    }
     if (sampled) draft_support_.store(sl);
   }
 
   if (!ds_idx.empty()) {
     const int nds = int(ds_idx.size());
+    if (profile_) {
+      auto& phase = profile_->phases[profile_->phase];
+      phase.calls.push_back({"dspark", nds, nds * (spec_ + 1), nds * spec_});
+      phase.proposed_drafts += nds * spec_;
+    }
     for (const int i : ds_idx) {
       batch_slot_draft_budget_[slot_[i]] = spec_;
       draft_support_.clear_support(slot_[i]);
@@ -745,6 +792,7 @@ void BatchEngine::step(std::span<Seq> seqs, std::vector<std::vector<std::int32_t
       dec_->step(n, m_.data(), tok_.data(), slot_.data(), pos_.data(), temp_.data(), seed_of(++draws_), reject);
   verify_seconds_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tv0).count();
   offsets(n);
+  if (profile_) profile_->phases[profile_->phase].steps.push_back({n, off_.back(), 0});
   if (spec_ == 0) {
     for (int i = 0; i < n; ++i) {
       emitted[i].assign(1, got[std::size_t(i)]);
@@ -764,6 +812,12 @@ void BatchEngine::step(std::span<Seq> seqs, std::vector<std::vector<std::int32_t
     emitted[i].assign(row + 1, row + 1 + a);
     emitted[i].push_back(out[a]);
     keep_[i] = a + 1;
+    if (profile_) {
+      auto& phase = profile_->phases[profile_->phase];
+      phase.verified_drafts += K;
+      phase.accepted_drafts += a;
+      phase.steps.back().accepted_drafts += a;
+    }
     spec_accepted_ += std::uint64_t(a);
     spec_rows_ += std::uint64_t(K + 1);
     if (trace_) {
