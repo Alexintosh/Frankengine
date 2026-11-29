@@ -9,7 +9,10 @@
 #include "kernels/prefill/prefill.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <type_traits>
 
@@ -420,31 +423,36 @@ __global__ void __launch_bounds__(ROW_T) gate_inputs_kernel(const RowsT rows, in
 
 // Fused BF16 Tensor Core forget/gain projection + tanh gate + RMSNorm.
 // Eliminates both [T, 64] x [H, 64]^T cuBLAS GEMMs and the 2x[T, H] fpre/gpre DRAM round-trip.
+template <int R>
 struct GateFgSmem {
   alignas(128) uint16_t sA[16][64];     // 2 KB: g16[t0..t0+15, 0..63]
   alignas(128) uint16_t sB[8][16][64];  // 16 KB: per-warp weight tile [16, 64]
-  alignas(128) uint16_t sY[16][H];      // 72 KB: gated output y before RMSNorm
-  alignas(16) float sRed[8][16];        // 512 B: per-warp row sum-of-squares
-  alignas(16) float sRinv[16];          // 64 B: row inverse RMS
+  alignas(128) uint16_t sY[R][H];      // gated output y before RMSNorm
+  alignas(16) float sRed[8][R];        // per-warp row sum-of-squares
+  alignas(16) float sRinv[R];          // row inverse RMS
 };
-static_assert(sizeof(GateFgSmem) <= 99 * 1024);
+static_assert(sizeof(GateFgSmem<16>) <= 99 * 1024);
 
-__global__ void __launch_bounds__(256, 1)
-gate_fg_apply_bf16_kernel(const uint16_t* __restrict__ g16, const uint16_t* __restrict__ w_forget,
-                          const uint16_t* __restrict__ w_gain, const uint16_t* __restrict__ h,
-                          const uint16_t* __restrict__ msg, const float* __restrict__ norm_w, int T,
-                          uint16_t* __restrict__ out) {
+template <int R>
+__device__ __forceinline__ void gate_fg_rows(const uint16_t* __restrict__ g16, const uint16_t* __restrict__ w_forget,
+                                             const uint16_t* __restrict__ w_gain, const uint16_t* __restrict__ h,
+                                             const uint16_t* __restrict__ msg, const float* __restrict__ norm_w,
+                                             int T, uint16_t* __restrict__ out) {
   extern __shared__ __align__(128) unsigned char smem_raw[];
-  auto& sm = *reinterpret_cast<GateFgSmem*>(smem_raw);
+  auto& sm = *reinterpret_cast<GateFgSmem<R>*>(smem_raw);
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int grp = lane >> 2, t4 = lane & 3;
-  const int t0 = blockIdx.x * 16;
+  const int t0 = blockIdx.x * R;
+  // The split CTA owns a subgroup of the original m16 tile. Keep each
+  // token in its original MMA lane and compact only its epilogue scratch.
+  const int first = R == 16 ? 0 : (t0 & 15);
 
   // Load 16x64 BF16 g16 tile (128 uint4 loads -> first 128 threads).
   if (tid < 128) {
     const int r = tid >> 3, c8 = (tid & 7) * 8;
-    if (t0 + r < T)
-      *reinterpret_cast<uint4*>(&sm.sA[r][c8]) = *reinterpret_cast<const uint4*>(g16 + size_t(t0 + r) * 64 + c8);
+    if (unsigned(r - first) < R && t0 + r - first < T)
+      *reinterpret_cast<uint4*>(&sm.sA[r][c8]) =
+          *reinterpret_cast<const uint4*>(g16 + size_t(t0 + r - first) * 64 + c8);
     else
       *reinterpret_cast<uint4*>(&sm.sA[r][c8]) = make_uint4(0, 0, 0, 0);
   }
@@ -459,8 +467,8 @@ gate_fg_apply_bf16_kernel(const uint16_t* __restrict__ g16, const uint16_t* __re
   }
 
   float ss0 = 0.f, ss1 = 0.f;
-  const int r0 = grp, r1 = grp + 8;
-  const bool v0 = (t0 + r0) < T, v1 = (t0 + r1) < T;
+  const int r0 = grp - first, r1 = r0 + 8;
+  const bool v0 = unsigned(r0) < R && t0 + r0 < T, v1 = unsigned(r1) < R && t0 + r1 < T;
   const size_t h_off0 = size_t(t0 + r0) * H, h_off1 = size_t(t0 + r1) * H;
 
   // 8 warps x 16 cols = 128 cols/iter -> 18 iters cover H = 2304.
@@ -533,11 +541,11 @@ gate_fg_apply_bf16_kernel(const uint16_t* __restrict__ g16, const uint16_t* __re
   ss1 += __shfl_xor_sync(0xffffffffu, ss1, 1);
   ss1 += __shfl_xor_sync(0xffffffffu, ss1, 2);
   if (t4 == 0) {
-    sm.sRed[warp][r0] = ss0;
-    sm.sRed[warp][r1] = ss1;
+    if (unsigned(r0) < R) sm.sRed[warp][r0] = ss0;
+    if (unsigned(r1) < R) sm.sRed[warp][r1] = ss1;
   }
   __syncthreads();
-  if (tid < 16) {
+  if (tid < R) {
     float s = 0.f;
 #pragma unroll
     for (int w = 0; w < 8; ++w) s += sm.sRed[w][tid];
@@ -547,7 +555,7 @@ gate_fg_apply_bf16_kernel(const uint16_t* __restrict__ g16, const uint16_t* __re
 
   // Stream normalized output to DRAM with coalesced uint2 (4xBF16) stores.
 #pragma unroll
-  for (int r = warp; r < 16; r += 8) {
+  for (int r = warp; r < R; r += 8) {
     if (t0 + r >= T) continue;
     const float rinv = sm.sRinv[r];
     uint16_t* dst = out + size_t(t0 + r) * H;
@@ -559,6 +567,55 @@ gate_fg_apply_bf16_kernel(const uint16_t* __restrict__ g16, const uint16_t* __re
       store_bf16x4(dst + c, {y[0] * rinv * w4.x, y[1] * rinv * w4.y, y[2] * rinv * w4.z, y[3] * rinv * w4.w});
     }
   }
+}
+
+__global__ void __launch_bounds__(256, 1)
+gate_fg_apply_bf16_kernel(const uint16_t* __restrict__ g16, const uint16_t* __restrict__ forget,
+                          const uint16_t* __restrict__ gain, const uint16_t* __restrict__ h,
+                          const uint16_t* __restrict__ msg, const float* __restrict__ norm_w, int T,
+                          uint16_t* __restrict__ out) {
+  gate_fg_rows<16>(g16, forget, gain, h, msg, norm_w, T, out);
+}
+
+template <int R>
+__global__ void __launch_bounds__(256, 1)
+grouped_gate_fg_kernel(const __grid_constant__ GateRowsBf16 rows, const uint16_t* g16, const uint16_t* w_forget,
+                          const uint16_t* w_gain, const float* norm_w, int T, uint16_t* out) {
+  const int g = blockIdx.y;
+  const auto* h = reinterpret_cast<const uint16_t*>(rows.h[g]);
+  const auto* msg = reinterpret_cast<const uint16_t*>(rows.msg[g]);
+  g16 += size_t(g) * T * 64;
+  w_forget += g * H * 64;
+  w_gain += g * H * 64;
+  norm_w += g * H;
+  out += size_t(g) * T * H;
+  gate_fg_rows<R>(g16, w_forget, w_gain, h, msg, norm_w, T, out);
+}
+
+template <int R, auto Kernel>
+void configure_gate_fg() {
+  constexpr int bytes = sizeof(GateFgSmem<R>);
+  if constexpr (bytes > 48 * 1024) {
+    // The attribute belongs to the current device and kernel specialization.
+    static thread_local int configured_device = -1;
+    int device;
+    if (cudaGetDevice(&device) != cudaSuccess) throw std::runtime_error("gate_fg_apply_bf16: missing device");
+    if (configured_device != device) {
+      if (cudaFuncSetAttribute(Kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes)
+          != cudaSuccess) throw std::runtime_error("gate_fg_apply_bf16: shared memory attribute failed");
+      configured_device = device;
+    }
+  }
+}
+
+template <int R>
+void launch_gate_fg(GateRowsBf16 rows, int G, const __nv_bfloat16* g16, const __nv_bfloat16* forget,
+                    const __nv_bfloat16* gain, const float* norm, int T, __nv_bfloat16* out, cudaStream_t stream) {
+  constexpr int bytes = sizeof(GateFgSmem<R>);
+  configure_gate_fg<R, grouped_gate_fg_kernel<R>>();
+  grouped_gate_fg_kernel<R><<<dim3((T + R - 1) / R, G), 256, bytes, stream>>>(rows,
+      reinterpret_cast<const uint16_t*>(g16), reinterpret_cast<const uint16_t*>(forget),
+      reinterpret_cast<const uint16_t*>(gain), norm, T, reinterpret_cast<uint16_t*>(out));
 }
 
 template <bool FgBf16>
@@ -762,14 +819,37 @@ void gate_apply_bf16(const float* h, const float* msg, const __nv_bfloat16* f, c
 void gate_fg_apply_bf16(const __nv_bfloat16* g16, const __nv_bfloat16* w_forget, const __nv_bfloat16* w_gain,
                         const __nv_bfloat16* h, const __nv_bfloat16* msg, const float* norm_w, int T,
                         __nv_bfloat16* out, cudaStream_t stream) {
-  constexpr int shared_bytes = sizeof(GateFgSmem);
-  static const cudaError_t attr =
-      cudaFuncSetAttribute(gate_fg_apply_bf16_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes);
-  if (attr != cudaSuccess) throw std::runtime_error("gate_fg_apply_bf16: shared memory attribute failed");
-  gate_fg_apply_bf16_kernel<<<(T + 15) / 16, 256, shared_bytes, stream>>>(
+  configure_gate_fg<16, gate_fg_apply_bf16_kernel>();
+  gate_fg_apply_bf16_kernel<<<(T + 15) / 16, 256, sizeof(GateFgSmem<16>), stream>>>(
       reinterpret_cast<const uint16_t*>(g16), reinterpret_cast<const uint16_t*>(w_forget),
       reinterpret_cast<const uint16_t*>(w_gain), reinterpret_cast<const uint16_t*>(h),
       reinterpret_cast<const uint16_t*>(msg), norm_w, T, reinterpret_cast<uint16_t*>(out));
+}
+
+void gate_fg_apply_bf16(GateRowsBf16 rows, int G, const __nv_bfloat16* g16, const __nv_bfloat16* w_forget,
+                        const __nv_bfloat16* w_gain, const float* norm_w, int T, __nv_bfloat16* out,
+                        int sm_count, cudaStream_t stream) {
+  if (G != 1 && G != 3) throw std::invalid_argument("gate_fg_apply_bf16 expects one or three gates");
+  int r = 16;
+  if (sm_count >= 96)
+    while (r > 1 && ((T + r - 1) / r) * G * 10 < sm_count * 9) r /= 2;
+  const char* env = std::getenv("INGINE_GATE_BF16_ROWS");
+  if (env && *env && std::strcmp(env, "0") != 0) {
+    int forced = 0;
+    const char* end = env + std::strlen(env);
+    const auto parsed = std::from_chars(env, end, forced);
+    if (parsed.ec != std::errc{} || parsed.ptr != end) throw std::invalid_argument("invalid INGINE_GATE_BF16_ROWS");
+    r = forced;
+  }
+  auto launch = [&]<int R>() { launch_gate_fg<R>(rows, G, g16, w_forget, w_gain, norm_w, T, out, stream); };
+  switch (r) {
+    case 1: launch.template operator()<1>(); break;
+    case 2: launch.template operator()<2>(); break;
+    case 4: launch.template operator()<4>(); break;
+    case 8: launch.template operator()<8>(); break;
+    case 16: launch.template operator()<16>(); break;
+    default: throw std::invalid_argument("INGINE_GATE_BF16_ROWS must be 0, 1, 2, 4, 8 or 16");
+  }
 }
 
 

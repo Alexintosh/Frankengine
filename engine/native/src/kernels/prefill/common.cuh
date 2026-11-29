@@ -102,4 +102,42 @@ __device__ __forceinline__ int swz(int row, int chunk) {
   return row * (Chunks * 8) + ((chunk ^ (row & 7)) << 3);
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+__device__ __forceinline__ uint32_t cvt_e4m3x4(float v0, float v1, float v2, float v3) {
+  const __nv_fp8x2_storage_t lo = __nv_cvt_float2_to_fp8x2(make_float2(v0, v1), __NV_SATFINITE, __NV_E4M3);
+  const __nv_fp8x2_storage_t hi = __nv_cvt_float2_to_fp8x2(make_float2(v2, v3), __NV_SATFINITE, __NV_E4M3);
+  return uint32_t(lo) | (uint32_t(hi) << 16);
+}
+
+__device__ __forceinline__ int mx_exp(float amax) {
+  if (!(amax > 0.f)) return -127;
+  int ex;
+  const float m = frexpf(__fdiv_rn(amax, 448.f), &ex);
+  return max(m == 0.5f ? ex - 1 : ex, -127);
+}
+
+__device__ __forceinline__ float mx_inv(int e) { return __int_as_float((127 - e) << 23); }
+
+template <int TidB>
+__device__ __forceinline__ void mma_nvfp4(float (&d)[4], const unsigned (&a)[4], unsigned b0, unsigned b1,
+                                          unsigned sfa, unsigned sfb) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::4X.f32.e2m1.e2m1.f32.ue4m3 "
+      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {0, 0}, %11, {0, %12};\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb), "n"(TidB));
+}
+
+template <int ByteId, int TidB>
+__device__ __forceinline__ void mma_mxfp8(float (&d)[4], const unsigned (&a)[4], unsigned b0, unsigned b1,
+                                          unsigned sfa, unsigned sfb) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0 "
+      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {%12, 0}, %11, {%12, %13};\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb), "n"(ByteId), "n"(TidB));
+}
+
+#endif
+
 }  // namespace ingine::kernels::prefill

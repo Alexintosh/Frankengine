@@ -3,7 +3,7 @@
 # pull all JSON/log artifacts to local ./colab-g4-results/, and optionally stop the VM (--auto-stop).
 #
 # Usage:
-#   ./bench.sh [--session frank-g4] [--suite spark-bench|matrix|both] [--preset fp8|exact|both]
+#   ./bench.sh [--session frank-g4] [--suite spark-bench|matrix|both] [--preset fp8|exact|both] [--batch-moe-native]
 #              [--steps "sbf think dt lc needle guard"] [--out-dir ./colab-g4-results] [--auto-stop]
 #
 # Examples:
@@ -29,6 +29,7 @@ KEY="${COLAB_SSH_KEY:-$HOME/.ssh/id_ed25519_colab}"
 SESSION="frank-g4"
 SUITE="spark-bench"
 PRESET="fp8"
+BATCH_MOE_NATIVE=0
 STEPS="sbf think dt lc needle guard"
 OUT_ROOT="${SCRIPT_DIR}/../../colab-g4-results"
 AUTO_STOP="0"
@@ -36,6 +37,7 @@ REMOTE_PORT="8834"
 
 while [ $# -gt 0 ]; do
   case "$1" in
+    --batch-moe-native) BATCH_MOE_NATIVE=1; shift ;;
     --session|-s) SESSION="$2"; shift 2 ;;
     --suite)      SUITE="$2"; shift 2 ;;
     --preset)     PRESET="$2"; shift 2 ;;
@@ -75,6 +77,7 @@ PRESET_MODE="$2"
 STEPS="$3"
 REMOTE_PORT="$4"
 RUN_ID="$5"
+BATCH_MOE_NATIVE="${6:-0}"
 
 OUT_BASE="/content/frank-bench-out/${RUN_ID}"
 mkdir -p "$OUT_BASE"
@@ -98,10 +101,10 @@ restart_preset() {
   source /content/frank-serve-env.sh
   if [ "$p" = "exact" ]; then
     export DENSE_FP8=0 KV_FP8=0 KV_RING_FP8=0 HEAD_NVFP4=0 DENSE_PICO12=1 CERT_HEAD=1
-    export INGINE_BATCH_DFLASH2_SHORTLIST=1 INGINE_BATCH_TC_MOE=0
+    export INGINE_BATCH_DFLASH2_SHORTLIST=1 INGINE_BATCH_TC_MOE=0 INGINE_BATCH_MOE_NATIVE=0
   else
     export DENSE_FP8=1 KV_FP8=1 KV_RING_FP8=0 HEAD_NVFP4=1 DENSE_PICO12=0 CERT_HEAD=0
-    export INGINE_BATCH_DFLASH2_SHORTLIST=1 INGINE_BATCH_TC_MOE=1 INGINE_BATCH_TC_MOE_MIN_T=512 INGINE_BATCH_TC_MOE_TILE=128
+    export INGINE_BATCH_DFLASH2_SHORTLIST=1 INGINE_BATCH_TC_MOE=1 INGINE_BATCH_MOE_NATIVE="$BATCH_MOE_NATIVE" INGINE_BATCH_TC_MOE_MIN_T=512 INGINE_BATCH_TC_MOE_TILE=128
   fi
   local t0=$SECONDS
   nohup /content/Frankengine/scripts/serve_tp1.sh > "${OUT_BASE}/server-${p}.log" 2>&1 < /dev/null &
@@ -171,7 +174,7 @@ ssh -i "$KEY" \
   -o ServerAliveInterval=20 \
   -o ServerAliveCountMax=6 \
   root@colab \
-  "bash -s -- $(printf '%q ' "$SUITE" "$PRESET" "$STEPS" "$REMOTE_PORT" "$RUN_ID")" \
+  "bash -s -- $(printf '%q ' "$SUITE" "$PRESET" "$STEPS" "$REMOTE_PORT" "$RUN_ID" "$BATCH_MOE_NATIVE")" \
   < "$REMOTE_BENCH" || BENCH_RC=$?
 
 echo "[bench] Pulling artifacts into ${LOCAL_OUT}..."

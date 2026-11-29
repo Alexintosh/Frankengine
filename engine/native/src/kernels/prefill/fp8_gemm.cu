@@ -9,6 +9,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <charconv>
+#include <cstring>
 #include <cstdlib>
 #include <stdexcept>
 
@@ -472,17 +474,16 @@ fp8_gemm_small_kernel(const uint8_t* __restrict__ A, const float* __restrict__ a
 template <bool C_FP32>
 void launch_fp8_dense_gemm(const uint8_t* A, const float* a_scale, int lda,
                            const uint8_t* B, const float* b_scale, int ldb,
-                           void* C, int ldc, int M, int N, int K, cudaStream_t stream, bool legacy) {
-  constexpr int GB10_SMS = 48;
+                           void* C, int ldc, int M, int N, int K, cudaStream_t stream, bool legacy, int sms) {
   const bool keep_legacy_tiles = legacy || M >= 512 || M < 16 || N <= 64;
   const int tiles_128 = ((M + 127) / 128) * ((N + 127) / 128);
-  if (keep_legacy_tiles ? (M > 64 && N > 64) : (tiles_128 >= GB10_SMS)) {
+  if (keep_legacy_tiles ? (M > 64 && N > 64) : (tiles_128 >= sms)) {
     fp8_gemm_128x128_kernel<C_FP32><<<tiles_128, 256, 0, stream>>>(A, a_scale, lda, B, b_scale, ldb, C, ldc, M, N, K);
     return;
   }
 
   const dim3 grid64((N + 63) / 64, (M + 63) / 64);
-  if (keep_legacy_tiles || grid64.x * grid64.y >= GB10_SMS) {
+  if (keep_legacy_tiles || grid64.x * grid64.y >= sms) {
     fp8_gemm_64x64_kernel<C_FP32><<<grid64, 128, 0, stream>>>(A, a_scale, lda, B, b_scale, ldb, C, ldc, M, N, K);
     return;
   }
@@ -491,11 +492,11 @@ void launch_fp8_dense_gemm(const uint8_t* A, const float* a_scale, int lda,
   const dim3 grid32((N + 31) / 32, (M + 31) / 32);
   const dim3 grid16x32(grid32.x, (M + 15) / 16);
   const dim3 grid16((N + 15) / 16, grid16x32.y);
-  if (grid32.x * grid32.y >= GB10_SMS) {
+  if (grid32.x * grid32.y >= sms) {
     fp8_gemm_small_kernel<32, 32, C_FP32><<<grid32, 64, 0, stream>>>(A, a_scale, lda, B, b_scale, ldb, C, ldc, M, N, K);
-  } else if (grid16x32.x * grid16x32.y >= GB10_SMS) {
+  } else if (grid16x32.x * grid16x32.y >= sms) {
     fp8_gemm_small_kernel<16, 32, C_FP32><<<grid16x32, 64, 0, stream>>>(A, a_scale, lda, B, b_scale, ldb, C, ldc, M, N, K);
-  } else if (grid16.x * grid16.y >= GB10_SMS) {
+  } else if (grid16.x * grid16.y >= sms) {
     fp8_gemm_small_kernel<16, 16, C_FP32><<<grid16, 32, 0, stream>>>(A, a_scale, lda, B, b_scale, ldb, C, ldc, M, N, K);
   } else {
     const dim3 grid16x8((N + 7) / 8, grid16x32.y);
@@ -517,18 +518,29 @@ void quantize_fp8_rows(const __nv_bfloat16* x, int ldx, int M, int K, uint8_t* q
 
 void fp8_dense_gemm(const uint8_t* A_q, const float* a_scale, int lda,
                     const void* B_q, const float* b_scale, int ldb,
-                    void* C, int ldc, bool c_fp32, int M, int N, int K, cudaStream_t stream) {
-  if (M <= 0 || N <= 0 || K <= 0 || K % 64 != 0 || lda % 16 != 0 || ldb % 16 != 0)
+                    void* C, int ldc, bool c_fp32, int M, int N, int K, cudaStream_t stream, int sm_count) {
+  if (M <= 0 || N <= 0 || K <= 0 || K % 64 != 0 || lda % 16 != 0 || ldb % 16 != 0 || sm_count <= 0)
     throw std::invalid_argument("fp8_dense_gemm: unsupported shape or alignment");
   static const bool legacy = [] {
     const char* value = std::getenv("INGINE_FP8_GEMM_LEGACY");
     return value && value[0] == '1' && value[1] == '\0';
   }();
+  static const int override_sms = [] {
+    const char* value = std::getenv("INGINE_FP8_DENSE_SMS");
+    if (!value || !*value) return 0;
+    const char* end = value + std::strlen(value);
+    int sms = 0;
+    auto parsed = std::from_chars(value, end, sms);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || sms <= 0)
+      throw std::invalid_argument("INGINE_FP8_DENSE_SMS must be a positive integer");
+    return sms;
+  }();
+  const int sms = override_sms ? override_sms : sm_count;
   const auto* b = static_cast<const uint8_t*>(B_q);
   if (c_fp32)
-    launch_fp8_dense_gemm<true>(A_q, a_scale, lda, b, b_scale, ldb, C, ldc, M, N, K, stream, legacy);
+    launch_fp8_dense_gemm<true>(A_q, a_scale, lda, b, b_scale, ldb, C, ldc, M, N, K, stream, legacy, sms);
   else
-    launch_fp8_dense_gemm<false>(A_q, a_scale, lda, b, b_scale, ldb, C, ldc, M, N, K, stream, legacy);
+    launch_fp8_dense_gemm<false>(A_q, a_scale, lda, b, b_scale, ldb, C, ldc, M, N, K, stream, legacy, sms);
 }
 
 }  // namespace ingine::kernels::prefill

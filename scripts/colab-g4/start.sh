@@ -9,6 +9,7 @@
 #
 # Examples:
 #   ./start.sh                          # FP8 flagship (256K + 32x32K BatchDFlash2, Vision ON), fg tunnel
+#   ./start.sh fp8 --batch-moe-native   # experimental native batch MoE below the TC crossover
 #   ./start.sh exact --bg               # 100% bit-exact lossless (PICO12 + CERT_HEAD), bg tunnel
 #   ./start.sh fp8 --no-tunnel          # Provision & start server only (ready for ./bench.sh)
 set -euo pipefail
@@ -38,6 +39,7 @@ KEY="${COLAB_SSH_KEY:-$HOME/.ssh/id_ed25519_colab}"
 REPO_URL="${FRANKENGINE_REPO_URL:-https://github.com/Alexintosh/Frankengine.git}"
 
 PRESET="fp8"
+BATCH_MOE_NATIVE=0
 BRANCH="main"
 CTX="262144"
 MAX_BATCH="32"
@@ -53,6 +55,7 @@ WAIT_FOR_GPU="1"
 
 while [ $# -gt 0 ]; do
   case "$1" in
+    --batch-moe-native) BATCH_MOE_NATIVE=1; shift ;;
     fp8|exact) PRESET="$1"; shift ;;
     --preset)
       [ $# -ge 2 ] || { echo "Missing value for --preset" >&2; exit 1; }
@@ -224,6 +227,7 @@ VISION="$7"
 REMOTE_PORT="$8"
 IS_TTY="${9:-0}"
 KV_RING_FP8="${10:-0}"
+BATCH_MOE_NATIVE="${11:-0}"
 [ -n "${NO_COLOR:-}" ] && IS_TTY=0
 
 if [ "$IS_TTY" -eq 1 ]; then
@@ -361,6 +365,7 @@ sleep 1
 if [ "$PRESET" = "exact" ]; then
   DENSE_FP8=0; KV_FP8=0; KV_RING_FP8=0; HEAD_NVFP4=0; DENSE_PICO12=1; CERT_HEAD=1
   BATCH_TC_MOE=0
+  BATCH_MOE_NATIVE=0
 else
   DENSE_FP8=1; KV_FP8=1; HEAD_NVFP4=1; DENSE_PICO12=0; CERT_HEAD=0
   BATCH_TC_MOE=1
@@ -392,6 +397,7 @@ export DENSE_PICO12="${DENSE_PICO12}"
 export CERT_HEAD="${CERT_HEAD}"
 export PRESET_NAME="${PRESET}"
 export INGINE_BATCH_DFLASH2_SHORTLIST=1
+export INGINE_BATCH_MOE_NATIVE="${BATCH_MOE_NATIVE}"
 export INGINE_BATCH_TC_MOE="${BATCH_TC_MOE}"
 export INGINE_BATCH_TC_MOE_MIN_T=512
 export INGINE_BATCH_TC_MOE_TILE=128
@@ -439,7 +445,7 @@ run_remote_provision() {
       -o ServerAliveCountMax=6 \
       -o ConnectTimeout=25 \
       root@colab \
-      "bash -s -- $(printf '%q ' "$REPO_URL" "$BRANCH" "$PRESET" "$CTX" "$MAX_BATCH" "$BATCH_CTX" "$VISION" "$REMOTE_PORT" "$LOCAL_IS_TTY" "$KV_RING_FP8")" \
+      "bash -s -- $(printf '%q ' "$REPO_URL" "$BRANCH" "$PRESET" "$CTX" "$MAX_BATCH" "$BATCH_CTX" "$VISION" "$REMOTE_PORT" "$LOCAL_IS_TTY" "$KV_RING_FP8" "$BATCH_MOE_NATIVE")" \
       < "$REMOTE_SCRIPT_FILE" || rc=$?
 
     [ "$rc" -eq 0 ] && return 0

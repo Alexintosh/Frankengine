@@ -5,6 +5,7 @@
 #include "kernels/common/pico12.cuh"
 #include "kernels/prefill/prefill.h"
 #include "prefill/prefill_test.h"
+#include "common/scoped_env.h"
 
 #include <algorithm>
 #include <cmath>
@@ -398,10 +399,65 @@ bool test_fp8_dense(Rng& rng) {
   return ok;
 }
 
+void test_grouped_gates(Rng& rng) {
+  constexpr int T = 19, rank = 64;
+  DeviceArray<uint16_t> hidden(rand_bf16(rng, 3 * T * H, 1)), msg(rand_bf16(rng, 3 * T * H, .6));
+  DeviceArray<uint16_t> x(rand_bf16(rng, 3 * T * rank, .4)), forget(rand_bf16(rng, 3 * H * rank, .2)),
+                        gain(rand_bf16(rng, 3 * H * rank, .2));
+  DeviceArray<float> norm(rand_f32(rng, 3 * H, .2, 1));
+  auto bf = [](DeviceArray<uint16_t>& a) { return reinterpret_cast<__nv_bfloat16*>(a.get()); };
+  for (int G : {1, 3}) for (bool shared : {false, true}) {
+    DeviceArray<uint16_t> ref(G * T * H), out(G * T * H);
+    pk::GateRowsBf16 rows{};
+    for (int g = 0; g < G; ++g) {
+      rows.h[g] = bf(hidden) + (shared ? 0 : g * T * H);
+      rows.msg[g] = bf(msg) + g * T * H;
+      pk::gate_fg_apply_bf16(bf(x) + g * T * rank, bf(forget) + g * H * rank, bf(gain) + g * H * rank,
+                             rows.h[g], rows.msg[g], norm.get() + g * H, T, bf(ref) + g * T * H, nullptr);
+    }
+    const auto expected = ref.download();
+    for (const char* r : {"0", "1", "2", "4", "8", "16"}) {
+      ScopedEnv override("INGINE_GATE_BF16_ROWS", r);
+      INGINE_TEST_CUDA(cudaMemset(out.get(), 0xff, out.count * 2));
+      pk::gate_fg_apply_bf16(rows, G, bf(x), bf(forget), bf(gain), norm.get(), T, bf(out), 188, nullptr);
+      const auto got = out.download();
+      INGINE_CHECK(std::memcmp(got.data(), expected.data(), expected.size() * 2) == 0);
+    }
+  }
+}
+
+void test_dense_dispatch(Rng& rng) {
+  constexpr int K = 128, offset = 8;
+  for (auto [M, N] : {std::pair{15, 32}, {17, 81}, {176, 1024}, {340, 2304}, {511, 128}, {512, 128}}) {
+    const int ldc = (N + 31) / 16 * 16;
+    std::vector<uint8_t> a(M * K), b((offset + N) * K);
+    for (auto& v : a) v = e4m3_bits(float(rng.normal()));
+    for (auto& v : b) v = e4m3_bits(float(rng.normal()));
+    DeviceArray<uint8_t> da(a), db(b);
+    DeviceArray<float> sa(rand_f32(rng, M, .1, 1)), sb(rand_f32(rng, offset + N, .1, 1));
+    for (bool f32 : {false, true}) {
+      int bytes = f32 ? 4 : 2;
+      DeviceArray<uint8_t> out(size_t(M) * ldc * bytes);
+      auto run = [&](int sms) {
+        INGINE_TEST_CUDA(cudaMemset(out.get(), 0xa5, out.count));
+        pk::fp8_dense_gemm(da.get(), sa.get(), K, db.get() + offset * K, sb.get() + offset, K,
+                           out.get() + offset * bytes, ldc, f32, M, N, K, nullptr, sms);
+        return out.download();
+      };
+      auto ref = run(48), got = run(188);
+      INGINE_CHECK(std::memcmp(ref.data(), got.data(), got.size()) == 0);
+      for (int m = 0; m < M; ++m) for (int c = 0; c < ldc; ++c)
+        if (c < offset || c >= offset + N) for (int i = 0; i < bytes; ++i)
+          INGINE_CHECK(got[(size_t(m) * ldc + c) * bytes + i] == 0xa5);
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
   if (skip_without_gpu()) return kSkip;
+  ScopedEnv sms("INGINE_FP8_DENSE_SMS"), legacy("INGINE_FP8_GEMM_LEGACY");
   Rng rng(99);
   bool ok = true;
   ok &= test_attn_prep(rng, false, false, 9, 0);
@@ -416,6 +472,8 @@ int main() {
   ok &= test_head(rng, false);
   ok &= test_head(rng, true);
   ok &= test_gemm(rng);
+  test_grouped_gates(rng);
+  test_dense_dispatch(rng);
   ok &= test_fp8_dense(rng);
   ok &= test_taps(rng);
   ok &= test_image_rows(rng);

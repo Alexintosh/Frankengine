@@ -19,17 +19,7 @@
 #include <span>
 #include <string_view>
 
-// Internal BatchDFlash2 selector entry points. Synthetic rows let this test
-// inject missing candidates without loading the draft or target checkpoints.
-namespace ingine::model::batch_dflash2_detail {
-std::size_t selector_lattice_elements(int total_rows);
-void launch_selector(int n, int total_rows, const std::int32_t* ids, const float* unary,
-                     const __nv_bfloat16* projected, const __nv_bfloat16* pred, const __nv_bfloat16* succ,
-                     const std::int32_t* anchors, const std::int32_t* row_map, const std::int32_t* prop_off,
-                     const std::int32_t* prop_cnt, const float* temps, const std::uint64_t* seed, bool cumulative,
-                     float* lattice, std::int32_t* tokens, float* confidence, kernels::draft::DFlash2Support support,
-                     cudaStream_t stream);
-}  // namespace ingine::model::batch_dflash2_detail
+
 
 namespace {
 namespace kd = ingine::kernels::draft;

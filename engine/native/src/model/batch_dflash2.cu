@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <compare>
 #include <cstdio>
@@ -144,13 +145,19 @@ __global__ void rmsnorm_rows(const Bf* x, const Bf* weight, int width, Bf* out) 
   rmsnorm_row(x + off, weight, width, out + off, sums, row_cache);
 }
 
+__device__ __forceinline__ void clear_hidden_row(Bf* out, int row) {
+  auto* dst = reinterpret_cast<uint4*>(out + std::size_t(row) * H);
+  for (int i = threadIdx.x; i < H / 8; i += blockDim.x) dst[i] = make_uint4(0, 0, 0, 0);
+}
+
 // Normalize the budgeted proposal rows of each block into contiguous [total_rows, H].
 __global__ void final_norm_compact(const Bf* __restrict__ x, const Bf* __restrict__ weight,
-                                   const std::int32_t* __restrict__ row_map,
+                                   const std::int32_t* __restrict__ row_map, const int* live_rows,
                                    Bf* __restrict__ out) {
   __shared__ float sums[Threads];
   extern __shared__ uint4 row_cache[];
   const int row = blockIdx.x;
+  if (row >= *live_rows) { clear_hidden_row(out, row); return; }
   const int src_row = row_map[2 * row] * Block + row_map[2 * row + 1] + 1;
   rmsnorm_row(x + std::size_t(src_row) * H, weight, H, out + std::size_t(row) * H, sums, row_cache);
 }
@@ -253,12 +260,18 @@ __global__ void batch_convolution(const Bf* __restrict__ x, const Bf* __restrict
 // One CTA owns the residual and normalization of a row. The last MLP writes compact head rows.
 template <bool Compact>
 __global__ void residual_conv_norm(const Bf* projection, const Bf* coeff, const Bf* base, Bf* residual,
-                                   const Bf* weight, Bf* output, const int* offsets, const int* counts) {
+                                   const Bf* weight, Bf* output, const int* offsets, const int* counts,
+                                   int backbone_rows = 0, int row_capacity = 0, const int* live_rows = nullptr) {
   __shared__ float sums[Threads];
   extern __shared__ uint4 cache[];
   const int row = blockIdx.x;
   int dst = row;
   if constexpr (Compact) {
+    if (row >= backbone_rows) {
+      const int tail = *live_rows + row - backbone_rows;
+      if (tail < row_capacity) clear_hidden_row(output, tail);
+      return;
+    }
     const int edge = row % Block - 1;
     if (edge < 0 || edge >= counts[row / Block]) return;
     dst = offsets[row / Block] + edge;
@@ -368,7 +381,7 @@ __global__ void __launch_bounds__(Threads)
                         const void* __restrict__ v_rings, int layer, const void* __restrict__ block_k,
                         const void* __restrict__ block_v, const std::int32_t* __restrict__ d_slots,
                         const std::int32_t* __restrict__ d_pos, const std::int32_t* __restrict__ d_vbegin,
-                        const std::int32_t* __restrict__ d_vend, int chunks, int chunk_keys,
+                        const std::int32_t* __restrict__ d_vend, int chunks, const int* live_chunk_keys,
                         float* __restrict__ partial_o, float* __restrict__ partial_ml) {
   using namespace nvcuda::wmma;
   __shared__ __align__(32) Bf qs[GqaRows][D];
@@ -391,6 +404,7 @@ __global__ void __launch_bounds__(Threads)
   const int seq_begin = max(vbegin, P - W + 1);
   const int ring_count = max(0, vend - seq_begin);
   const int nkeys = ring_count + Block;
+  const int chunk_keys = *live_chunk_keys;
   const int k0 = chunk * chunk_keys;
   const int kend = min(k0 + chunk_keys, nkeys);
   if (k0 >= nkeys) return;
@@ -523,7 +537,7 @@ __global__ void __launch_bounds__(Threads)
 __global__ void __launch_bounds__(Threads)
     batch_merge_attention(const float* __restrict__ partial_o, const float* __restrict__ partial_ml,
                           const std::int32_t* __restrict__ d_pos, const std::int32_t* __restrict__ d_vbegin,
-                          const std::int32_t* __restrict__ d_vend, int chunks, int chunk_keys, Bf* __restrict__ out) {
+                          const std::int32_t* __restrict__ d_vend, int chunks, const int* live_chunk_keys, Bf* __restrict__ out) {
   __shared__ float factors[MaxChunks];
   __shared__ float denominator;
   const int qidx = blockIdx.x;  // 0..Block*QHeads-1
@@ -540,6 +554,7 @@ __global__ void __launch_bounds__(Threads)
   const int vend = min(d_vend[seq], P);
   const int seq_begin = max(vbegin, P - W + 1);
   const int nkeys = max(0, vend - seq_begin) + Block;
+  const int chunk_keys = *live_chunk_keys;
   const int mine = (nkeys + chunk_keys - 1) / chunk_keys;
 
   if (d == 0) {
@@ -589,8 +604,9 @@ __device__ __forceinline__ float batch_edge_score(const Bf* pred_row, const Bf* 
 __global__ void batch_score_edges(const std::int32_t* __restrict__ ids, const float* __restrict__ unary,
                                   const Bf* __restrict__ projected, const Bf* __restrict__ predecessors,
                                   const Bf* __restrict__ successors, const std::int32_t* __restrict__ anchors,
-                                  const std::int32_t* __restrict__ row_map, float* __restrict__ lattice) {
+                                  const std::int32_t* __restrict__ row_map, const int* live_rows, float* __restrict__ lattice) {
   const int row = blockIdx.x;
+  if (live_rows && row >= *live_rows) return;
   const int seq = row_map[2 * row];
   const int edge = row_map[2 * row + 1];
   const int previous = blockIdx.y;
@@ -777,6 +793,12 @@ __global__ void merge_batch_head_candidates(const head::Candidate* __restrict__ 
 
 int chunk_target(int n) { return std::clamp((TargetChunks + n - 1) / n, 1, MaxChunks); }
 
+std::size_t attention_partial_rows(int max_seqs) {
+  std::size_t chunks = 0;
+  for (int n = 1; n <= max_seqs; ++n) chunks = std::max(chunks, std::size_t(n) * chunk_target(n));
+  return chunks * KVHeads * GqaRows;
+}
+
 struct LinearW {
   const Bf* bf16 = nullptr;
   kbd::Mx mx{};
@@ -808,6 +830,19 @@ struct LayerW {
 // The selector test calls the same dispatcher with synthetic device rows.
 namespace batch_dflash2_detail {
 
+ProposeShape propose_shape(int n, int rows, int max_keys, bool bucketed) {
+  const int target = chunk_target(n);
+  const int live_chunk_keys = GqaTile * (((max_keys + target - 1) / target + GqaTile - 1) / GqaTile);
+  if (!bucketed) return {rows, (max_keys + live_chunk_keys - 1) / live_chunk_keys, live_chunk_keys};
+
+  constexpr std::array buckets{128, 256, 512, 1024, 2048, W - 1 + Block};
+  const auto it = std::lower_bound(buckets.begin(), buckets.end(), max_keys);
+  if (it == buckets.end()) throw std::invalid_argument("propose_shape: max_keys exceeds window capacity");
+  const int bucket = *it;
+  return {std::min(Proposals * n, 32 * ((rows + 31) / 32)),
+          std::min(target, (bucket + 31) / 32), live_chunk_keys};
+}
+
 std::size_t selector_lattice_elements(int total_rows) {
   const char* env = std::getenv("INGINE_BATCH_DFLASH2_FUSED_SELECTOR");
   return env && std::strcmp(env, "0") == 0 ? std::size_t(total_rows) * 16 * 16 : 0;
@@ -817,10 +852,10 @@ void launch_selector(int n, int total_rows, const std::int32_t* ids, const float
                      const Bf* pred, const Bf* succ, const std::int32_t* anchors, const std::int32_t* row_map,
                      const std::int32_t* prop_off, const std::int32_t* prop_cnt, const float* temps,
                      const std::uint64_t* seed, bool cumulative, float* lattice, std::int32_t* tokens,
-                     float* confidence, kernels::draft::DFlash2Support support, cudaStream_t stream) {
+                     float* confidence, kernels::draft::DFlash2Support support, cudaStream_t stream, const int* live_rows) {
   if (lattice) {
     batch_score_edges<<<dim3(total_rows, 16, 16), 32, 0, stream>>>(
-        ids, unary, projected, pred, succ, anchors, row_map, lattice);
+        ids, unary, projected, pred, succ, anchors, row_map, live_rows, lattice);
     batch_walk<<<n, 1, 0, stream>>>(ids, lattice, prop_off, prop_cnt, temps, seed, cumulative, tokens, confidence,
                                     support);
   } else {
@@ -914,7 +949,7 @@ std::size_t BatchDFlash2Head::device_bytes() const { return impl_->bytes + impl_
 struct BatchDFlash2::Impl {
   BatchProfile* profile = nullptr;
   struct ProposeGraphKey {
-    int n, total_rows, chunks, chunk_keys;
+    int n, row_capacity, chunk_capacity;
     auto operator<=>(const ProposeGraphKey&) const = default;
   };
   static constexpr std::size_t MaxProposeGraphs = 128;
@@ -960,8 +995,9 @@ struct BatchDFlash2::Impl {
   MappedHostBuffer pin_commit_slot, pin_commit_pos;
 
   // Propose scratch (M = max_seqs * 8, MH = max_seqs * 7)
-  // Slot, anchor, position, valid bounds, proposal offset/count, then (sequence, step) per compacted row.
-  static constexpr int ProposeFields = 7;
+  // Live row count and chunk width, then seven n-element arrays and the compact (sequence, step) map.
+  static constexpr int LiveFields = 2, ProposeFields = 7;
+  std::size_t prefix_markers = 0;
   std::int32_t* d_propose_params = nullptr;
   float* d_temps_ = nullptr;
   std::uint64_t* d_seed_ = nullptr;
@@ -1053,10 +1089,7 @@ struct BatchDFlash2::Impl {
     if (slots < 1 || max_seqs < 1 || max_seqs > slots)
       throw std::invalid_argument("BatchDFlash2: invalid slots or max_seqs");
     if (!embed || !embed_norm) throw std::invalid_argument("BatchDFlash2: missing target embeddings");
-    const char* graph_env = std::getenv("INGINE_BATCH_DFLASH2_GRAPH");
-    // Opt-in via INGINE_BATCH_DFLASH2_GRAPH=1 (short contexts churn chunk_keys; eager beats graph at <=512 tok).
-    propose_graph_enabled = !sharded_head && s && s != cudaStreamLegacy &&
-                            (graph_env && *graph_env && std::strcmp(graph_env, "0") != 0);
+    propose_graph_enabled = !sharded_head && s && s != cudaStreamLegacy && enabled("INGINE_BATCH_DFLASH2_GRAPH", false);
     if (!sharded_head) {
       head::Nvfp4Matrix target_head;
       if (head_override && head_override->codes && head_override->scales) {
@@ -1203,7 +1236,7 @@ struct BatchDFlash2::Impl {
     // Propose scratch
     const int M = max_seqs * Block;
     const int MH = max_seqs * Proposals;
-    const std::size_t propose_ints = std::size_t(ProposeFields) * max_seqs + std::size_t(2) * MH;
+    const std::size_t propose_ints = LiveFields + std::size_t(ProposeFields) * max_seqs + std::size_t(2) * MH;
     d_propose_params = alloc<std::int32_t>(propose_ints);
     pin_propose_params = MappedHostBuffer(propose_ints * sizeof(std::int32_t));
     d_temps_ = alloc<float>(max_seqs);
@@ -1238,10 +1271,9 @@ struct BatchDFlash2::Impl {
       mx_act_i.sf = alloc<std::uint8_t>(kbd::mx_sf_bytes(M, I));
     }
 
-    std::size_t max_seq_chunks = 0;
-    for (int n = 1; n <= max_seqs; ++n) max_seq_chunks = std::max(max_seq_chunks, std::size_t(n) * chunk_target(n));
-    attn_partial_o = alloc<float>(max_seq_chunks * KVHeads * GqaRows * D);
-    attn_partial_ml = alloc<float>(max_seq_chunks * KVHeads * GqaRows * 2);
+    const auto partial_rows = attention_partial_rows(max_seqs);
+    attn_partial_o = alloc<float>(partial_rows * D);
+    attn_partial_ml = alloc<float>(partial_rows * 2);
 
     if (!sharded_head) {
       head_ws = alloc<std::byte>(kernels::batch::head_topk16_nvfp4_workspace_bytes(MH, draft_head.matrix().rows));
@@ -1405,7 +1437,8 @@ struct BatchDFlash2::Impl {
     if (n < 1 || n > max_seqs) throw std::invalid_argument("BatchDFlash2::propose: n out of range");
     // Wait for the previous step's copies before overwriting the pinned inputs.
     CUDA_CHECK(cudaEventSynchronize(propose_params_copied));
-    auto* p = static_cast<std::int32_t*>(pin_propose_params.data());
+    auto* live = static_cast<std::int32_t*>(pin_propose_params.data());
+    auto* p = live + LiveFields;
     auto* row_map = p + ProposeFields * n;
     int total_rows = 0;
     int max_keys = Block;
@@ -1432,7 +1465,11 @@ struct BatchDFlash2::Impl {
       }
       total_rows += count;
     }
-    const std::size_t param_bytes = std::size_t(ProposeFields * n + 2 * total_rows) * sizeof(std::int32_t);
+    const auto [row_cap, chunk_cap, chunk_keys] =
+        batch_dflash2_detail::propose_shape(n, total_rows, max_keys, propose_graph_enabled);
+    live[0] = total_rows;
+    live[1] = chunk_keys;
+    const std::size_t param_bytes = std::size_t(LiveFields + ProposeFields * n + 2 * total_rows) * sizeof(std::int32_t);
     const std::size_t temp_bytes = std::size_t(n) * sizeof(float);
     auto* staged_temps = static_cast<float*>(pin_temps.data());
     if (temps) {
@@ -1441,54 +1478,68 @@ struct BatchDFlash2::Impl {
       std::fill_n(staged_temps, n, 0.f);
     }
     std::memcpy(pin_seed_.data(), &seed, sizeof(seed));
-    CUDA_CHECK(cudaMemcpyAsync(d_propose_params, p, param_bytes, cudaMemcpyHostToDevice, s));
+    CUDA_CHECK(cudaMemcpyAsync(d_propose_params, live, param_bytes, cudaMemcpyHostToDevice, s));
     CUDA_CHECK(cudaMemcpyAsync(d_temps_, staged_temps, temp_bytes, cudaMemcpyHostToDevice, s));
     CUDA_CHECK(cudaMemcpyAsync(d_seed_, pin_seed_.data(), sizeof(seed), cudaMemcpyHostToDevice, s));
     // Keep the staging event on the stream even when the proposal body is captured.
     CUDA_CHECK(cudaEventRecord(propose_params_copied, s));
 
-    const int target = chunk_target(n);
-    const int chunk_keys = std::max(GqaTile, ((max_keys + target - 1) / target + GqaTile - 1) / GqaTile * GqaTile);
-    const int chunks = (max_keys + chunk_keys - 1) / chunk_keys;
-    const ProposeGraphKey key{n, total_rows, chunks, chunk_keys};
-    const Drafts drafts{tokens, conf, support_ids_, support_probs_, support_picked_};
-    if (propose_graph_enabled) {
-      if (auto it = propose_graphs.find(key); it != propose_graphs.end()) {
-        it->second.launch(s);
-        if (profile) profile->body(profile->propose, "dflash2", n, n * Block, total_rows, true, true);
-        return drafts;
+    const ProposeGraphKey key{n, row_cap, chunk_cap};
+    bool hit = false, eligible = propose_graph_enabled;
+    if (auto it = propose_graphs.find(key); eligible && it != propose_graphs.end()) {
+      it->second.launch(s);
+      hit = true;
+    } else if (eligible && propose_graphs.size() < MaxProposeGraphs && warmed_propose_shapes.contains(key)) {
+      const auto start = std::chrono::steady_clock::now();
+      DecodeGraphDefinition definition;
+      definition.capture(s, [&] { run_propose_prefix(key); });
+      DecodeGraphExecutable executable;
+      executable.instantiate(definition);
+      auto cached = propose_graphs.emplace(key, std::move(executable)).first;
+      warmed_propose_shapes.erase(key);
+      if (propose_graphs.size() == MaxProposeGraphs) warmed_propose_shapes.clear();
+      if (profile) {
+        auto& phase = profile->phases[profile->phase];
+        ++phase.propose_captures;
+        phase.propose_capture_ms += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - start).count();
       }
-      if (propose_graphs.size() < MaxProposeGraphs && warmed_propose_shapes.contains(key)) {
-        DecodeGraphDefinition definition;
-        definition.capture(s, [&] { run_propose(key); });
-        DecodeGraphExecutable executable;
-        executable.instantiate(definition);
-        auto it = propose_graphs.emplace(key, std::move(executable)).first;
-        warmed_propose_shapes.erase(key);
-        if (propose_graphs.size() == MaxProposeGraphs) warmed_propose_shapes.clear();
-        it->second.launch(s);
-        if (profile) profile->body(profile->propose, "dflash2", n, n * Block, total_rows, propose_graph_enabled, false);
-        return drafts;
+      cached->second.launch(s);
+    } else {
+      // Warm the exact captured prefix, including the head's workspace and attributes.
+      run_propose_prefix(key);
+      if (eligible) {
+        if (propose_graphs.size() < MaxProposeGraphs) {
+          if (warmed_propose_shapes.size() == MaxProposeGraphs) warmed_propose_shapes.erase(warmed_propose_shapes.begin());
+          warmed_propose_shapes.insert(key);
+          if (profile) ++profile->phases[profile->phase].propose_first_sightings;
+        } else {
+          eligible = false;
+          if (profile) ++profile->phases[profile->phase].propose_cap_bypasses;
+        }
       }
     }
-
-    // The first eager visit initializes the GEMM plans and head kernel attributes.
-    run_propose(key);
-    if (profile) profile->body(profile->propose, "dflash2", n, n * Block, total_rows, propose_graph_enabled, false);
-    if (propose_graph_enabled && propose_graphs.size() < MaxProposeGraphs) warmed_propose_shapes.insert(key);
-    return drafts;
+    // The cuBLASLt plan is selected by M. Keep that shape exact across replays.
+    if (profile) profile->propose.resume_after_prefix(prefix_markers);
+    run_selector_suffix(n, total_rows, row_cap);
+    if (profile) {
+      profile->phases[profile->phase].propose_padded_rows += row_cap - total_rows;
+      profile->body(profile->propose, "dflash2", n, n * Block, total_rows, eligible, hit, row_cap);
+    }
+    return {tokens, conf, support_ids_, support_probs_, support_picked_};
   }
 
-  void run_propose(const ProposeGraphKey& key) {
-    const auto [n, total_rows, chunks, chunk_keys] = key;
-    const std::int32_t* d_slots = d_propose_params;
-    const std::int32_t* d_anchors = d_propose_params + n;
-    const std::int32_t* d_pos = d_propose_params + 2 * n;
-    const std::int32_t* d_vbegin = d_propose_params + 3 * n;
-    const std::int32_t* d_vend = d_propose_params + 4 * n;
-    const std::int32_t* d_prop_off = d_propose_params + 5 * n;
-    const std::int32_t* d_prop_cnt = d_propose_params + 6 * n;
-    const std::int32_t* d_row_map = d_propose_params + ProposeFields * n;
+  void run_propose_prefix(const ProposeGraphKey& key) {
+    const auto [n, row_cap, chunks] = key;
+    const int* chunk_keys = d_propose_params + 1;
+    const int* d_slots = d_propose_params + LiveFields;
+    const int* d_anchors = d_slots + n;
+    const int* d_pos = d_slots + 2 * n;
+    const int* d_vbegin = d_slots + 3 * n;
+    const int* d_vend = d_slots + 4 * n;
+    const int* d_prop_off = d_slots + 5 * n;
+    const int* d_prop_cnt = d_slots + 6 * n;
+    const int* d_row_map = d_slots + ProposeFields * n;
 
     const int M = n * Block;
 
@@ -1504,6 +1555,8 @@ struct BatchDFlash2::Impl {
 
     // 2. Five DFlash2 layers batched across all M = n * 8 rows
     const dim3 conv_grid((H + Threads - 1) / Threads, M);
+    // Only the fused final layer needs extra CTAs to clear compact padding.
+    const int tail_ctas = propose_graph_enabled ? std::min(31, row_cap - n) : 0;
     for (int l = 0; l < NumLayers; ++l) {
       const LayerW& L = layers[l];
 
@@ -1556,36 +1609,43 @@ struct BatchDFlash2::Impl {
         residual_conv_norm<false><<<M, Threads, H * sizeof(Bf), s>>>(
             projection, coeff, L.mlp_conv_base, x, layers[l + 1].pre, normed, nullptr, nullptr);
       } else {
-        residual_conv_norm<true><<<M, Threads, H * sizeof(Bf), s>>>(
-            projection, coeff, L.mlp_conv_base, x, final_norm, hidden_props, d_prop_off, d_prop_cnt);
+        residual_conv_norm<true><<<M + tail_ctas, Threads, H * sizeof(Bf), s>>>(
+            projection, coeff, L.mlp_conv_base, x, final_norm, hidden_props, d_prop_off, d_prop_cnt, M, row_cap, d_propose_params);
       }
     }
 
-    // 3. Final norm + compact proposal rows into hidden_props [total_rows, H]
-    if (!fused_ops) final_norm_compact<<<total_rows, Threads, H * sizeof(Bf), s>>>(x, final_norm, d_row_map, hidden_props);
+    // 3. Final norm + compact proposal rows into hidden_props [row_cap, H]
+    if (!fused_ops) final_norm_compact<<<row_cap, Threads, H * sizeof(Bf), s>>>(x, final_norm, d_row_map, d_propose_params, hidden_props);
 
     if (profile) profile->propose.mark(s, "head");
     // 4. Target NVFP4 head + top-16 (TP=1 or TP=2 sharded)
-    const std::int32_t* cand_ids = nullptr;
-    const float* cand_vals = nullptr;
     if (sharded_head) {
-      sharded_head->run_rows(total_rows, hidden_props);
-      cand_ids = sharded_head->ids();
-      cand_vals = sharded_head->values();
+      sharded_head->run_rows(row_cap, hidden_props);
     } else {
-      kernels::batch::head_topk16_nvfp4(hidden_props, H, draft_head.matrix(), total_rows, head_ws, top_vals,
+      kernels::batch::head_topk16_nvfp4(hidden_props, H, draft_head.matrix(), row_cap, head_ws, top_vals,
                                         top_ids, s);
-      draft_head.remap_ids(top_ids, total_rows * 16, s);
-      cand_ids = top_ids;
-      cand_vals = top_vals;
+      draft_head.remap_ids(top_ids, row_cap * 16, s);
     }
 
-    if (profile) profile->propose.mark(s, "selector");
+    if (profile) {
+      profile->propose.mark(s, "selector");
+      prefix_markers = profile->propose.marker_count();
+    }
+  }
+
+  void run_selector_suffix(int n, int total_rows, int capacity) {
+    const int* params = d_propose_params + LiveFields;
+    const int* d_anchors = params + n;
+    const int* d_prop_off = params + 5 * n;
+    const int* d_prop_cnt = params + 6 * n;
+    const int* d_row_map = params + ProposeFields * n;
+    const auto* cand_ids = sharded_head ? sharded_head->ids() : top_ids;
+    const auto* cand_vals = sharded_head ? sharded_head->values() : top_vals;
     // 5. Batched DFlash2 path selector
     gemm.run(hidden_props, total_rows, selector_w, Rank, H, projected, s);
-    batch_dflash2_detail::launch_selector(n, total_rows, cand_ids, cand_vals, projected, pred, succ, d_anchors,
+    batch_dflash2_detail::launch_selector(n, capacity, cand_ids, cand_vals, projected, pred, succ, d_anchors,
                                          d_row_map, d_prop_off, d_prop_cnt, d_temps_, d_seed_, cumulative, lattice,
-                                         tokens, conf, {support_ids_, support_probs_, support_picked_}, s);
+                                         tokens, conf, {support_ids_, support_probs_, support_picked_}, s, d_propose_params);
     if (profile) profile->propose.mark(s, nullptr);
   }
 };
@@ -1597,6 +1657,14 @@ BatchDFlash2::BatchDFlash2(const std::filesystem::path& checkpoint, const Weight
                                    sharded_head, profile)) {}
 
 BatchDFlash2::~BatchDFlash2() = default;
+
+batch_dflash2_detail::ProposeScratch batch_dflash2_detail::ProposeScratch::inspect(BatchDFlash2& draft) {
+  auto& d = *draft.impl_;
+  const auto partial_rows = attention_partial_rows(d.max_seqs);
+  return {{d.d_propose_params, d.pin_propose_params.size() / sizeof(int)},
+          {d.attn_partial_o, partial_rows * D}, {d.attn_partial_ml, partial_rows * 2},
+          {d.hidden_props, size_t(d.max_seqs) * Proposals * H}};
+}
 
 void BatchDFlash2::reset_slot(int slot) { impl_->reset_slot(slot); }
 void BatchDFlash2::clone_slot(int src_slot, int dst_slot, int len) { impl_->clone_slot(src_slot, dst_slot, len); }
