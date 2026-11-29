@@ -239,6 +239,10 @@ void moe_down_combine(const MoeExperts& e, const __nv_bfloat16* act, int T, cons
 // TP=2 keeps local expert down products in FP32 until their weighted sum.
 void moe_down_partial(const MoeExperts& e, const __nv_bfloat16* act, int T, const MoeWork& w,
                        float* down, cudaStream_t stream);
+// TP=2 fused scatter-add: zero acc [T,H], scatter-add weighted FP32 down products (no intermediate BF16 rounding),
+// and optionally round into bf16_out when reducing over a BF16 wire.
+void moe_down_partial_combine(const MoeExperts& e, const __nv_bfloat16* act, int T, const MoeWork& w,
+                              const float* weights, float* acc, __nv_bfloat16* bf16_out, cudaStream_t stream);
 void moe_combine_partial(const float* down, const float* wts, int T, float* fp32, __nv_bfloat16* bf16,
                           cudaStream_t stream);
 // out[t] = bf16(sum over slots in order of down[t, slot] * wts[t, slot]), bf16 [T, H].
