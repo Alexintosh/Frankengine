@@ -599,16 +599,16 @@ __device__ __forceinline__ void gate_fg_apply_tile(GateFgSmem& storage, const ui
       if (v0) {
         const uint32_t hu = *reinterpret_cast<const uint32_t*>(h + h_off0 + col);
         const uint32_t mu = *reinterpret_cast<const uint32_t*>(msg + h_off0 + col);
-        const float y0 = __fadd_rn(__fmul_rn(__fsub_rn(1.f, fast_tanh(fv[0])), bf_lo(hu)), __fmul_rn(fast_tanh(gv[0]), bf_lo(mu)));
-        const float y1 = __fadd_rn(__fmul_rn(__fsub_rn(1.f, fast_tanh(fv[1])), bf_hi(hu)), __fmul_rn(fast_tanh(gv[1]), bf_hi(mu)));
+        const float y0 = __fadd_rn(__fmul_rn(__fsub_rn(1.f, tanhf(fv[0])), bf_lo(hu)), __fmul_rn(tanhf(gv[0]), bf_lo(mu)));
+        const float y1 = __fadd_rn(__fmul_rn(__fsub_rn(1.f, tanhf(fv[1])), bf_hi(hu)), __fmul_rn(tanhf(gv[1]), bf_hi(mu)));
         ss0 += y0 * y0 + y1 * y1;
         *reinterpret_cast<uint32_t*>(&sm.sY[r0][col]) = pack_bf16x2(y0, y1);
       }
       if (v1) {
         const uint32_t hu = *reinterpret_cast<const uint32_t*>(h + h_off1 + col);
         const uint32_t mu = *reinterpret_cast<const uint32_t*>(msg + h_off1 + col);
-        const float y2 = __fadd_rn(__fmul_rn(__fsub_rn(1.f, fast_tanh(fv[2])), bf_lo(hu)), __fmul_rn(fast_tanh(gv[2]), bf_lo(mu)));
-        const float y3 = __fadd_rn(__fmul_rn(__fsub_rn(1.f, fast_tanh(fv[3])), bf_hi(hu)), __fmul_rn(fast_tanh(gv[3]), bf_hi(mu)));
+        const float y2 = __fadd_rn(__fmul_rn(__fsub_rn(1.f, tanhf(fv[2])), bf_lo(hu)), __fmul_rn(tanhf(gv[2]), bf_lo(mu)));
+        const float y3 = __fadd_rn(__fmul_rn(__fsub_rn(1.f, tanhf(fv[3])), bf_hi(hu)), __fmul_rn(tanhf(gv[3]), bf_hi(mu)));
         ss1 += y2 * y2 + y3 * y3;
         *reinterpret_cast<uint32_t*>(&sm.sY[r1][col]) = pack_bf16x2(y2, y3);
       }
