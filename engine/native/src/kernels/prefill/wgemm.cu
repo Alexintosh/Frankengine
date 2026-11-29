@@ -22,7 +22,7 @@
 namespace ingine::kernels::prefill {
 namespace {
 
-enum class Mode { Up, Down, DownPartial, DownCombine };
+enum class Mode { Up, Down, DownPartial, DownCombine, DownPartialCombine };
 constexpr int FMT_NVFP4 = 0, FMT_MXFP8 = 1;
 
 constexpr int TN_DEFAULT = 128, BK = 64;
@@ -62,11 +62,13 @@ struct GemmArgs {
 template <Mode MODE>
 __device__ __forceinline__ void store_down(const GemmArgs& g, int pair, int col, float x, float y) {
   const int dst = g.w.pair_dst[pair];
-  if constexpr (MODE == Mode::DownCombine) {
+  if constexpr (MODE == Mode::DownCombine || MODE == Mode::DownPartialCombine) {
     const size_t offset = size_t(dst / kTopK) * kHidden + col;
     const float weight = g.weights[dst];
-    atomicAdd(g.acc + offset, __fmul_rn(round_bf16(x), weight));
-    atomicAdd(g.acc + offset + 1, __fmul_rn(round_bf16(y), weight));
+    const float vx = MODE == Mode::DownCombine ? round_bf16(x) : x;
+    const float vy = MODE == Mode::DownCombine ? round_bf16(y) : y;
+    atomicAdd(g.acc + offset, __fmul_rn(vx, weight));
+    atomicAdd(g.acc + offset + 1, __fmul_rn(vy, weight));
   } else {
     const size_t offset = size_t(dst) * kHidden + col;
     if constexpr (MODE == Mode::DownPartial)
@@ -923,7 +925,7 @@ void launch_rows(const GemmArgs& g, int a_rows, int T, cudaStream_t stream) {
     if (!g.a && (!use_native || FMT != FMT_MXFP8))
       throw std::invalid_argument("prefill MoE down: null activation requires prequantized native MXFP8 input");
   }
-  if constexpr (MODE == Mode::DownCombine) {
+  if constexpr (MODE == Mode::DownCombine || MODE == Mode::DownPartialCombine) {
     const auto err = cudaMemsetAsync(g.acc, 0, size_t(T) * kHidden * sizeof(float), stream);
     if (err != cudaSuccess) throw std::runtime_error(cudaGetErrorString(err));
   }
@@ -1037,6 +1039,21 @@ void moe_down_partial(const MoeExperts& e, const __nv_bfloat16* act, int T, cons
   const int a_rows = T * kTopK;
   if (e.fmt == 0) launch_rows<FMT_NVFP4, Mode::DownPartial, I>(g, a_rows, T, stream);
   else launch_rows<FMT_MXFP8, Mode::DownPartial, I>(g, a_rows, T, stream);
+}
+
+void moe_down_partial_combine(const MoeExperts& e, const __nv_bfloat16* act, int T, const MoeWork& w,
+                              const float* weights, float* acc, __nv_bfloat16* bf16_out, cudaStream_t stream) {
+  constexpr int I = kInter / 2;
+  if (e.inter != I) throw std::invalid_argument("prefill MoE partial combine: expected a TP=2 expert shard");
+  if (!acc) throw std::invalid_argument("prefill MoE partial combine: acc must not be null");
+  GemmArgs g = expert_args(e.w2, e.w2_scale, e.w2_factor, act, w, bf16_out);
+  g.weights = weights;
+  g.acc = acc;
+  if (e.fmt == FMT_NVFP4) launch_rows<FMT_NVFP4, Mode::DownPartialCombine, I>(g, T * kTopK, T, stream);
+  else launch_rows<FMT_MXFP8, Mode::DownPartialCombine, I>(g, T * kTopK, T, stream);
+  if (bf16_out)
+    fp32_to_bf16<<<T, kHidden / 4, 0, stream>>>(reinterpret_cast<const float4*>(acc),
+                                                reinterpret_cast<uint2*>(bf16_out));
 }
 
 }  // namespace ingine::kernels::prefill

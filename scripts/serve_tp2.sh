@@ -4,22 +4,27 @@
 set -euo pipefail
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+FRANK_PROFILE="${FRANK_PROFILE:-gb10-tp2}"
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/config.sh"
 validate_config
 
-[[ -x "$EXE" ]] || fail E_BIN "Missing ingine-serve binary at $EXE; build engine/ first"
+[[ "$DRY_RUN" == "1" || -x "$EXE" ]] || fail E_BIN "Missing ingine-serve binary at $EXE; build engine/ first"
 
-LOCAL_SHA=$(sha256sum "$EXE" | awk '{print $1}')
-REMOTE_DIR="$REMOTE_BASE/serve-$LOCAL_SHA"
-REMOTE_BIN="$REMOTE_DIR/ingine-serve"
+if [[ "$DRY_RUN" == "1" ]]; then
+  REMOTE_BIN="$REMOTE_BASE/serve-dry-run/ingine-serve"
+else
+  LOCAL_SHA=$(sha256sum "$EXE" | awk '{print $1}')
+  REMOTE_DIR="$REMOTE_BASE/serve-$LOCAL_SHA"
+  REMOTE_BIN="$REMOTE_DIR/ingine-serve"
 
-ssh -o BatchMode=yes "$WORKER" "mkdir -p '$REMOTE_DIR'"
-REMOTE_SHA=$(ssh -o BatchMode=yes "$WORKER" "sha256sum '$REMOTE_BIN' 2>/dev/null | awk '{print \$1}'" || true)
-if [[ "$REMOTE_SHA" != "$LOCAL_SHA" ]]; then
-  rsync -az "$EXE" "$WORKER:$REMOTE_BIN"
-  REMOTE_SHA=$(ssh -o BatchMode=yes "$WORKER" "sha256sum '$REMOTE_BIN' | awk '{print \$1}'")
-  [[ "$REMOTE_SHA" == "$LOCAL_SHA" ]] || fail E_SHA "Worker binary SHA-256 mismatch"
+  ssh -o BatchMode=yes "$WORKER" "mkdir -p '$REMOTE_DIR'"
+  REMOTE_SHA=$(ssh -o BatchMode=yes "$WORKER" "sha256sum '$REMOTE_BIN' 2>/dev/null | awk '{print \$1}'" || true)
+  if [[ "$REMOTE_SHA" != "$LOCAL_SHA" ]]; then
+    rsync -az "$EXE" "$WORKER:$REMOTE_BIN"
+    REMOTE_SHA=$(ssh -o BatchMode=yes "$WORKER" "sha256sum '$REMOTE_BIN' | awk '{print \$1}'")
+    [[ "$REMOTE_SHA" == "$LOCAL_SHA" ]] || fail E_SHA "Worker binary SHA-256 mismatch"
+  fi
 fi
 
 ARGS=(
@@ -77,16 +82,31 @@ NET_ENV=(
   "INKLING_TP_SIZE=2"
   "INKLING_TP_WIRE=$TP_WIRE"
   "INKLING_SERVE_CTRL_STDIO=1"
+  "INGINE_PREFILL_FUSED_COMBINE=$PREFILL_FUSED_COMBINE"
   "INGINE_BATCH_MIN_CONCURRENCY=$BATCH_MIN_CONCURRENCY"
   "INGINE_BATCH_PREFILL_CHUNK_WHILE_DECODING=$BATCH_PREFILL_CHUNK_WHILE_DECODING"
   "INGINE_BATCH_DECODE_STEPS_PER_PREFILL=$BATCH_DECODE_STEPS_PER_PREFILL"
   "INGINE_BATCH_SPEC_ADAPTIVE=$BATCH_SPEC_ADAPTIVE"
   "INGINE_BATCH_DFLASH2_MAX_CTX=$BATCH_DFLASH2_MAX_CTX"
+  "INGINE_BATCH_DFLASH2_SHORTLIST=$BATCH_DFLASH2_SHORTLIST"
+  "INGINE_BATCH_TC_MOE=$BATCH_TC_MOE"
+  "INGINE_BATCH_TC_MOE_MIN_T=$BATCH_TC_MOE_MIN_T"
+  "INGINE_BATCH_TC_MOE_TILE=$BATCH_TC_MOE_TILE"
   "INGINE_DFLASH2_SAMPLED=$DFLASH2_SAMPLED"
 )
 
 printf -v REMOTE_CMD '%q ' env "${NET_ENV[@]}" INKLING_COMM_RANK=1 INKLING_TP_RANK=1 \
   "$REMOTE_BIN" --model-dir "$WORKER_MODEL_DIR" "${ARGS[@]}"
+
+if [[ "$DRY_RUN" == "1" ]]; then
+  printf 'DRY_RUN TP=2 profile=%s worker=%s\n' "$FRANK_PROFILE" "$WORKER"
+  printf 'NET_ENV:'
+  printf ' %q' "${NET_ENV[@]}"
+  printf '\nRANK0_CMD:'
+  printf ' %q' "$EXE" --model-dir "$HEAD_MODEL_DIR" "${ARGS[@]}"
+  printf '\nRANK1_CMD: %s\n' "$REMOTE_CMD"
+  exit 0
+fi
 
 exec python3 - "$WORKER" "$REMOTE_CMD" "$EXE" "$HEAD_MODEL_DIR" "${NET_ENV[@]}" -- "${ARGS[@]}" <<'PY'
 import os, signal, subprocess, sys

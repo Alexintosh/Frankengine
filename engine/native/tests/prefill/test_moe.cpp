@@ -346,6 +346,47 @@ bool run(Rng& rng, int fmt, int T) {
       const bool exact = std::memcmp(expected.data(), got.data(), expected.size() * sizeof(float)) == 0;
       std::printf("%s TP shard down (all FP32 bits)\n", exact ? "PASS" : "FAIL");
       ok &= exact;
+
+      // Verify TP=2 fused partial combine (both FP32 wire and BF16 wire) against moe_down_partial + moe_combine_partial.
+      DeviceArray<float> ref_f32(size_t(T) * H), got_f32(size_t(T) * H);
+      DeviceArray<uint16_t> ref_bf16(size_t(T) * H), got_bf16(size_t(T) * H);
+      pk::moe_combine_partial(partial_down.get(), d_wts.get(), T, ref_f32.get(), nullptr, nullptr);
+      pk::moe_combine_partial(partial_down.get(), d_wts.get(), T, nullptr,
+                              reinterpret_cast<__nv_bfloat16*>(ref_bf16.get()), nullptr);
+      INGINE_TEST_CUDA(cudaMemset(got_f32.get(), 0xff, got_f32.count * sizeof(float)));
+      pk::moe_down_partial_combine(ex, input, T, wk, d_wts.get(), got_f32.get(), nullptr, nullptr);
+      const auto rf32 = ref_f32.download();
+      const auto gf32 = got_f32.download();
+      INGINE_TEST_CUDA(cudaMemset(got_f32.get(), 0xff, got_f32.count * sizeof(float)));
+      INGINE_TEST_CUDA(cudaMemset(got_bf16.get(), 0xff, got_bf16.count * sizeof(uint16_t)));
+      pk::moe_down_partial_combine(ex, input, T, wk, d_wts.get(), got_f32.get(),
+                                   reinterpret_cast<__nv_bfloat16*>(got_bf16.get()), nullptr);
+      const auto rbf16 = ref_bf16.download();
+      const auto gbf16 = got_bf16.download();
+      const auto gf32_b = got_f32.download();
+      size_t bad_f32 = 0, bad_bf16 = 0;
+      for (int t = 0; t < T; ++t) {
+        for (int c = 0; c < H; ++c) {
+          const size_t i = size_t(t) * H + c;
+          double exact_sum = 0, mag = 0;
+          for (int k = 0; k < TOPK; ++k) {
+            const int dst = t * TOPK + k;
+            const float prod = got[size_t(dst) * H + c] * wts[dst];
+            exact_sum += prod;
+            mag += std::fabs(prod);
+          }
+          const double limit = TOPK * 0.5 * std::numeric_limits<float>::epsilon() * mag;
+          if (!(std::fabs(gf32[i] - exact_sum) <= limit)) ++bad_f32;
+          if (!(std::fabs(gf32_b[i] - exact_sum) <= limit) || gbf16[i] != bf16_bits(gf32_b[i])) ++bad_bf16;
+          const float ref_v = bf16_val(rbf16[i]);
+          const bool adj = std::signbit(gf32_b[i]) == std::signbit(ref_v) &&
+                           std::abs(int(gbf16[i]) - int(rbf16[i])) <= 1;
+          if (!adj && !(std::fabs(gf32_b[i] - ref_v) <= 1e-4f)) ++bad_bf16;
+        }
+      }
+      std::printf("%s TP=2 fused partial combine: f32_bad=%zu bf16_bad=%zu / %zu\n",
+                  (bad_f32 == 0 && bad_bf16 == 0) ? "PASS" : "FAIL", bad_f32, bad_bf16, rf32.size());
+      ok &= (bad_f32 == 0 && bad_bf16 == 0);
     }
   }
   return ok;
@@ -403,13 +444,100 @@ bool rejects_null_activation() {
       pk::moe_down_partial(ex, nullptr, 1, scratchless, nullptr, nullptr);
       return false;
     } catch (const std::invalid_argument&) {}
+    try {
+      pk::moe_down_partial_combine(ex, nullptr, 1, scratchless, nullptr, nullptr, nullptr, nullptr);
+      return false;
+    } catch (const std::invalid_argument&) {}
   }
   return true;
 }
 
+void bench_tp2() {
+  Rng rng(123);
+  for (int fmt : {0, 1}) {
+    const int Tmax = 8192;
+    const Mat w13 = make_mat(rng, fmt, 2 * (I / 2), H), w2 = make_mat(rng, fmt, H, I / 2);
+    DeviceArray<uint8_t> c13(w13.codes), s13(w13.scales), c2(w2.codes), s2(w2.scales);
+    DeviceArray<float> f13(fmt == 0 ? w13.factor : std::vector<float>(1)),
+        f2(fmt == 0 ? w2.factor : std::vector<float>(1));
+    std::vector<float> logits(size_t(Tmax) * E), bias(E);
+    for (auto& x : logits) x = float(rng.normal() * 2);
+    for (int e = 0; e < E; ++e) bias[e] = e < kAlloc ? float(rng.uniform(-0.1, 0.1)) : -1e30f;
+    std::vector<uint16_t> x(size_t(Tmax) * H);
+    for (auto& v : x) v = bf16_bits(float(rng.normal()));
+    DeviceArray<float> d_logits(logits), d_bias(bias), d_wts(size_t(Tmax) * TOPK);
+    DeviceArray<int> d_idx(size_t(Tmax) * TOPK), counts(E), cursors(E), tiles_n(1),
+        pair_token(size_t(Tmax) * TOPK), pair_dst(size_t(Tmax) * TOPK);
+    DeviceArray<int4> tiles(pk::moe_tiles_capacity(Tmax));
+    DeviceArray<uint16_t> d_x(x), act(size_t(Tmax) * TOPK * (I / 2)), bf16_out(size_t(Tmax) * H);
+    DeviceArray<float> partial_down(size_t(Tmax) * TOPK * H), acc(size_t(Tmax) * H);
+    const size_t pairs_max = size_t(Tmax) * TOPK;
+    DeviceArray<uint8_t> codes(std::max(size_t(Tmax) * H, pairs_max * (I / 2))),
+        scales(std::max(size_t(Tmax) * (H / 16), pairs_max * ((I / 2 / 16 + 3) / 4 * 4)));
+    DeviceArray<float> factors(pairs_max);
+    pk::MoeWork wk{counts.get(), tiles_n.get(), tiles.get(), pair_token.get(), pair_dst.get(),
+                   codes.get(), scales.get(), factors.get(), cursors.get()};
+    pk::MoeExperts ex{fmt, c13.get(), s13.get(), fmt == 0 ? f13.get() : nullptr, c2.get(), s2.get(),
+                      fmt == 0 ? f2.get() : nullptr, I / 2};
+    cudaEvent_t e0, e1;
+    INGINE_TEST_CUDA(cudaEventCreate(&e0));
+    INGINE_TEST_CUDA(cudaEventCreate(&e1));
+    auto time_ms = [&](auto fn) {
+      for (int w = 0; w < 3; ++w) fn();
+      INGINE_TEST_CUDA(cudaDeviceSynchronize());
+      std::vector<float> ms;
+      for (int r = 0; r < 11; ++r) {
+        INGINE_TEST_CUDA(cudaEventRecord(e0));
+        fn();
+        INGINE_TEST_CUDA(cudaEventRecord(e1));
+        INGINE_TEST_CUDA(cudaEventSynchronize(e1));
+        float t = 0;
+        INGINE_TEST_CUDA(cudaEventElapsedTime(&t, e0, e1));
+        ms.push_back(t);
+      }
+      std::sort(ms.begin(), ms.end());
+      return ms[ms.size() / 2];
+    };
+    for (int T : {512, 1024, 2048, 3072, 4096, 8192}) {
+      INGINE_TEST_CUDA(cudaMemset(counts.get(), 0, E * sizeof(int)));
+      pk::moe_topk(d_logits.get(), d_bias.get(), T, d_idx.get(), d_wts.get(), counts.get(), nullptr);
+      pk::moe_route(d_idx.get(), T, wk, nullptr);
+      const auto* input = pk::moe_gate_up_for_down(ex, reinterpret_cast<const __nv_bfloat16*>(d_x.get()), T, wk,
+                                                   reinterpret_cast<__nv_bfloat16*>(act.get()), nullptr);
+      INGINE_TEST_CUDA(cudaDeviceSynchronize());
+      const float unf_f32 = time_ms([&] {
+        pk::moe_down_partial(ex, input, T, wk, partial_down.get(), nullptr);
+        pk::moe_combine_partial(partial_down.get(), d_wts.get(), T, acc.get(), nullptr, nullptr);
+      });
+      const float fus_f32 = time_ms([&] {
+        pk::moe_down_partial_combine(ex, input, T, wk, d_wts.get(), acc.get(), nullptr, nullptr);
+      });
+      const float unf_bf16 = time_ms([&] {
+        pk::moe_down_partial(ex, input, T, wk, partial_down.get(), nullptr);
+        pk::moe_combine_partial(partial_down.get(), d_wts.get(), T, nullptr,
+                                reinterpret_cast<__nv_bfloat16*>(bf16_out.get()), nullptr);
+      });
+      const float fus_bf16 = time_ms([&] {
+        pk::moe_down_partial_combine(ex, input, T, wk, d_wts.get(), acc.get(),
+                                     reinterpret_cast<__nv_bfloat16*>(bf16_out.get()), nullptr);
+      });
+      std::printf("BENCH_TP2 fmt=%s T=%4d | f32: unfused=%.3fms fused=%.3fms (%+.1f%%) | bf16: unfused=%.3fms fused=%.3fms (%+.1f%%)\n",
+                  fmt == 0 ? "NVFP4" : "MXFP8", T, unf_f32, fus_f32, 100.f * (unf_f32 - fus_f32) / unf_f32,
+                  unf_bf16, fus_bf16, 100.f * (unf_bf16 - fus_bf16) / unf_bf16);
+    }
+    INGINE_TEST_CUDA(cudaEventDestroy(e0));
+    INGINE_TEST_CUDA(cudaEventDestroy(e1));
+  }
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  if (argc > 1 && std::strcmp(argv[1], "--bench-tp2") == 0) {
+    if (skip_without_gpu()) return kSkip;
+    bench_tp2();
+    return 0;
+  }
   INGINE_CHECK(rejects_null_activation());
   std::puts("PASS scratchless down rejects null activations");
   if (skip_without_gpu()) return kSkip;
