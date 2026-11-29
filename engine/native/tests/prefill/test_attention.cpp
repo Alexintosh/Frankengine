@@ -8,9 +8,12 @@
 #include "prefill/prefill_test.h"
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <stdexcept>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 
@@ -192,15 +195,36 @@ bool full_case(Rng& rng, bool fp8, int pos0, int T) {
   return run_attention(name, in, kd.get(), vd.get(), fp8, nullptr, nullptr, L, 0, K, V, kpos, 1);
 }
 
+enum class RingPattern { Gathered, Wrapped, Stale, Shuffled, MultiSlab };
+
 // The device sees the same formats and positions as after ring_gather/attn_prep.
 // Evaluate sampled rows in FP64. Also check bit parity where a same-precision legacy kernel exists.
 template <bool Full, bool Fp8 = Full>
-bool tiled_bias_case(Rng& rng, int hkv, int pos0, int T, int stride, bool stale = false) {
+bool tiled_bias_case(Rng& rng, int hkv, int pos0, int T, int stride, RingPattern pattern = RingPattern::Gathered) {
+  const bool stale = pattern == RingPattern::Stale;
   const int heads = hkv * 3, L = (Full ? pos0 : W) + T;
   Inputs in = make_inputs(rng, T, pos0, hkv, false);
   std::vector<int> kpos(L);
   for (int j = 0; j < L; ++j) kpos[j] = Full ? j : std::max(-1, pos0 - W + j);
-  if (stale) kpos[5] = pos0 + 5;  // distant valid slot forces multiple bias slabs in one explicit key tile
+  const char* pattern_name = "";
+  if (stale) {
+    pattern_name = " stale";
+    kpos[5] = pos0 + 5;  // distant valid slot forces multiple bias slabs in one explicit key tile
+  } else if (pattern == RingPattern::Wrapped) {
+    pattern_name = " wrapped";
+    std::rotate(kpos.begin(), kpos.begin() + W - pos0 % W, kpos.begin() + W);
+  } else if (pattern == RingPattern::Shuffled) {
+    // Preserve min, max and valid count while permuting keys between the two warp loads.
+    pattern_name = " shuffled";
+    std::swap(kpos[65], kpos[126]);
+  } else if (pattern == RingPattern::MultiSlab) {
+    // Every key in tile 1 is visible, spanning 253 distances. Tile 2 is prefetched during its refills.
+    pattern_name = " multi-slab";
+    for (int j = 0; j < 64; ++j) kpos[64 + j] = pos0 - 512 + 4 * j;
+    kpos[160] = -1;
+    kpos[161] = INT_MAX;
+    kpos[162] = 0;
+  }
 
   using Word = std::conditional_t<Fp8, uint8_t, uint16_t>;
   std::vector<float> K(size_t(L) * hkv * D), V(K.size());
@@ -273,7 +297,7 @@ bool tiled_bias_case(Rng& rng, int hkv, int pos0, int T, int stride, bool stale 
   DeviceArray<float> w(weights);
   DeviceArray<int> positions(kpos);
   DeviceArray<int4> bounds((L + 63) / 64);
-  DeviceArray<uint16_t> reference(Full || !Fp8 ? in.q.size() : 0), out(in.q.size());
+  DeviceArray<uint16_t> reference(in.q.size()), out(in.q.size());
   pk::AttnParams p;
   p.hkv = hkv, p.T = T, p.pos0 = pos0, p.L = L, p.window = Full ? 0 : W;
   p.k = k.get(), p.v = v.get(), p.kv_fp8 = Fp8, p.v_fp16 = !Fp8;
@@ -294,31 +318,44 @@ bool tiled_bias_case(Rng& rng, int hkv, int pos0, int T, int stride, bool stale 
   } else {
     p.kpos = positions.get(), p.bounds = bounds.get();
     pk::key_tile_bounds(p.kpos, L, bounds.get(), nullptr);
-    if constexpr (!Fp8) {
-      p.rel_query = query, p.rel_proj = packed_weights;
-      ScopedEnv legacy("INGINE_PREFILL_SLIDING_64", "0");
-      pk::attention(p, nullptr);
+    if constexpr (Fp8) {
+      const auto actual = bounds.download();
+      for (int j0 = 0; j0 < L; j0 += pk::kAttnKeyTile) {
+        int lo = INT_MAX, hi = INT_MIN, valid = 0;
+        bool ordered = true;
+        for (int j = j0; j < std::min(L, j0 + pk::kAttnKeyTile); ++j) {
+          if (kpos[j] < 0) continue;
+          lo = std::min(lo, kpos[j]), hi = std::max(hi, kpos[j]);
+          ++valid;
+          ordered &= int64_t(kpos[j]) == int64_t(kpos[j0]) + j - j0;
+        }
+        const int4 b = actual[j0 / pk::kAttnKeyTile];
+        INGINE_CHECK(b.x == lo && b.y == hi && b.w == (valid > 0));
+        INGINE_CHECK(b.z == (valid == pk::kAttnKeyTile ? (ordered ? 2 : 1) : 0));
+      }
     }
+    p.rel_query = query, p.rel_proj = packed_weights;
+    ScopedEnv legacy(Fp8 ? "INGINE_PREFILL_SLIDING_FP8_OPT" : "INGINE_PREFILL_SLIDING_64", "0");
+    pk::attention(p, nullptr);
   }
   p.rel_query = query, p.rel_proj = packed_weights;
   p.out = reinterpret_cast<__nv_bfloat16*>(out.get());
   // Exercise the default dispatch on the empty ring and the explicit override on populated rings.
   ScopedEnv sliding("INGINE_PREFILL_SLIDING_64", pos0 == 0 ? nullptr : "1");
+  ScopedEnv optimized("INGINE_PREFILL_SLIDING_FP8_OPT", "1");
   pk::attention(p, nullptr);
   INGINE_TEST_CUDA(cudaDeviceSynchronize());
   const auto bits = out.download();
   char name[120];
   std::snprintf(name, sizeof name, "%s BR64 hkv=%d pos0=%d T=%d%s", Full ? "FP8 full" : (Fp8 ? "FP8 sliding" : "sliding"),
-                hkv, pos0, T, stale ? " stale" : "");
+                hkv, pos0, T, pattern_name);
   bool ok = check_oracle(name, in, K, V, kpos, p.window, stride, bits, Fp8 ? 64 : 0);
-  if constexpr (Full || !Fp8) {
-    const auto ref = reference.download();
-    const auto mismatch = std::mismatch(bits.begin(), bits.end(), ref.begin());
-    if (mismatch.first != bits.end()) {
-      std::printf("FAIL %s parity at %zu: got %04x expected %04x\n", name, size_t(mismatch.first - bits.begin()),
-                  unsigned(*mismatch.first), unsigned(*mismatch.second));
-      ok = false;
-    }
+  const auto ref = reference.download();
+  const auto mismatch = std::mismatch(bits.begin(), bits.end(), ref.begin());
+  if (mismatch.first != bits.end()) {
+    std::printf("FAIL %s parity at %zu: got %04x expected %04x\n", name, size_t(mismatch.first - bits.begin()),
+                unsigned(*mismatch.first), unsigned(*mismatch.second));
+    ok = false;
   }
   return ok;
 }
@@ -473,6 +510,21 @@ bool sliding_case(Rng& rng, int pos0, int T, bool stale, int stride) {
 }  // namespace
 
 int main() {
+  // Parse through the public dispatcher before CUDA initialization, including on CPU-only build hosts.
+  constexpr struct { const char* mode; bool valid; } cases[] = {
+      {nullptr, true}, {"", true}, {"auto", true}, {"0", true}, {"1", true}, {"2", false}, {"01", false}, {"yes", false}};
+  for (const auto& [mode, valid] : cases) {
+    ScopedEnv sliding("INGINE_PREFILL_SLIDING_64", "auto");
+    ScopedEnv opt("INGINE_PREFILL_SLIDING_FP8_OPT", mode);
+    try {
+      pk::attention({}, nullptr);
+      INGINE_CHECK(false);
+    } catch (const std::invalid_argument& e) {
+      const std::string_view message(e.what());
+      INGINE_CHECK(valid ? message == "prefill attention: missing argument" :
+                           message.starts_with("INGINE_PREFILL_SLIDING_FP8_OPT "));
+    }
+  }
   for (const char* mode : {"0", "1"}) {
     ScopedEnv fp8("INGINE_PREFILL_FP8_ATTN", mode);
     INGINE_CHECK(!pk::full_attn_rel_supported(true, false, false));
@@ -494,7 +546,7 @@ int main() {
     INGINE_CHECK(!pk::full_attn_rel_supported(false, false, false));
     INGINE_CHECK(!pk::full_attn_rel_supported(true, true, false));
     INGINE_CHECK(!pk::full_attn_rel_supported(true, false, true));
-    Rng sliding_rng(4064);
+    Rng sliding_rng(4064), parity_rng(4564);
     for (int hkv : {HK, HK / 2}) {
       ok &= tiled_bias_case<true>(rng, hkv, 0, 71, 1);
       ok &= tiled_bias_case<true>(rng, hkv, 1000, 100, 1);
@@ -502,11 +554,15 @@ int main() {
       ok &= tiled_bias_case<false>(rng, hkv, 0, 50, 1);
       ok &= tiled_bias_case<false>(rng, hkv, 700, 73, 3);
       ok &= tiled_bias_case<false>(rng, hkv, 5000, 97, 4);
-      ok &= tiled_bias_case<false>(rng, hkv, 5000, 1057, 32, true);
+      ok &= tiled_bias_case<false>(rng, hkv, 5000, 1057, 32, RingPattern::Stale);
       ok &= tiled_bias_case<false, true>(sliding_rng, hkv, 0, 50, 1);
       ok &= tiled_bias_case<false, true>(sliding_rng, hkv, 700, 73, 3);
       ok &= tiled_bias_case<false, true>(sliding_rng, hkv, 5000, 97, 4);
-      ok &= tiled_bias_case<false, true>(sliding_rng, hkv, 5000, 1057, 32, true);
+      ok &= tiled_bias_case<false, true>(parity_rng, hkv, 5000, 43, 8, RingPattern::Wrapped);
+      ok &= tiled_bias_case<false, true>(parity_rng, hkv, 2048, 512, 32);
+      ok &= tiled_bias_case<false, true>(parity_rng, hkv, 2048, 43, 8, RingPattern::Shuffled);
+      ok &= tiled_bias_case<false, true>(parity_rng, hkv, 131072, 43, 8, RingPattern::MultiSlab);
+      ok &= tiled_bias_case<false, true>(sliding_rng, hkv, 5000, 1057, 32, RingPattern::Stale);
     }
   }
   std::printf("%s\n", ok ? "ALL PASS" : "SOME FAILED");

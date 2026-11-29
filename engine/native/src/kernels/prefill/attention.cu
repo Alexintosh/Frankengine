@@ -27,6 +27,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <type_traits>
 
@@ -232,8 +233,8 @@ __device__ __forceinline__ void store_tile(Smem<false>& s, int buf, const std::c
   }
 }
 
-template <int Threads, int Rows>
-__device__ __forceinline__ void load_relative_weights(RelativeTiles<Rows>& rel, const __nv_bfloat16* weights, int lo, int hi) {
+template <int Threads, class Rel>
+__device__ __forceinline__ void load_relative_weights(Rel& rel, const __nv_bfloat16* weights, int lo, int hi) {
   const int tid = threadIdx.x;
   const int cols = hi - lo + 1;
   const int groups = (cols + 7) / 8;
@@ -277,8 +278,8 @@ __device__ __forceinline__ int4 stage_local_tile(Shared& s, const AttnParams& p,
   return bounds;
 }
 
-template <int Rows>
-__device__ __forceinline__ void stage_relative_bias(RelativeTiles<Rows>& rel, int cols, const unsigned (&q)[4], int qr,
+template <class Rel>
+__device__ __forceinline__ void stage_relative_bias(Rel& rel, int cols, const unsigned (&q)[4], int qr,
                                                     int lane) {
   // Same BF16 m16n8k16 dot and rounding as rel_logits_mma_kernel, with distances as the N axis.
   const int groups = (cols + 7) / 8;
@@ -290,7 +291,7 @@ __device__ __forceinline__ void stage_relative_bias(RelativeTiles<Rows>& rel, in
     float bias[4] = {};
     mma_bf16(bias, q, b0, b1);
     const int c = group * 8 + (lane & 3) * 2;
-    if (c < RelativeTiles<Rows>::Cols) {
+    if (c < Rel::Cols) {
       *reinterpret_cast<uint32_t*>(&rel.bias[qr][c]) = pack_bf16x2(bias[0], bias[1]);
       *reinterpret_cast<uint32_t*>(&rel.bias[qr + 8][c]) = pack_bf16x2(bias[2], bias[3]);
     }
@@ -298,13 +299,14 @@ __device__ __forceinline__ void stage_relative_bias(RelativeTiles<Rows>& rel, in
   __syncwarp();
 }
 
-template <int Threads, bool FirstWeightsReady, int Rows>
-__device__ __forceinline__ void local_scores(RelativeTiles<Rows>& rel, const int* kpos, const AttnParams& p,
+template <int Threads, bool FirstWeightsReady, class Rel, class Position>
+__device__ __forceinline__ void local_scores(Rel& rel, const Position* kpos, const AttnParams& p,
                                              int first, int last, bool need_mask, const float (&scale)[2],
                                              const int (&qpos)[2], const unsigned (&relq)[4],
-                                             float (&sc)[BK / 8][4], float (&rmax)[2], int warp, int lane) {
+                                             float (&sc)[BK / 8][4], float (&rmax)[2], int warp, int lane,
+                                             int contiguous_min = -1, int position_base = 0) {
   const int qr = warp * 16 + (lane >> 2);
-  constexpr int kBiasCols = RelativeTiles<Rows>::Cols;
+  constexpr int kBiasCols = Rel::Cols;
   const bool single_slab = last - first < kBiasCols;
   for (int lo = first; lo <= last; lo += kBiasCols) {
     const int hi = min(last, lo + kBiasCols - 1);
@@ -321,7 +323,8 @@ __device__ __forceinline__ void local_scores(RelativeTiles<Rows>& rel, const int
 #pragma unroll
       for (int e = 0; e < 4; ++e) {
         const int r = e >> 1, jl = nt * 8 + (lane & 3) * 2 + (e & 1);
-        const int kp = kpos[jl], d = qpos[r] - kp;
+        const int kp = contiguous_min >= 0 ? contiguous_min + jl : position_base + kpos[jl];
+        const int d = qpos[r] - kp;
         if (need_mask && (kp < 0 || d < 0 || d >= kRelExtent)) {
           sc[nt][e] = -INFINITY;
         } else if (single_slab || (lo <= d && d <= hi)) {
@@ -707,7 +710,6 @@ __device__ __forceinline__ void load_fp8_kv_async(uint8_t* dst_k, uint8_t* dst_v
     cp_async16_ca(dst_k + dst, K + off, src_bytes);
     cp_async16_ca(dst_v + dst, V + off, src_bytes);
   }
-  cp_commit();
 }
 
 __device__ __forceinline__ void load_fp8_v_fragment(uint32_t (&b)[4], const uint8_t* v, int k, int d16, int lane) {
@@ -826,6 +828,7 @@ __global__ void __launch_bounds__(NT, 1) attn_fp8_kernel(const AttnParams p) {
 
   if (ntiles > 0) {
     load_fp8_kv_async<KvHeads, BK8, NT>(s.sK[0], s.sV[0], p, g, first * BK8);
+    cp_commit();
     cp_wait<0>();
   }
   __syncthreads();
@@ -834,8 +837,10 @@ __global__ void __launch_bounds__(NT, 1) attn_fp8_kernel(const AttnParams p) {
   for (int i = 0; i < ntiles; ++i) {
     const int kt = first + i, buf = i & 1;
     const bool more = i + 1 < ntiles;
-    if (more)
+    if (more) {
       load_fp8_kv_async<KvHeads, BK8, NT>(s.sK[buf ^ 1], s.sV[buf ^ 1], p, g, (kt + 1) * BK8);
+      cp_commit();
+    }
 
     const int kmin = kt * BK8;
     const int kmax = min(kmin + BK8 - 1, p.L - 1);
@@ -984,8 +989,33 @@ struct Fp8SmemLocal64 : Fp8Smem64Rel {
 };
 static_assert(sizeof(Fp8SmemLocal64) <= 49152);
 
+struct Fp8SmemLocal64Opt {
+  alignas(128) uint8_t sK[2][BK64 * D];
+  union {
+    alignas(128) uint8_t sV[2][BK64 * D];
+    float qscale[BR64];  // All scales are in registers before the first V prefetch.
+  };
+  alignas(16) uint16_t rel_bias[BR64][RelTiles64::Cols];
+  alignas(16) uint16_t rel_weights[2][RelTiles64::MmaCols][kRel];
+  // The union of all query windows spans at most kRelExtent + BR64 positions.
+  static_assert(kRelExtent + BR64 <= INT16_MAX && kAttnMaxTiles <= UINT8_MAX + 1);
+  int16_t kpos[2][BK64];
+  uint8_t list[kAttnMaxTiles];
+  int nlist;
+
+  struct Slab {
+    static constexpr int Cols = RelTiles64::Cols;
+    uint16_t (&bias)[BR64][Cols];
+    uint16_t (&weights)[RelTiles64::MmaCols][kRel];
+  };
+  __device__ Slab relative(int buf) { return {rel_bias, rel_weights[buf]}; }
+};
+// A 100 KiB carveout holds two CTAs including CUDA's 1 KiB reservation per block.
+static_assert(sizeof(Fp8SmemLocal64Opt) <= 50 * 1024 - 1024);
+
 template <int KvHeads, bool LocalRel, bool Sliding, class Shared>
 __device__ __forceinline__ void attention_fp8_64_body(const AttnParams& p, Shared& s) {
+  constexpr bool Opt = std::is_same_v<Shared, Fp8SmemLocal64Opt>;
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   const int g = blockIdx.y;
   constexpr int Heads = KvHeads * GQA;
@@ -1056,12 +1086,31 @@ __device__ __forceinline__ void attention_fp8_64_body(const AttnParams& p, Share
     if constexpr (Sliding) return int(s.list[i]);
     else return first + i;
   };
+  const int position_base = max(0, qmin - kRelExtent + 1);
   auto stage_tile = [&](int buf, int kt) {
     const int j0 = kt * BK64;
+    int4 b{};
+    if constexpr (Opt) b = __ldg(p.bounds + kt);
     load_fp8_kv_async<KvHeads, BK64, NT64>(s.sK[buf], s.sV[buf], p, g, j0);
-    if constexpr (Sliding) {
-      if (tid < BK64) s.kpos[buf][tid] = j0 + tid < p.L ? __ldg(p.kpos + j0 + tid) : -1;
+    if constexpr (Opt) {
+      const int lo = max(0, qmin - b.y);
+      const int hi = min(kRelExtent - 1, qmax - b.x);
+      auto slab = s.relative(buf);
+      load_relative_weights<NT64>(slab, p.rel_proj, lo, min(hi, lo + RelTiles64::Cols - 1));
     }
+    cp_commit();
+    if constexpr (Sliding) {
+      if ((!Opt || b.z != 2) && tid < BK64) {
+        const int kp = j0 + tid < p.L ? __ldg(p.kpos + j0 + tid) : -1;
+        if constexpr (Opt) {
+          // base - 1 is either negative or outside every row's window.
+          s.kpos[buf][tid] = kp >= position_base && kp <= qmax ? kp - position_base : -1;
+        } else {
+          s.kpos[buf][tid] = kp;
+        }
+      }
+    }
+    return b;
   };
 
   float o[D / 8][4];
@@ -1069,8 +1118,9 @@ __device__ __forceinline__ void attention_fp8_64_body(const AttnParams& p, Share
   for (int i = 0; i < D / 8; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
   float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
 
+  int4 cur_b{};
   if (ntiles > 0) {
-    stage_tile(0, tile_at(0));
+    cur_b = stage_tile(0, tile_at(0));
     cp_wait<0>();
   }
   __syncthreads();
@@ -1165,12 +1215,14 @@ __device__ __forceinline__ void attention_fp8_64_body(const AttnParams& p, Share
 
 #pragma unroll 1
   for (int i = far_tiles; i < ntiles; ++i) {
-    const int kt = tile_at(i), buf = i & 1;
+    const int kt = Opt ? 0 : tile_at(i), buf = i & 1;
     const bool more = i + 1 < ntiles;
 
     int kmin, kmax;
     bool allv;
-    if constexpr (Sliding) {
+    if constexpr (Opt) {
+      kmin = cur_b.x, kmax = cur_b.y, allv = cur_b.z != 0;
+    } else if constexpr (Sliding) {
       const int4 b = __ldg(p.bounds + kt);
       kmin = b.x, kmax = b.y, allv = b.z != 0;
     } else {
@@ -1181,14 +1233,15 @@ __device__ __forceinline__ void attention_fp8_64_body(const AttnParams& p, Share
     const bool need_bias = Sliding || dmin < kRelExtent;
 
     const int rel_lo = max(0, dmin), rel_hi = min(kRelExtent - 1, dmax);
-    if constexpr (LocalRel) {
+    if constexpr (LocalRel && !Opt) {
       if (need_bias) {
         const int first_hi = Sliding ? min(rel_hi, rel_lo + RelTiles64::Cols - 1) : rel_hi;
         load_relative_weights<NT64>(s.rel, p.rel_proj, rel_lo, first_hi);
         cp_commit();
       }
     }
-    if (more) stage_tile(buf ^ 1, tile_at(i + 1));
+    int4 next_b{};
+    if (more) next_b = stage_tile(buf ^ 1, tile_at(i + 1));
 
     float sc[BK64 / 8][4];
 #pragma unroll
@@ -1208,7 +1261,7 @@ __device__ __forceinline__ void attention_fp8_64_body(const AttnParams& p, Share
       }
     }
 
-    if constexpr (LocalRel) {
+    if constexpr (LocalRel && !Opt) {
       if (need_bias) {
         if (more) cp_wait<1>();  // only the younger next-K/V group may remain in flight
         else cp_wait<0>();
@@ -1219,7 +1272,29 @@ __device__ __forceinline__ void attention_fp8_64_body(const AttnParams& p, Share
     }
 
     float rmax[2] = {m[0], m[1]};
-    if constexpr (Sliding) {
+    if constexpr (Opt) {
+      auto slab = s.relative(buf);
+      const bool contiguous = cur_b.z == 2;
+      if (contiguous && !need_mask) {
+        const int qr = warp * 16 + grp;
+        stage_relative_bias(slab, rel_hi - rel_lo + 1, relq, qr, lane);
+#pragma unroll
+        for (int nt = 0; nt < BK64 / 8; ++nt) {
+#pragma unroll
+          for (int e = 0; e < 4; ++e) {
+            const int r = e >> 1, jl = nt * 8 + t4 * 2 + (e & 1);
+            const int offset = (qpos[r] - kmin - rel_lo) - jl;
+            const float scaled = __fmul_rn(sc[nt][e], qsc[r]);
+            const float x = (scaled + bf2f(slab.bias[qr + r * 8][offset])) * kLog2e;
+            sc[nt][e] = x;
+            rmax[r] = fmaxf(rmax[r], x);
+          }
+        }
+      } else {
+        local_scores<NT64, true>(slab, s.kpos[buf], p, rel_lo, rel_hi, need_mask,
+                                 qsc, qpos, relq, sc, rmax, warp, lane, contiguous ? kmin : -1, position_base);
+      }
+    } else if constexpr (Sliding) {
       local_scores<NT64, true>(s.rel, s.kpos[buf], p, rel_lo, rel_hi, need_mask,
                                qsc, qpos, relq, sc, rmax, warp, lane);
     } else {
@@ -1279,6 +1354,7 @@ __device__ __forceinline__ void attention_fp8_64_body(const AttnParams& p, Share
 
     if (more) cp_wait<0>();
     __syncthreads();
+    if constexpr (Opt) cur_b = next_b;
   }
 
   const uint16_t* proj = reinterpret_cast<const uint16_t*>(p.proj);
@@ -1321,9 +1397,29 @@ __global__ void __launch_bounds__(NT64, 2) attn_fp8_local_64_kernel(const AttnPa
 }
 
 template <int KvHeads>
-void launch_fp8_local_64(const AttnParams& p, cudaStream_t stream) {
+__global__ void __launch_bounds__(NT64, 2) attn_fp8_local_64_opt_kernel(const AttnParams p) {
+  extern __shared__ __align__(128) unsigned char smem_raw[];
+  attention_fp8_64_body<KvHeads, true, true>(p, *reinterpret_cast<Fp8SmemLocal64Opt*>(smem_raw));
+}
+
+template <int KvHeads>
+void launch_fp8_local_64(const AttnParams& p, cudaStream_t stream, bool optimized) {
   const dim3 grid((GQA * p.T + BR64 - 1) / BR64, KvHeads);
-  attn_fp8_local_64_kernel<KvHeads><<<grid, NT64, 0, stream>>>(p);
+  if (optimized) {
+    constexpr int bytes = sizeof(Fp8SmemLocal64Opt);
+    static thread_local int configured_device = -1;
+    int device;
+    if (cudaGetDevice(&device) != cudaSuccess) throw std::runtime_error("prefill fp8 sliding attention: device query failed");
+    if (device != configured_device) {
+      const auto err = cudaFuncSetAttribute(attn_fp8_local_64_opt_kernel<KvHeads>,
+                                            cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+      if (err != cudaSuccess) throw std::runtime_error("prefill fp8 sliding attention: shared memory attribute failed");
+      configured_device = device;
+    }
+    attn_fp8_local_64_opt_kernel<KvHeads><<<grid, NT64, bytes, stream>>>(p);
+  } else {
+    attn_fp8_local_64_kernel<KvHeads><<<grid, NT64, 0, stream>>>(p);
+  }
 }
 
 template <int KvHeads, bool LocalRel>
@@ -1407,10 +1503,12 @@ __global__ void ring_update_kernel(const uint4* __restrict__ k_rows, const uint4
 __global__ void bounds_kernel(const int* __restrict__ kpos, int L, int4* __restrict__ bounds) {
   const int tile = blockIdx.x, lane = threadIdx.x;
   int lo = INT_MAX, hi = INT_MIN, valid = 0;
+  int positions[BK / 32];
 #pragma unroll
   for (int i = 0; i < BK / 32; ++i) {
     const int j = tile * BK + i * 32 + lane;
     const int kp = j < L ? kpos[j] : -1;
+    positions[i] = kp;
     if (kp >= 0) {
       lo = min(lo, kp);
       hi = max(hi, kp);
@@ -1423,7 +1521,14 @@ __global__ void bounds_kernel(const int* __restrict__ kpos, int L, int4* __restr
     hi = max(hi, __shfl_xor_sync(0xffffffffu, hi, o));
     valid += __shfl_xor_sync(0xffffffffu, valid, o);
   }
-  if (lane == 0) bounds[tile] = make_int4(lo, hi, valid == BK ? 1 : 0, valid > 0 ? 1 : 0);
+  int all_valid = 0;
+  if (valid == BK) {
+    bool ordered = true;
+#pragma unroll
+    for (int i = 0; i < BK / 32; ++i) ordered &= positions[i] - lo == i * 32 + lane;
+    all_valid = __all_sync(0xffffffffu, ordered) ? 2 : 1;
+  }
+  if (lane == 0) bounds[tile] = make_int4(lo, hi, all_valid, valid > 0 ? 1 : 0);
 }
 
 int fp8_attention_mode() {
@@ -1431,12 +1536,12 @@ int fp8_attention_mode() {
   return (!env || !*env) ? 2 : std::atoi(env);
 }
 
-bool sliding_64_enabled() {
-  const char* env = std::getenv("INGINE_PREFILL_SLIDING_64");
+bool sliding_mode_enabled(const char* name) {
+  const char* env = std::getenv(name);
   const std::string_view mode = env ? env : "";
   if (mode.empty() || mode == "auto" || mode == "1") return true;
   if (mode == "0") return false;
-  throw std::invalid_argument("INGINE_PREFILL_SLIDING_64 must be 0, 1, auto or empty");
+  throw std::invalid_argument(std::string(name) + " must be 0, 1, auto or empty");
 }
 
 }  // namespace
@@ -1447,7 +1552,8 @@ bool full_attn_rel_supported(bool kv_fp8, bool kv_q4, bool kv_kv12) {
 
 void attention(const AttnParams& p, cudaStream_t stream) {
   const int fp8_mma = fp8_attention_mode();
-  const bool sliding_64 = sliding_64_enabled();
+  const bool sliding_64 = sliding_mode_enabled("INGINE_PREFILL_SLIDING_64");
+  const bool sliding_fp8_opt = sliding_mode_enabled("INGINE_PREFILL_SLIDING_FP8_OPT");
   const bool local = p.rel_query || p.rel_proj;
   if (p.T <= 0 || p.L <= 0 || !p.q || !p.k || !p.v || (!local && !p.rel) || !p.proj || !p.out)
     throw std::invalid_argument("prefill attention: missing argument");
@@ -1470,7 +1576,7 @@ void attention(const AttnParams& p, cudaStream_t stream) {
     } else if (p.kv_q4) {
       launch<false, false, KvHeads, false, true>(p, stream);
     } else if (local && sliding) {
-      if (p.kv_fp8) launch_fp8_local_64<KvHeads>(p, stream);
+      if (p.kv_fp8) launch_fp8_local_64<KvHeads>(p, stream, sliding_fp8_opt);
       else if (p.v_fp16 && sliding_64) launch_local_64<KvHeads>(p, stream);
       else if (p.v_fp16) launch<false, true, KvHeads, true, false, true>(p, stream);
       else launch<false, true, KvHeads, true>(p, stream);
