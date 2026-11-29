@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-Frankengine is a C++/CUDA inference engine for **`Inkling-2-Mini` (`30B-A3.6B` Looped MoE)** on NVIDIA Blackwell GPUs — **RTX 5090 / RTX PRO 6000 (`sm_120a`)**, **1× and 2× DGX Spark (`sm_121a`, RoCEv2 TP=2)**, and **B200 / GB200 (`sm_100a`)**. It supports both **FP8** and **100% bit-exact lossless (`PICO12 + CERT_HEAD`)** modes, native **Vision ON**, `256K` context, `BatchDFlash2` (`GAMMA=7`) with AngelSpec `D-cut` and zero-logit-buffer single-pass exact rejection sampling, and an OpenAI-compatible HTTP/SSE server.
+Frankengine is a C++/CUDA inference engine for **`Inkling-2-Mini` (`30B-A3.6B` Looped MoE)** on NVIDIA Blackwell GPUs: **RTX 5090 / RTX PRO 6000 (`sm_120a`)**, **1× and 2× DGX Spark (`sm_121a`, RoCEv2 TP=2)**, and **B200 / GB200 (`sm_100a`)**. It supports both **FP8** and **100% bit-exact lossless (`PICO12 + CERT_HEAD`)** modes, native **Vision ON**, up to **`1M` (`1,048,576`) context**, `BatchDFlash2` (`GAMMA=7`) with AngelSpec `D-cut` and zero-logit-buffer single-pass exact rejection sampling, and an OpenAI-compatible HTTP/SSE server.
 
 <p align="center">
   <img src="docs/assets/frankengine_tp1_leaderboard.png" alt="Inkling-2-Mini 1× DGX Spark Public Recipes Leaderboard (Frankengine TP=1 FP8 & Bit-Exact Lossless)" width="880"/>
@@ -50,35 +50,107 @@ Full tables (including `2× DGX Spark TP=2` RoCEv2, `Decode Table`, `Decode @32K
 
 ## Quick start
 
+### 1. Clone & download weights (~21.2 GB total)
+
 ```bash
-# 1. Clone and download weights (~21.2 GB total)
 git clone https://github.com/Alexintosh/Frankengine.git && cd Frankengine
 hf download thinkingmachines/Inkling-2-Mini --local-dir models/Inkling-2-Mini
 hf download incoai/Inkling-2-Mini-DFlash2 \
   --revision 4f9088ea66c21f2b99ed657d1941c306b03e84d2 \
   --local-dir models/Inkling-2-Mini-DFlash2
+```
 
-# 2. Build TP=1 (ARCH=120a for RTX 5090 / PRO 6000, 121a for DGX Spark, 100a for B200)
-export ARCH=120a
+### 2. Build
+
+- **Single-GPU (`TP=1`)**: set `ARCH=120a` (RTX 5090 / RTX PRO 6000), `ARCH=121a` (1× DGX Spark GB10), or `ARCH=100a` (B200 / GB200):
+
+```bash
+export ARCH=120a   # or 121a / 100a
 cmake -S engine/native -B "engine/native/build-${ARCH}" \
   -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES="$ARCH" \
   -DINKLING_COMM_SOURCE_DIR="" -DINGINE_BUILD_TESTS=OFF
 cmake --build "engine/native/build-${ARCH}" -j "$(nproc)" \
   --target ingine-serve ingine-bench ingine-batch-bench ingine-validate
-
-# 3. Serve OpenAI-compatible API on http://127.0.0.1:8834/v1
-#    (Add DENSE_FP8=0 KV_FP8=0 HEAD_NVFP4=0 DENSE_PICO12=1 CERT_HEAD=1 INGINE_BATCH_TC_MOE=0 for 100% bit-exact lossless)
-BUILD_DIR="$(pwd)/engine/native/build-${ARCH}" \
-HEAD_MODEL_DIR="$(pwd)/models/Inkling-2-Mini" \
-DFLASH2_DIR="$(pwd)/models/Inkling-2-Mini-DFlash2" \
-INGINE_BATCH_DFLASH2_SHORTLIST=1 \
-INGINE_BATCH_TC_MOE=1 INGINE_BATCH_TC_MOE_MIN_T=512 INGINE_BATCH_TC_MOE_TILE=128 \
-./scripts/serve_tp1.sh
 ```
 
-- **32 GB RTX 5090 / autonomous setup:** see [RTX 5090 & Blackwell Runbook](docs/RTX5090_AGENT_RUNBOOK.md).
+- **Dual-Node `2× DGX Spark` (`TP=2` RoCEv2)**: build with the vendored `tp_comm` RDMA transport into `engine/native/build-gb10-tp`:
+
+```bash
+cmake -S engine/native -B engine/native/build-gb10-tp \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=121a \
+  -DINKLING_COMM_SOURCE_DIR="$(pwd)/tp_comm" -DINGINE_BUILD_TESTS=OFF
+cmake --build engine/native/build-gb10-tp -j "$(nproc)" \
+  --target ingine-serve ingine-bench ingine-validate
+```
+
+### 3. Launch by hardware
+
+All launcher scripts serve an OpenAI-compatible API on `http://127.0.0.1:8834/v1` and follow the same precedence order: `scripts/config.sh` defaults < hardware profile < `.env` < `scripts/local.sh` < exported environment variables. Preview any resolved command without starting the server using `DRY_RUN=1`, or run `./scripts/test_launchers.sh` to validate all profiles offline.
+
+#### 1× DGX Spark (`GB10`, 128 GB, `sm_121a`, `TP=1`)
+
+```bash
+# Flagship FP8 + Vision ON (256K solo + 32x32K BatchDFlash2, PREFILL_CHUNK=8192)
+BUILD_DIR="$(pwd)/engine/native/build-121a" ./scripts/serve_tp1.sh
+
+# 100% bit-exact lossless (PICO12 + CERT_HEAD, Vision ON)
+BUILD_DIR="$(pwd)/engine/native/build-121a" \
+  DENSE_FP8=0 KV_FP8=0 HEAD_NVFP4=0 DENSE_PICO12=1 CERT_HEAD=1 \
+  ./scripts/serve_tp1.sh
+
+# Optional: full 1M solo context capacity (1,048,576 tokens, zero speed penalty at 4K-256K)
+BUILD_DIR="$(pwd)/engine/native/build-121a" MAX_CTX=1048576 ./scripts/serve_tp1.sh
+```
+
+#### 2× DGX Spark (`GB10`, `sm_121a`, `TP=2` RoCEv2)
+
+Copy `scripts/local.sh.example` to `scripts/local.sh` and set `WORKER`, `COMM_RENDEZVOUS_IP`, `HEAD_MODEL_DIR`, and `WORKER_MODEL_DIR` for your two nodes ([TP=2 Architecture](docs/tp2_architecture.md)). `serve_tp2.sh` auto-syncs the binary to the worker, defaults to `TP_WIRE=bf16-moe`, `PREFILL_CHUNK=8192`, L2-aware `INGINE_PREFILL_FUSED_COMBINE=auto` (`+31%..+48%` MoE combine on chunks `<= 2048`), and `INGINE_BATCH_DFLASH2_SHORTLIST=1`, forwarding all knobs to both ranks:
+
+```bash
+# Production TP=2 (256K solo + 32x32K batch, bf16-moe wire, PREFILL_CHUNK=8192)
+./scripts/serve_tp2.sh
+
+# Full 1M solo context + 32x32K batch (~46 GiB / 121 GiB per Spark, 75+ GiB free)
+MAX_CTX=1048576 COMM_TIMEOUT_MS=30000 ./scripts/serve_tp2.sh
+
+# Max prefill throughput wire (4,793 tok/s @ 128K, 5,355 tok/s @ 32K)
+TP_WIRE=bf16 ./scripts/serve_tp2.sh
+
+# Run CLI benchmark or validation across both ranks
+./scripts/run_tp2.sh engine/native/build-gb10-tp/apps/bench/ingine-bench \
+  --spec --draft-type hybrid --dflash2-adaptive --dflash2-dir models/Inkling-2-Mini-DFlash2 \
+  --dense-fp8 --kv-fp8 --head-nvfp4 --draft-nvfp4 --prefill-chunk 8192 --long-prompt 32768
+```
+
+#### 1× NVIDIA RTX PRO 6000 Blackwell (`96 GB`, `sm_120a`, `188 SM`)
+
+Uses `engine/native/build-120a`, `256K` solo + `32×32K` batch, Vision ON, `PREFILL_CHUNK=8192`, `INGINE_BATCH_DFLASH2_SHORTLIST=1`, and `INGINE_BATCH_TC_MOE=1` (`fast` preset):
+
+```bash
+# Fast FP8 preset (~54.6 GiB / 96 GiB VRAM, 3 s boot)
+./scripts/serve_rtx_pro_6000.sh fast
+
+# 100% bit-exact lossless preset (PICO12 + CERT_HEAD, ~76.2 GiB VRAM)
+./scripts/serve_rtx_pro_6000.sh exact
+
+# Optional: 64x16K high-concurrency slots with FP8 sliding rings (~56.9 GiB VRAM)
+MAX_BATCH=64 BATCH_CTX=16384 KV_RING_FP8=1 ./scripts/serve_rtx_pro_6000.sh fast
+```
+
 - **One-command Google Colab G4 (RTX PRO 6000 96 GB) + `sparkDash`:** see [Colab G4 Guide](scripts/colab-g4/README.md).
-- **Dual-Node `2× DGX Spark` (`TP=2` RoCEv2):** configure `scripts/local.sh` from `scripts/local.sh.example`, build with `-DINKLING_COMM_SOURCE_DIR="$(pwd)/tp_comm"`, and run `./scripts/serve_tp2.sh` ([TP=2 Architecture](docs/tp2_architecture.md)).
+
+#### 1× NVIDIA RTX 5090 (`32 GB`, `sm_120a`, `170 SM`)
+
+`serve_rtx_5090.sh` ships four VRAM-budgeted 32 GB profiles (all default to `engine/native/build-120a`, Vision OFF, `INGINE_BATCH_DFLASH2_SHORTLIST=1`):
+
+| Command | Context & Batch | KV / Precision | Target Use Case |
+|---|---|---|---|
+| `./scripts/serve_rtx_5090.sh mixed` *(default)* | `128K` solo + `16×4K` batch | FP8 KV + `--kv-ring-fp8` | Daily interactive + multi-agent serving |
+| `./scripts/serve_rtx_5090.sh solo256k` | `256K` solo (`MAX_BATCH=1`) | FP8 KV + BF16 rings (`26.1 GiB`) | Max single-stream speed & 256K eval |
+| `./scripts/serve_rtx_5090.sh batch64` | `128K` solo + `64×1K` batch | `--kv-q4 --kv-ring-fp8` (`28.0 GiB`) | High-concurrency `c=64` batch throughput |
+| `./scripts/serve_rtx_5090.sh exact` | `128K` solo (`MAX_BATCH=1`) | `PICO12 + CERT_HEAD` (BF16 KV) | 100% bit-exact lossless in 32 GB |
+
+For full autonomous setup and troubleshooting on 32 GB cards, see [RTX 5090 & Blackwell Runbook](docs/RTX5090_AGENT_RUNBOOK.md).
 
 ## Documentation
 
