@@ -35,6 +35,72 @@ std::vector<float> rand_f32(Rng& rng, size_t n, double scale, double offset = 0)
 
 double clipf(double sumsq, double thr) { return std::min(thr / (std::sqrt(sumsq) + 1e-6), 1.0); }
 
+// Use the BF16 sliding prep output as the exact pre-quantization reference for both lifetimes.
+void check_fp8_sliding_rows(pk::AttnPrepParams p) {
+  constexpr int W = pk::kRelExtent;
+  const size_t count = size_t(p.T) * KV;
+  DeviceArray<uint16_t> bk(count), bv(count);
+  p.out_fp8 = false, p.k_out = bk.get(), p.v_out = bv.get();
+  pk::attn_prep(p, nullptr);
+  const auto keys = bk.download(), values = bv.download();
+  for (bool ring_fp8 : {false, true}) {
+    const size_t width = ring_fp8 ? 1 : 2;
+    std::vector<uint8_t> expected_k(size_t(W) * KV * width, 0xa5), expected_v = expected_k;
+    std::vector<int64_t> expected_pos(W, -1);
+    DeviceArray<uint8_t> rk(expected_k), rv(expected_v), k(count), v(count);
+    DeviceArray<int64_t> pos(expected_pos);
+    p.out_fp8 = true, p.k_out = k.get(), p.v_out = v.get();
+    p.ring_fp8 = ring_fp8, p.k_ring = rk.get(), p.v_ring = rv.get(), p.ring_pos = pos.get();
+    pk::attn_prep(p, nullptr);
+    const auto chunk_k = k.download(), chunk_v = v.download();
+    std::vector<uint8_t> ring_codes_k(size_t(W) * KV), ring_codes_v(ring_codes_k.size());
+    for (int t = 0; t < p.T; ++t) {
+      const int slot = (p.pos0 + t) % W;
+      for (int c = 0; c < KV; ++c) {
+        const size_t i = size_t(t) * KV + c, j = size_t(slot) * KV + c;
+        const auto kc = e4m3_bits(bf16_val(keys[i])), vc = e4m3_bits(bf16_val(values[i]));
+        INGINE_CHECK(chunk_k[i] == kc && chunk_v[i] == vc);
+        if (t < p.T - W) continue;
+        ring_codes_k[j] = kc, ring_codes_v[j] = vc;
+        if (ring_fp8) {
+          expected_k[j] = kc, expected_v[j] = vc;
+        } else {
+          std::memcpy(expected_k.data() + j * width, &keys[i], width);
+          std::memcpy(expected_v.data() + j * width, &values[i], width);
+        }
+      }
+      if (t >= p.T - W) expected_pos[slot] = p.pos0 + t;
+    }
+    INGINE_CHECK(pos.download() == expected_pos && rk.download() == expected_k && rv.download() == expected_v);
+
+    // Exercise rotated and short physical rings, empty slots with nonzero payloads, and padded positions.
+    for (int ring_rows : {W, 17}) {
+      const int next = p.pos0 + p.T, next_T = 3;
+      const std::vector<uint8_t> initial(size_t(W + next_T) * KV, 0xcd);
+      DeviceArray<uint8_t> gk(initial), gv(initial);
+      DeviceArray<int> gp(std::vector<int>(W + 64, -2));
+      pk::ring_gather(rk.get(), rv.get(), pos.get(), next, next_T, gk.get(), gv.get(), gp.get(), gp.count,
+                      nullptr, HK, ring_rows, false, ring_fp8, true);
+      const auto gathered_k = gk.download(), gathered_v = gv.download();
+      const auto tags = gp.download();
+      for (int r = 0; r < W; ++r) {
+        const int slot = ring_rows == W ? (next + r) % W : r;
+        INGINE_CHECK(tags[r] == (slot < ring_rows ? expected_pos[slot] : -1));
+        for (int c = 0; c < KV; ++c) {
+          const size_t i = size_t(r) * KV + c, j = size_t(slot) * KV + c;
+          INGINE_CHECK(gathered_k[i] == (slot < ring_rows ? ring_codes_k[j] : 0));
+          INGINE_CHECK(gathered_v[i] == (slot < ring_rows ? ring_codes_v[j] : 0));
+        }
+      }
+      const size_t chunk = size_t(W) * KV;
+      INGINE_CHECK(std::equal(initial.begin() + chunk, initial.end(), gathered_k.begin() + chunk));
+      INGINE_CHECK(std::equal(initial.begin() + chunk, initial.end(), gathered_v.begin() + chunk));
+      for (int r = W; r < int(tags.size()); ++r)
+        INGINE_CHECK(tags[r] == (r < W + next_T ? next + r - W : -1));
+    }
+  }
+}
+
 bool test_attn_prep(Rng& rng, bool full, bool fp8, int T, int pos0) {
   const int ld = full ? 8664 : 8600;
   const auto proj = rand_bf16(rng, size_t(T) * ld, 1.0);
@@ -54,6 +120,7 @@ bool test_attn_prep(Rng& rng, bool full, bool fp8, int T, int pos0) {
   INGINE_TEST_CUDA(cudaDeviceSynchronize());
   const auto gq = q.download(), grel = rel.download();
   const auto gk = kout.download(), gv = vout.download();
+  if (!full && fp8) check_fp8_sliding_rows(p);
   auto P = [&](int t, int c) { return double(bf16_val(proj[size_t(t) * ld + c])); };
 
   std::vector<float> got_q, got_r, got_k, got_v;
@@ -588,6 +655,8 @@ int main() {
   bool ok = true;
   ok &= test_attn_prep(rng, false, false, 9, 0);
   ok &= test_attn_prep(rng, false, false, 2, 37);
+  Rng sliding_rng(4019);
+  ok &= test_attn_prep(sliding_rng, false, true, 19, 1017);
   ok &= test_attn_prep(rng, true, false, 7, 9000);
   ok &= test_attn_prep(rng, true, true, 7, 20000);
   ok &= test_rel_logits(rng, 21);

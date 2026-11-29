@@ -95,6 +95,12 @@ __device__ __forceinline__ uint8_t f2e4m3(float x) {
   return static_cast<uint8_t>(__nv_cvt_float_to_fp8(fminf(fmaxf(x, -448.f), 448.f), __NV_SATFINITE, __NV_E4M3));
 }
 
+// Cache stores clamp before conversion, including the fmax/fmin behavior for nonfinite inputs.
+__device__ __forceinline__ uint32_t pack_cache_e4m3_x4(float a, float b, float c, float d) {
+  return uint32_t(f2e4m3(a)) | (uint32_t(f2e4m3(b)) << 8) |
+         (uint32_t(f2e4m3(c)) << 16) | (uint32_t(f2e4m3(d)) << 24);
+}
+
 __device__ __forceinline__ float warp_max(float v) {
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));

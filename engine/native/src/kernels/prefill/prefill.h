@@ -54,10 +54,11 @@ void fp8_dense_gemm(const uint8_t* A_q, const float* a_scale, int lda,
 // Keys/values of one sliding visit for the chunk: rows [0, 1024) are the ring before the chunk, rotated so
 // row i holds slot (pos0 + i) % 1024 (position order for a filled ring), rows [1024, 1024 + T) the chunk.
 // ring_gather fills rows [0, 1024) and the positions of every row (kpos int32 [kpos_rows], -1 = empty, padding
-// rows -1). attn_prep writes the chunk rows. v_fp16 stores transient value rows as FP16.
+// rows -1). attn_prep writes the chunk rows. out_fp8 packs both transient rows as E4M3. v_fp16 packs only values as FP16.
 void ring_gather(const void* k_ring, const void* v_ring, const int64_t* ring_pos, int pos0, int T,
-                 __nv_bfloat16* k_rows, __nv_bfloat16* v_rows, int* kpos, int kpos_rows, cudaStream_t stream,
-                 int hkv = kKvHeads, int ring_rows = 1024, bool v_fp16 = false, bool ring_fp8 = false);
+                 void* k_rows, void* v_rows, int* kpos, int kpos_rows, cudaStream_t stream,
+                 int hkv = kKvHeads, int ring_rows = 1024, bool v_fp16 = false, bool ring_fp8 = false,
+                 bool out_fp8 = false);
 
 // model.prefill's ring update: the last min(T, 1024) chunk rows (rows 1024.. of k_rows/v_rows) into their slots
 // (pos % 1024), ring_pos = pos.
@@ -81,7 +82,7 @@ struct AttnPrepParams {
   const float* conv_v = nullptr;
   __nv_bfloat16* q = nullptr;      // out [T, local query heads, 128]
   __nv_bfloat16* rel = nullptr;    // out [T, local query heads, 16]
-  void* k_out = nullptr;           // out [T, local KV heads, head elements] in the selected cache format
+  void* k_out = nullptr;           // out [T, local KV heads, head elements] in the selected output format
   void* v_out = nullptr;
   bool out_fp8 = false;
   bool out_q4 = false;
@@ -94,7 +95,7 @@ struct AttnPrepParams {
   void* v_ring = nullptr;
   int64_t* ring_pos = nullptr;
   bool v_fp16 = false;  // Convert BF16 values to FP16 for the transient sliding v_out.
-  bool ring_fp8 = false;  // quantize both chunk rows and persistent rings at the same boundary
+  bool ring_fp8 = false;  // persistent ring precision, independent of transient storage width
 };
 // model._qkv per token: q (scale, clip, tau, BF16), rel (scale, clip, tau, BF16), keys/values through the
 // static (sliding) or dynamic (full) conv, BF16, key clip / value RMS norm, stored at the cache precision.
@@ -126,7 +127,7 @@ struct AttnParams {
   const __nv_bfloat16* proj = nullptr; // [T, ld]: gate (sigmoid input) and sink logits in SEG order
   int ld = 0;
   __nv_bfloat16* out = nullptr;        // [T, 3072] = bf16(bf16(attention * sigmoid(lse - sink)) * sigmoid(gate))
-  // When both are provided, sliding BF16 and full BR64 FP8 attention compute relative bias in shared memory.
+  // When both are provided, sliding attention and full BR64 FP8 attention compute relative bias in shared memory.
   const __nv_bfloat16* rel_query = nullptr;  // [T, local query heads, 16]
   const __nv_bfloat16* rel_proj = nullptr;   // packed by pack_rel_proj
   bool v_fp16 = false;                       // Transient FP16 values for tiled sliding attention.

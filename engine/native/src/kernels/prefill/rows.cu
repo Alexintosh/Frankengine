@@ -160,32 +160,30 @@ __global__ void __launch_bounds__(256) attn_prep_kernel(const AttnPrepParams p) 
         auto* scales = static_cast<__half*>(kv == 0 ? p.k_scale_out : p.v_scale_out);
         scales[head * q4_g64::groups + (lane >> 4)] = scale;
       }
-    } else if (p.out_fp8) {  // State.full_store: saturate to +-448, E4M3 round to nearest even
-      const uint32_t b = uint32_t(f2e4m3(y[0])) | (uint32_t(f2e4m3(y[1])) << 8) | (uint32_t(f2e4m3(y[2])) << 16) |
-                         (uint32_t(f2e4m3(y[3])) << 24);
-      *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(dst) + size_t(t) * KvDim + c) = b;
     } else {
-      if constexpr (RingFp8) {
-        uint32_t codes = 0;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) codes |= uint32_t(f2e4m3(y[j])) << (8 * j);
-        if (publish) {
-          auto* ring = static_cast<uint8_t*>(kv == 0 ? p.k_ring : p.v_ring);
-          *reinterpret_cast<uint32_t*>(ring + size_t(slot) * KvDim + c) = codes;
+      const size_t row_offset = size_t(t) * KvDim + c;
+      const size_t ring_offset = size_t(slot) * KvDim + c;
+      void* ring = kv == 0 ? p.k_ring : p.v_ring;
+      if (publish && !RingFp8)
+        store_bf16x4(static_cast<uint16_t*>(ring) + ring_offset, y);
+
+      if (p.out_fp8 || RingFp8) {
+        const uint32_t codes = pack_cache_e4m3_x4(y[0], y[1], y[2], y[3]);
+        if (publish && RingFp8)
+          *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(ring) + ring_offset) = codes;
+        if (p.out_fp8) {
+          *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(dst) + row_offset) = codes;
+          continue;
         }
-        // Current chunk must attend to exactly what a later chunk would gather.
+        // A 16-bit transient row must represent the same values a later gather will see.
         const float2 lo = e4m3x2_to_float2(uint16_t(codes)), hi = e4m3x2_to_float2(uint16_t(codes >> 16));
         y[0] = lo.x; y[1] = lo.y; y[2] = hi.x; y[3] = hi.y;
       }
-      const uint2 packed = make_uint2(pack_bf16x2(y[0], y[1]), pack_bf16x2(y[2], y[3]));
-      const uint2 transient = kv == 1 && p.v_fp16
-                                  ? make_uint2(pack_half2(y[0], y[1]), pack_half2(y[2], y[3]))
-                                  : packed;
-      *reinterpret_cast<uint2*>(static_cast<uint16_t*>(dst) + size_t(t) * KvDim + c) = transient;
-      if (publish && !RingFp8) {
-        auto* ring = reinterpret_cast<uint16_t*>(kv == 0 ? p.k_ring : p.v_ring);
-        *reinterpret_cast<uint2*>(ring + size_t(slot) * KvDim + c) = packed;
-      }
+      auto* out = static_cast<uint16_t*>(dst) + row_offset;
+      if (kv == 1 && p.v_fp16)
+        *reinterpret_cast<uint2*>(out) = make_uint2(pack_half2(y[0], y[1]), pack_half2(y[2], y[3]));
+      else
+        store_bf16x4(out, y);
     }
   }
 }
@@ -825,9 +823,9 @@ void attn_prep(const AttnPrepParams& p, cudaStream_t stream) {
     throw std::invalid_argument("attn_prep: KV12 needs full-attention K/V overflow destinations");
   if (p.out_q4 && (!p.full || p.out_fp8 || !p.k_scale_out || !p.v_scale_out))
     throw std::invalid_argument("attn_prep: Q4 needs full-attention K/V scale destinations");
-  if (p.ring_fp8 && (p.full || p.out_fp8 || p.out_q4 || p.out_kv12))
+  if (p.ring_fp8 && (p.full || p.out_q4 || p.out_kv12))
     throw std::invalid_argument("attn_prep: ring_fp8 requires sliding cache");
-  if (ring && (p.full || p.out_fp8 || p.out_q4 || p.out_kv12 || !p.k_ring || !p.v_ring || !p.ring_pos))
+  if (ring && (p.full || p.out_q4 || p.out_kv12 || !p.k_ring || !p.v_ring || !p.ring_pos))
     throw std::invalid_argument("attn_prep: ring needs all sliding cache destinations");
   auto dispatch = [&]<int KvHeads>() {
     if (p.out_kv12) attn_prep_kernel<KvHeads, false, false, true><<<p.T, 256, 0, stream>>>(p);

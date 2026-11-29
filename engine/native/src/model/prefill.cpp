@@ -152,6 +152,17 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     const char* env = std::getenv("INGINE_PREFILL_OPT");
     return !env || !*env || std::strtol(env, nullptr, 10) != 0;
   }();
+  enum class SlidingFp8 { Auto, Off, On };
+  static const SlidingFp8 sliding_mode = [] {
+    const char* env = std::getenv("INGINE_PREFILL_SLIDING_FP8");
+    const std::string_view mode = env ? env : "";
+    if (mode.empty() || mode == "auto") return SlidingFp8::Auto;
+    if (mode == "0") return SlidingFp8::Off;
+    if (mode == "1") return SlidingFp8::On;
+    throw std::invalid_argument("INGINE_PREFILL_SLIDING_FP8 must be 0, 1, auto or empty");
+  }();
+  const bool sliding_fp8 = optimize && (sliding_mode == SlidingFp8::On ||
+                                        (sliding_mode == SlidingFp8::Auto && st.kv_fp8));
   static const bool full_attn_rel = [] {
     const char* env = std::getenv("INGINE_PREFILL_FULL_ATTN_REL");
     const std::string_view mode = env ? env : "";
@@ -489,11 +500,13 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
       void* v_ring = st.v_ring_at(ri).data;
       std::int64_t* ring_pos = st.ring_pos_at(ri);
       // keys = cat(ring, chunk) as model.prefill reads them, before the ring takes the chunk's last rows
-      ap.v_fp16 = at.v_fp16 = optimize;
+      ap.out_fp8 = at.kv_fp8 = sliding_fp8;
+      ap.v_fp16 = at.v_fp16 = optimize && !sliding_fp8;
       pk::ring_gather(k_ring, v_ring, ring_pos, pos0, T, krows_, vrows_, kpos_, kpos_rows_, s, layout_.hkv_local,
-                      st.ring_rows, ap.v_fp16, st.kv_ring_fp8);
-      ap.k_out = krows_ + std::size_t(WINDOW) * kv, ap.v_out = vrows_ + std::size_t(WINDOW) * kv;
-      ap.out_fp8 = false;
+                      st.ring_rows, ap.v_fp16, st.kv_ring_fp8, sliding_fp8);
+      const std::size_t ring_bytes = std::size_t(WINDOW) * kv * (sliding_fp8 ? 1 : sizeof(*krows_));
+      ap.k_out = reinterpret_cast<std::uint8_t*>(krows_) + ring_bytes;
+      ap.v_out = reinterpret_cast<std::uint8_t*>(vrows_) + ring_bytes;
       if (optimize) {
         ap.k_ring = k_ring, ap.v_ring = v_ring, ap.ring_pos = ring_pos;
         at.rel_query = rel16_, at.rel_proj = rel_, at.rel = nullptr;
@@ -501,7 +514,7 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
       pk::attn_prep(ap, s);
       if (!optimize) pk::ring_update(krows_, vrows_, pos0, T, k_ring, v_ring, ring_pos, s, layout_.hkv_local, st.kv_ring_fp8);
       pk::key_tile_bounds(kpos_, WINDOW + T, bounds_, s);
-      at.k = krows_, at.v = vrows_, at.kv_fp8 = false, at.kpos = kpos_, at.bounds = bounds_, at.L = WINDOW + T;
+      at.k = krows_, at.v = vrows_, at.kpos = kpos_, at.bounds = bounds_, at.L = WINDOW + T;
       at.window = WINDOW;
     }
     const auto* k_proj = proj_ + offsets[SEG_K];

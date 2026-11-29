@@ -193,8 +193,8 @@ bool full_case(Rng& rng, bool fp8, int pos0, int T) {
 }
 
 // The device sees the same formats and positions as after ring_gather/attn_prep.
-// Compare every output bit, and independently evaluate sampled rows (including the extent boundary) in FP64.
-template <bool Full>
+// Evaluate sampled rows in FP64. Also check bit parity where a same-precision legacy kernel exists.
+template <bool Full, bool Fp8 = Full>
 bool tiled_bias_case(Rng& rng, int hkv, int pos0, int T, int stride, bool stale = false) {
   const int heads = hkv * 3, L = (Full ? pos0 : W) + T;
   Inputs in = make_inputs(rng, T, pos0, hkv, false);
@@ -202,11 +202,11 @@ bool tiled_bias_case(Rng& rng, int hkv, int pos0, int T, int stride, bool stale 
   for (int j = 0; j < L; ++j) kpos[j] = Full ? j : std::max(-1, pos0 - W + j);
   if (stale) kpos[5] = pos0 + 5;  // distant valid slot forces multiple bias slabs in one explicit key tile
 
-  using Word = std::conditional_t<Full, uint8_t, uint16_t>;
+  using Word = std::conditional_t<Fp8, uint8_t, uint16_t>;
   std::vector<float> K(size_t(L) * hkv * D), V(K.size());
   std::vector<Word> kb(K.size()), vb(K.size());
   for (size_t i = 0; i < K.size(); ++i) {
-    if constexpr (Full) {
+    if constexpr (Fp8) {
       kb[i] = uint8_t((rng.next() & 0x9f) + 0x20);  // finite E4M3 codes, both signs
       vb[i] = uint8_t((rng.next() & 0x9f) + 0x20);
       K[i] = e4m3_to_float(kb[i]);
@@ -242,6 +242,20 @@ bool tiled_bias_case(Rng& rng, int hkv, int pos0, int T, int stride, bool stale 
       vb[i] = e4m3_bits(V[i]);
     }
   }
+  if constexpr (!Full && Fp8) {
+    if (stale) {
+      for (int t = 0; t < T; ++t) {
+        auto* q = in.q.data() + size_t(t) * heads * D;
+        std::fill_n(q, D, 0);
+        q[0] = bf16_bits(1.f);
+      }
+      const size_t key = size_t(5) * hkv * D;
+      K[key] = 96.f;
+      V[key] = 8.f;
+      kb[key] = e4m3_bits(K[key]);
+      vb[key] = e4m3_bits(V[key]);
+    }
+  }
   for (int t = 0; t < T; t += stride) {
     for (int h = 0; h < heads; ++h) {
       const size_t row = size_t(t) * heads + h;
@@ -259,10 +273,10 @@ bool tiled_bias_case(Rng& rng, int hkv, int pos0, int T, int stride, bool stale 
   DeviceArray<float> w(weights);
   DeviceArray<int> positions(kpos);
   DeviceArray<int4> bounds((L + 63) / 64);
-  DeviceArray<uint16_t> reference(in.q.size()), out(in.q.size());
+  DeviceArray<uint16_t> reference(Full || !Fp8 ? in.q.size() : 0), out(in.q.size());
   pk::AttnParams p;
   p.hkv = hkv, p.T = T, p.pos0 = pos0, p.L = L, p.window = Full ? 0 : W;
-  p.k = k.get(), p.v = v.get(), p.kv_fp8 = Full, p.v_fp16 = !Full;
+  p.k = k.get(), p.v = v.get(), p.kv_fp8 = Fp8, p.v_fp16 = !Fp8;
   p.q = reinterpret_cast<const __nv_bfloat16*>(q.get());
   p.proj = reinterpret_cast<const __nv_bfloat16*>(proj.get()), p.ld = in.tp.projection_rows(true);
   p.out = reinterpret_cast<__nv_bfloat16*>(reference.get());
@@ -280,9 +294,11 @@ bool tiled_bias_case(Rng& rng, int hkv, int pos0, int T, int stride, bool stale 
   } else {
     p.kpos = positions.get(), p.bounds = bounds.get();
     pk::key_tile_bounds(p.kpos, L, bounds.get(), nullptr);
-    p.rel_query = query, p.rel_proj = packed_weights;
-    ScopedEnv legacy("INGINE_PREFILL_SLIDING_64", "0");
-    pk::attention(p, nullptr);
+    if constexpr (!Fp8) {
+      p.rel_query = query, p.rel_proj = packed_weights;
+      ScopedEnv legacy("INGINE_PREFILL_SLIDING_64", "0");
+      pk::attention(p, nullptr);
+    }
   }
   p.rel_query = query, p.rel_proj = packed_weights;
   p.out = reinterpret_cast<__nv_bfloat16*>(out.get());
@@ -290,16 +306,21 @@ bool tiled_bias_case(Rng& rng, int hkv, int pos0, int T, int stride, bool stale 
   ScopedEnv sliding("INGINE_PREFILL_SLIDING_64", pos0 == 0 ? nullptr : "1");
   pk::attention(p, nullptr);
   INGINE_TEST_CUDA(cudaDeviceSynchronize());
-  const auto bits = out.download(), ref = reference.download();
+  const auto bits = out.download();
   char name[120];
-  std::snprintf(name, sizeof name, "%s BR64 hkv=%d pos0=%d T=%d%s", Full ? "FP8 full" : "sliding",
+  std::snprintf(name, sizeof name, "%s BR64 hkv=%d pos0=%d T=%d%s", Full ? "FP8 full" : (Fp8 ? "FP8 sliding" : "sliding"),
                 hkv, pos0, T, stale ? " stale" : "");
-  const auto mismatch = std::mismatch(bits.begin(), bits.end(), ref.begin());
-  const bool exact = mismatch.first == bits.end();
-  if (!exact)
-    std::printf("FAIL %s parity at %zu: got %04x expected %04x\n", name, size_t(mismatch.first - bits.begin()),
-                unsigned(*mismatch.first), unsigned(*mismatch.second));
-  return check_oracle(name, in, K, V, kpos, p.window, stride, bits, Full ? 64 : 0) && exact;
+  bool ok = check_oracle(name, in, K, V, kpos, p.window, stride, bits, Fp8 ? 64 : 0);
+  if constexpr (Full || !Fp8) {
+    const auto ref = reference.download();
+    const auto mismatch = std::mismatch(bits.begin(), bits.end(), ref.begin());
+    if (mismatch.first != bits.end()) {
+      std::printf("FAIL %s parity at %zu: got %04x expected %04x\n", name, size_t(mismatch.first - bits.begin()),
+                  unsigned(*mismatch.first), unsigned(*mismatch.second));
+      ok = false;
+    }
+  }
+  return ok;
 }
 
 void kv12_case(Rng& rng, int hkv) {
@@ -473,6 +494,7 @@ int main() {
     INGINE_CHECK(!pk::full_attn_rel_supported(false, false, false));
     INGINE_CHECK(!pk::full_attn_rel_supported(true, true, false));
     INGINE_CHECK(!pk::full_attn_rel_supported(true, false, true));
+    Rng sliding_rng(4064);
     for (int hkv : {HK, HK / 2}) {
       ok &= tiled_bias_case<true>(rng, hkv, 0, 71, 1);
       ok &= tiled_bias_case<true>(rng, hkv, 1000, 100, 1);
@@ -481,6 +503,10 @@ int main() {
       ok &= tiled_bias_case<false>(rng, hkv, 700, 73, 3);
       ok &= tiled_bias_case<false>(rng, hkv, 5000, 97, 4);
       ok &= tiled_bias_case<false>(rng, hkv, 5000, 1057, 32, true);
+      ok &= tiled_bias_case<false, true>(sliding_rng, hkv, 0, 50, 1);
+      ok &= tiled_bias_case<false, true>(sliding_rng, hkv, 700, 73, 3);
+      ok &= tiled_bias_case<false, true>(sliding_rng, hkv, 5000, 97, 4);
+      ok &= tiled_bias_case<false, true>(sliding_rng, hkv, 5000, 1057, 32, true);
     }
   }
   std::printf("%s\n", ok ? "ALL PASS" : "SOME FAILED");
