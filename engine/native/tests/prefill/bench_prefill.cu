@@ -124,8 +124,7 @@ int main(int argc, char** argv) {
     pk::MoeWork w{dalloc<int>(128), dalloc<int>(1), dalloc<int4>(pk::moe_tiles_capacity(maxT)), dalloc<int>(size_t(maxT) * 8),
                   dalloc<int>(size_t(maxT) * 8), dalloc<uint8_t>(size_t(maxT) * 8 * INTER),
                   dalloc<uint8_t>(size_t(maxT) * 8 * (INTER / 16)), dalloc<float>(size_t(maxT) * 8), dalloc<int>(128)};
-    const char* combine = std::getenv("INGINE_PREFILL_FUSED_COMBINE");
-    const bool fused = !combine || !*combine || std::strtol(combine, nullptr, 10) != 0;
+    const bool fused = pk::moe_fused_combine_enabled();
     auto* act = dalloc<__nv_bfloat16>(size_t(maxT) * 8 * INTER);
     auto* down = fused ? nullptr : dalloc<__nv_bfloat16>(size_t(maxT) * 8 * H);
     auto* acc = fused ? dalloc<float>(size_t(maxT) * H) : nullptr;

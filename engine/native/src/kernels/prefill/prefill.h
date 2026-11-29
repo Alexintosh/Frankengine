@@ -205,6 +205,8 @@ struct MoeWork {
   int tile_rows = 0;          // per-call override; zero uses the Prefiller policy
   bool force_native = false;  // BatchDecoder has an independent, opt-in numerical policy
 };
+// Auto enables fused down/combine for all prefill chunks on either TP layout.
+bool moe_fused_combine_enabled();
 // Native prefill tiles default to 128 rows. INGINE_MOE_TILE_ROWS accepts 32, 128 or 256.
 int moe_tile_rows(int T);
 int moe_tile_rows(int T, int override_rows);

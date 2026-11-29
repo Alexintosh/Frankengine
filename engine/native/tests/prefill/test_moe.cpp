@@ -2,6 +2,7 @@
 // gate/up and down GEMMs over NVFP4 and MXFP8 experts (decoded as model.decode_experts), slot-ordered combine.
 // Only the first kAlloc experts hold weights; the router bias steers every token to them (several tiles per
 // expert, partial tiles).
+#include "common/scoped_env.h"
 #include "kernels/prefill/prefill.h"
 #include "prefill/prefill_test.h"
 
@@ -10,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <numeric>
 #include <stdexcept>
@@ -112,6 +114,106 @@ bool check_scatter(const pk::MoeExperts& ex, const __nv_bfloat16* input, int T, 
   std::printf("%s scatter down + combine: %zu / %zu outside tolerance\n",
               bad ? "FAIL" : "PASS", bad, reference.size());
   return bad == 0;
+}
+
+// Compare each 128-row specialization against a separate 32-row materialized GEMM.
+// Each token visits one expert eight times with positive, unequal routing weights.
+// Its terms have the same sign, so cancellation cannot obscure a strict BF16 ULP check.
+bool check_grouped_tiles(pk::MoeExperts ex, int T, const __nv_bfloat16* x, pk::MoeWork w,
+                         const DeviceArray<float>& weights, const std::vector<float>& wts) {
+  const bool partial = ex.inter == I / 2;
+  const int pairs = T * TOPK;
+  const size_t elems = size_t(pairs) * H;
+  std::vector<int> token, dst;
+  std::vector<int4> small, large;
+  constexpr int lengths[] = {1, 17, 33, 49, 65, 81, 97, 113, 128};
+  for (int e = 0; e < 2; ++e) {
+    int begin = int(token.size());
+    for (int slot = 0; slot < TOPK; ++slot) {
+      for (int t = e; t < T; t += 2) {
+        token.push_back(t);
+        dst.push_back(t * TOPK + slot);
+      }
+    }
+    for (int j = 0; begin < int(token.size()); ++j) {
+      const int n = std::min(lengths[j % std::size(lengths)], int(token.size()) - begin);
+      large.push_back(make_int4(e, begin, n, 0));
+      for (int r = 0; r < n; r += 32) small.push_back(make_int4(e, begin + r, std::min(32, n - r), 0));
+      begin += n;
+    }
+  }
+  DeviceArray<int> d_token(token), d_dst(dst), nt(1);
+  DeviceArray<int4> tiles(small.size());
+  w.pair_token = d_token.get();
+  w.pair_dst = d_dst.get();
+  w.tiles = tiles.get();
+  w.tiles_n = nt.get();
+  w.force_native = true;
+  auto layout = [&](int rows, const std::vector<int4>& list) {
+    INGINE_CHECK(int(list.size()) <= pk::moe_max_tiles(T, rows));
+    tiles.upload(list);
+    nt.upload({int(list.size())});
+    w.tile_rows = rows;
+  };
+
+  layout(32, small);
+  DeviceArray<uint16_t> act(size_t(pairs) * ex.inter), out(size_t(T) * H);
+  auto* a = reinterpret_cast<__nv_bfloat16*>(act.get());
+  auto* o = reinterpret_cast<__nv_bfloat16*>(out.get());
+  pk::moe_gate_up(ex, x, T, w, a, nullptr);
+  const auto reference_act = act.download();
+  std::vector<float> terms;
+  if (partial) {
+    DeviceArray<float> down(elems);
+    pk::moe_down_partial(ex, a, T, w, down.get(), nullptr);
+    pk::moe_combine_partial(down.get(), weights.get(), T, nullptr, o, nullptr);
+    terms = down.download();
+  } else {
+    DeviceArray<uint16_t> down(elems);
+    auto* d = reinterpret_cast<__nv_bfloat16*>(down.get());
+    pk::moe_down(ex, a, T, w, d, nullptr);
+    pk::moe_combine(d, weights.get(), T, o, nullptr);
+    const auto bits = down.download();
+    terms.resize(elems);
+    std::transform(bits.begin(), bits.end(), terms.begin(), bf16_val);
+  }
+  const auto reference_out = out.download();
+  std::vector<double> exact(out.count), magnitude(out.count);
+  for (int p = 0; p < pairs; ++p) {
+    for (int c = 0; c < H; ++c) {
+      const size_t i = size_t(p / TOPK) * H + c;
+      const float product = terms[size_t(p) * H + c] * wts[p];
+      exact[i] += product;
+      magnitude[i] += std::fabs(product);
+    }
+  }
+
+  layout(128, large);
+  INGINE_TEST_CUDA(cudaMemset(a, 0xff, act.count * sizeof(uint16_t)));
+  pk::moe_gate_up(ex, x, T, w, a, nullptr);
+  bool ok = act.download() == reference_act;
+  std::printf("%s native gate/up TM=128 vs 32, fmt=%d I=%d T=%d\n", ok ? "PASS" : "FAIL", ex.fmt, ex.inter, T);
+  DeviceArray<float> acc(out.count);
+  for (const char* gn : {"0", "1", "3", "4", "5", "18", "auto"}) {
+    ScopedEnv group("INGINE_PREFILL_MOE_COMBINE_GN", gn);
+    INGINE_TEST_CUDA(cudaMemset(acc.get(), 0xff, acc.count * sizeof(float)));
+    INGINE_TEST_CUDA(cudaMemset(o, 0xff, out.count * sizeof(uint16_t)));
+    if (partial) pk::moe_down_partial_combine(ex, a, T, w, weights.get(), acc.get(), o, nullptr);
+    else pk::moe_down_combine(ex, a, T, w, weights.get(), acc.get(), o, nullptr);
+    const auto sums = acc.download();
+    const auto bits = out.download();
+    size_t bad = 0;
+    for (size_t i = 0; i < sums.size(); ++i) {
+      const double bound = TOPK * 0.5 * std::numeric_limits<float>::epsilon() * magnitude[i];
+      const auto rank = [](uint16_t b) { return b & 0x8000 ? -int(b & 0x7fff) : int(b); };
+      if (!(std::fabs(sums[i] - exact[i]) <= bound) || bits[i] != bf16_bits(sums[i]) ||
+          std::abs(rank(bits[i]) - rank(reference_out[i])) > 1) ++bad;
+    }
+    std::printf("%s grouped combine fmt=%d I=%d T=%d GN=%s: %zu outside tolerance\n",
+                bad ? "FAIL" : "PASS", ex.fmt, ex.inter, T, gn, bad);
+    ok &= bad == 0;
+  }
+  return ok;
 }
 
 bool run(Rng& rng, int fmt, int T) {
@@ -273,6 +375,13 @@ bool run(Rng& rng, int fmt, int T) {
     auto* abf = reinterpret_cast<__nv_bfloat16*>(act.get());
     auto* dbf = reinterpret_cast<__nv_bfloat16*>(down.get());
     auto* obf = reinterpret_cast<__nv_bfloat16*>(out.get());
+    if (T == 700) {
+      for (int width : {I, I / 2}) {
+        auto shard = ex;
+        shard.inter = width;
+        for (int tokens : {9, T}) ok &= check_grouped_tiles(shard, tokens, xbf, wk, d_wts, wts);
+      }
+    }
     pk::moe_gate_up(ex, xbf, T, wk, abf, nullptr);
     pk::moe_down(ex, abf, T, wk, dbf, nullptr);
     pk::moe_combine(dbf, d_wts.get(), T, obf, nullptr);
@@ -426,6 +535,31 @@ bool check_route(int T) {
   return true;
 }
 
+void check_combine_settings() {
+  const char* group = "INGINE_PREFILL_MOE_COMBINE_GN";
+  const char* fused = "INGINE_PREFILL_FUSED_COMBINE";
+  ScopedEnv default_group(group), default_fused(fused);
+  INGINE_CHECK(pk::moe_fused_combine_enabled());
+  for (const char* value : {"", "auto", "0", "1"}) {
+    ScopedEnv env(fused, value);
+    INGINE_CHECK(pk::moe_fused_combine_enabled() == (std::strcmp(value, "0") != 0));
+  }
+  for (const char* value : {"", "auto", "0", "1", "3", "4", "5", "18"}) {
+    ScopedEnv env(group, value);
+    INGINE_CHECK(pk::moe_fused_combine_enabled());
+  }
+  auto rejects = [](const char* name, const char* value) {
+    ScopedEnv env(name, value);
+    try {
+      pk::moe_fused_combine_enabled();
+      return false;
+    } catch (const std::invalid_argument&) { return true; }
+  };
+  INGINE_CHECK(rejects(fused, "2"));
+  for (const char* value : {"-1", "19", "3x", " 3", "4294967296", "AUTO"})
+    INGINE_CHECK(rejects(group, value));
+}
+
 bool rejects_null_activation() {
   const pk::MoeWork scratchless{};
   for (int fmt : {0, 1}) {
@@ -538,6 +672,7 @@ int main(int argc, char** argv) {
     bench_tp2();
     return 0;
   }
+  check_combine_settings();
   INGINE_CHECK(rejects_null_activation());
   std::puts("PASS scratchless down rejects null activations");
   if (skip_without_gpu()) return kSkip;
