@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace ingine::model {
 namespace pk = kernels::prefill;
@@ -88,14 +89,40 @@ Prefiller::Prefiller(const Weights& w, const Ablation& abl, int max_chunk, cudaS
   moe_a_codes_ = static_cast<std::uint8_t*>(alloc(std::max(C * H, C * TOP_K * layout_.I_local)));
   moe_a_scales_ = static_cast<std::uint8_t*>(alloc(std::max(C * (H / 16), C * TOP_K * ((layout_.I_local / 16 + 3) / 4 * 4))));
   moe_a_factors_ = f32(C * TOP_K);
-  if (tp_) {
-    down_partial_ = f32(C * TOP_K * H);
-    if (tp_->wire != TpWire::Bf16) partial_ = f32(C * H);
-    fpre_ = down_partial_;
+  const char* combine = std::getenv("INGINE_PREFILL_FUSED_COMBINE");
+  const std::string_view combine_mode = combine ? combine : "";
+  int l2_bytes = 0;
+  if (combine_mode.empty() || combine_mode == "auto") {
+    int dev = 0;
+    // Check device L2 cache once for L2-aware auto threshold.
+    CUDA_CHECK(cudaGetDevice(&dev));
+    CUDA_CHECK(cudaDeviceGetAttribute(&l2_bytes, cudaDevAttrL2CacheSize, dev));
+    // Scattered FP32 atomicAdd wins +31%..+48% on TP=2 while the [T, H] FP32 accumulator stays
+    // inside ~85% of L2 (T <= 2229 on 24 MiB GB10, T <= 8916 on 96 MiB 5090, T <= 11888 on 128 MiB PRO 6000),
+    // and regresses once it spills L2. Keep TP=1 auto off (BF16 down is half the bytes of TP=2 FP32 partials).
+    fused_combine_max_t_ =
+        tp_ ? int((static_cast<std::size_t>(std::max(l2_bytes, 0)) * 85 / 100) / (std::size_t(H) * sizeof(float))) : 0;
+  } else if (combine_mode == "0") {
+    fused_combine_max_t_ = 0;
+  } else if (combine_mode == "1") {
+    fused_combine_max_t_ = max_chunk;
   } else {
-    // Opt-in (=1): scattered FP32 atomicAdd regresses -6% to -12% on 24 MiB L2 GB10; keep for 128 MiB L2 PRO 6000 A/B.
-    const char* combine = std::getenv("INGINE_PREFILL_FUSED_COMBINE");
-    if (combine && *combine && std::strtol(combine, nullptr, 10) != 0) {
+    throw std::invalid_argument("INGINE_PREFILL_FUSED_COMBINE must be 0, 1, auto or empty");
+  }
+  if (tp_) {
+    if (tp_->wire != TpWire::Bf16) partial_ = f32(C * H);
+    if (fused_combine_max_t_ >= max_chunk) {
+      fpre_ = f32(2 * C * H);
+      moe_acc_f32_ = fpre_;
+    } else {
+      down_partial_ = f32(C * TOP_K * H);
+      fpre_ = down_partial_;
+      if (fused_combine_max_t_ > 0) moe_acc_f32_ = fpre_;
+    }
+  } else {
+    // Opt-in (=1) on TP=1: scattered FP32 atomicAdd regresses -6% to -12% on 24 MiB L2 GB10;
+    // keep opt-in for large-L2 sm_120a A/B.
+    if (fused_combine_max_t_ >= max_chunk) {
       fpre_ = f32(2 * C * H);
       moe_acc_f32_ = fpre_;
     } else {
@@ -543,11 +570,17 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
                             layout_.I_local};
     const auto* down_input = pk::moe_gate_up_for_down(me, xm_, T, work, act_, s);
     if (tp_) {
-      pk::moe_down_partial(me, down_input, T, work, down_partial_, s);
-      auto* partial = tp_->bf16_wire(2 * v + 1) ? nullptr : partial_;
-      pk::moe_combine_partial(down_partial_, wts_, T, partial, partial ? nullptr : moe_sum_, s);
+      const bool bf16_out = tp_->bf16_wire(2 * v + 1);
+      if (T <= fused_combine_max_t_) {
+        float* acc = bf16_out ? moe_acc_f32_ : partial_;
+        pk::moe_down_partial_combine(me, down_input, T, work, wts_, acc, bf16_out ? moe_sum_ : nullptr, s);
+      } else {
+        pk::moe_down_partial(me, down_input, T, work, down_partial_, s);
+        auto* partial = bf16_out ? nullptr : partial_;
+        pk::moe_combine_partial(down_partial_, wts_, T, partial, partial ? nullptr : moe_sum_, s);
+      }
       reduce(2 * v + 1, moe_sum_);
-    } else if (moe_acc_f32_) {
+    } else if (T <= fused_combine_max_t_) {
       pk::moe_down_combine(me, down_input, T, work, wts_, moe_acc_f32_, moe_sum_, s);
     } else {
       pk::moe_down(me, down_input, T, work, down_, s);
