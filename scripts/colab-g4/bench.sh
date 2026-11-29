@@ -97,9 +97,11 @@ restart_preset() {
   # shellcheck disable=SC1091
   source /content/frank-serve-env.sh
   if [ "$p" = "exact" ]; then
-    export DENSE_FP8=0 KV_FP8=0 HEAD_NVFP4=0 DENSE_PICO12=1 CERT_HEAD=1
+    export DENSE_FP8=0 KV_FP8=0 KV_RING_FP8=0 HEAD_NVFP4=0 DENSE_PICO12=1 CERT_HEAD=1
+    export INGINE_BATCH_DFLASH2_SHORTLIST=1 INGINE_BATCH_TC_MOE=0
   else
-    export DENSE_FP8=1 KV_FP8=1 HEAD_NVFP4=1 DENSE_PICO12=0 CERT_HEAD=0
+    export DENSE_FP8=1 KV_FP8=1 KV_RING_FP8=0 HEAD_NVFP4=1 DENSE_PICO12=0 CERT_HEAD=0
+    export INGINE_BATCH_DFLASH2_SHORTLIST=1 INGINE_BATCH_TC_MOE=1 INGINE_BATCH_TC_MOE_MIN_T=512 INGINE_BATCH_TC_MOE_TILE=128
   fi
   local t0=$SECONDS
   nohup /content/Frankengine/scripts/serve_tp1.sh > "${OUT_BASE}/server-${p}.log" 2>&1 < /dev/null &

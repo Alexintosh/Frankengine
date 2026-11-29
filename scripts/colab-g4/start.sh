@@ -5,7 +5,7 @@
 #
 # Usage:
 #   ./start.sh [fp8|exact] [--branch main] [--ctx 262144] [--max-batch 32] [--batch-ctx 32768]
-#              [--vision 1|0] [--port 8834] [--session frank-g4] [--bg] [--no-tunnel] [--no-wait]
+#              [--vision 1|0] [--kv-ring-fp8] [--port 8834] [--session frank-g4] [--bg] [--no-tunnel] [--no-wait]
 #
 # Examples:
 #   ./start.sh                          # FP8 flagship (256K + 32x32K BatchDFlash2, Vision ON), fg tunnel
@@ -43,6 +43,7 @@ CTX="262144"
 MAX_BATCH="32"
 BATCH_CTX="32768"
 VISION="1"
+KV_RING_FP8="0"
 LOCAL_PORT="8834"
 REMOTE_PORT="8834"
 SESSION="frank-g4"
@@ -71,6 +72,8 @@ while [ $# -gt 0 ]; do
     --vision)
       [ $# -ge 2 ] || { echo "Missing value for --vision" >&2; exit 1; }
       VISION="$2"; shift 2 ;;
+    --kv-ring-fp8)
+      KV_RING_FP8="1"; shift ;;
     --port|-p)
       [ $# -ge 2 ] || { echo "Missing value for $1" >&2; exit 1; }
       LOCAL_PORT="$2"; shift 2 ;;
@@ -220,6 +223,7 @@ BATCH_CTX="$6"
 VISION="$7"
 REMOTE_PORT="$8"
 IS_TTY="${9:-0}"
+KV_RING_FP8="${10:-0}"
 [ -n "${NO_COLOR:-}" ] && IS_TTY=0
 
 if [ "$IS_TTY" -eq 1 ]; then
@@ -355,9 +359,11 @@ pkill -x ingine-serve 2>/dev/null || true
 sleep 1
 
 if [ "$PRESET" = "exact" ]; then
-  DENSE_FP8=0; KV_FP8=0; HEAD_NVFP4=0; DENSE_PICO12=1; CERT_HEAD=1
+  DENSE_FP8=0; KV_FP8=0; KV_RING_FP8=0; HEAD_NVFP4=0; DENSE_PICO12=1; CERT_HEAD=1
+  BATCH_TC_MOE=0
 else
   DENSE_FP8=1; KV_FP8=1; HEAD_NVFP4=1; DENSE_PICO12=0; CERT_HEAD=0
+  BATCH_TC_MOE=1
 fi
 
 cat > /content/frank-serve-env.sh <<EOF
@@ -379,11 +385,16 @@ export PREFILL_CHUNK=8192
 export VISION="${VISION}"
 export DENSE_FP8="${DENSE_FP8}"
 export KV_FP8="${KV_FP8}"
+export KV_RING_FP8="${KV_RING_FP8}"
 export HEAD_NVFP4="${HEAD_NVFP4}"
 export DRAFT_NVFP4=1
 export DENSE_PICO12="${DENSE_PICO12}"
 export CERT_HEAD="${CERT_HEAD}"
 export PRESET_NAME="${PRESET}"
+export INGINE_BATCH_DFLASH2_SHORTLIST=1
+export INGINE_BATCH_TC_MOE="${BATCH_TC_MOE}"
+export INGINE_BATCH_TC_MOE_MIN_T=512
+export INGINE_BATCH_TC_MOE_TILE=128
 EOF
 
 # shellcheck disable=SC1091
@@ -428,7 +439,7 @@ run_remote_provision() {
       -o ServerAliveCountMax=6 \
       -o ConnectTimeout=25 \
       root@colab \
-      "bash -s -- $(printf '%q ' "$REPO_URL" "$BRANCH" "$PRESET" "$CTX" "$MAX_BATCH" "$BATCH_CTX" "$VISION" "$REMOTE_PORT" "$LOCAL_IS_TTY")" \
+      "bash -s -- $(printf '%q ' "$REPO_URL" "$BRANCH" "$PRESET" "$CTX" "$MAX_BATCH" "$BATCH_CTX" "$VISION" "$REMOTE_PORT" "$LOCAL_IS_TTY" "$KV_RING_FP8")" \
       < "$REMOTE_SCRIPT_FILE" || rc=$?
 
     [ "$rc" -eq 0 ] && return 0
