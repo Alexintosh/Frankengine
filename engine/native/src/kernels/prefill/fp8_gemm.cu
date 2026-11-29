@@ -15,26 +15,6 @@
 namespace ingine::kernels::prefill {
 namespace {
 
-__device__ __forceinline__ float warp_max(float v) {
-#pragma unroll
-  for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
-  return v;
-}
-
-__device__ __forceinline__ uint16_t f2e4m3_x2(float a, float b) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
-  uint16_t out;
-  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(out) : "f"(a), "f"(b));
-  return out;
-#else
-  return uint16_t(f2e4m3(a)) | (uint16_t(f2e4m3(b)) << 8);
-#endif
-}
-
-__device__ __forceinline__ uint32_t pack_e4m3_x4(float a, float b, float c, float d) {
-  return uint32_t(f2e4m3_x2(a, b)) | (uint32_t(f2e4m3_x2(c, d)) << 16);
-}
-
 // Single-pass coalesced per-row BF16 -> FP8 E4M3 quantization for K <= 4096 (K % 8 == 0):
 // 256 threads/CTA, 1 CTA per row, coalesced uint4 reads and uint2 writes, values kept in registers.
 __global__ void __launch_bounds__(256)

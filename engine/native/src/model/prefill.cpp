@@ -184,7 +184,15 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     const char* env = std::getenv("INGINE_PREFILL_GATE_FUSE");
     return !env || !*env || std::strtol(env, nullptr, 10) != 0;
   }();
+  static const bool loop_tc = [] {
+    const char* env = std::getenv("INGINE_PREFILL_LOOP_TC");
+    const std::string_view mode = env ? env : "";
+    if (mode.empty() || mode == "auto" || mode == "1") return true;
+    if (mode == "0") return false;
+    throw std::invalid_argument("INGINE_PREFILL_LOOP_TC must be 0, 1, auto or empty");
+  }();
   const bool use_gate_fuse = optimize && gate_fuse;
+  const bool use_loop_tc = use_gate_fuse && loop_tc;
   auto* mixf_bf16 = reinterpret_cast<__nv_bfloat16*>(mixf_);
   auto* msgs_bf16 = reinterpret_cast<__nv_bfloat16*>(msgs_);
   auto* mixm_bf16 = reinterpret_cast<__nv_bfloat16*>(mixm_);
@@ -270,7 +278,12 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
   };
 
   auto gates_bf16 = [&](const pk::GateRowsBf16& rows, int G, const Tensor& down, const Tensor& forget16,
-                        const Tensor& gain16, const float* norm_w, __nv_bfloat16* out) {
+                        const Tensor& gain16, const float* norm_w, __nv_bfloat16* out, bool direct_fp8 = false) {
+    if (use_loop_tc) {
+      pk::gate_fused_bf16(rows, G, bf16p(down), bf16p(forget16), bf16p(gain16), norm_w, T,
+                          direct_fp8 ? nullptr : out, direct_fp8 ? xq_ : nullptr, direct_fp8 ? x_scale_ : nullptr, s);
+      return;
+    }
     pk::gate_inputs_bf16(rows, G, T, gin_, s);
     for (int g = 0; g < G; ++g) {
       const __nv_bfloat16* gd = bf16p(down) + std::size_t(g) * GATE_RANK * 2 * H;
@@ -326,6 +339,8 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     const int l = VISITS[wv].layer, p = VISITS[wv].pass;
     const Layer& layer = w.layers[l];
     const bool msgs = is_loop_layer(l) && p > 0;
+    const bool fp8_proj = fp8_dense_ && T >= 64 && layer.wproj.fp8();
+    const bool direct_fp8 = msgs && use_loop_tc && fp8_proj;
     const bool boundary = l % BLOCK == 0;
     const std::vector<const float*> blocks = blocks_of(l, p, B0_, B1_, B2_, E_, coda_pass);
 
@@ -392,7 +407,7 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
         for (int g = 0; g < 3; ++g)
           rows.h[g] = mixf_bf16 + (layer.full ? g : 0) * slab, rows.msg[g] = msgs_bf16 + g * slab;
         gates_bf16(rows, 3, layer.qkv_gate_down, layer.qkv_gate_forget16, layer.qkv_gate_gain16,
-                   f32p(layer.attn_norm3), xin_);
+                   f32p(layer.attn_norm3), xin_, direct_fp8);
       } else {
         pk::GateRows rows;
         for (int g = 0; g < 3; ++g) rows.h[g] = mixf_ + (layer.full ? g : 0) * slab, rows.msg[g] = msgs_ + g * slab;
@@ -408,14 +423,14 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     // ---- projections (fast.proj_layout): one GEMM for a single input, else per input segment
     const int R = layout_.projection_rows(layer.full);
     const bool single = !layer.full && !msgs;
-    if (fp8_dense_ && T >= 64 && layer.wproj.fp8()) {
+    if (fp8_proj) {
       const auto* wp_q = static_cast<const std::uint8_t*>(layer.wproj.w.data);
       const float* wp_sc = f32p(layer.wproj.scale);
       if (single) {
         pk::quantize_fp8_rows(xin_, H, T, H, xq_, x_scale_, s);
         pk::fp8_dense_gemm(xq_, x_scale_, H, wp_q, wp_sc, H, proj_, R, false, T, R, H, s);
       } else {
-        pk::quantize_fp8_rows(xin_, H, 3 * T, H, xq_, x_scale_, s);
+        if (!direct_fp8) pk::quantize_fp8_rows(xin_, H, 3 * T, H, xq_, x_scale_, s);
         struct Part {
           int begin, end, input;
         };

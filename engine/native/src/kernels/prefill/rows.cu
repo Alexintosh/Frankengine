@@ -2,6 +2,7 @@
 // convolutions over time, message-gate pieces, taps, and the last row's logits. Arithmetic follows the PyTorch
 // reference operation by operation (separately rounded products/sums where torch runs separate kernels;
 // divisions by Python scalars as multiplications by the FP32 reciprocal, as torch does).
+#include "core/device.h"
 #include "kernels/prefill/common.cuh"
 #include "kernels/common/kv12.cuh"
 #include "kernels/common/pico12.cuh"
@@ -10,8 +11,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <mutex>
 #include <stdexcept>
 #include <type_traits>
+#include <vector>
 
 namespace ingine::kernels::prefill {
 namespace {
@@ -418,44 +421,132 @@ __global__ void __launch_bounds__(ROW_T) gate_inputs_kernel(const RowsT rows, in
   store_bf16x4(o + H + c, {mv[0] * rm, mv[1] * rm, mv[2] * rm, mv[3] * rm});
 }
 
-// Fused BF16 Tensor Core forget/gain projection + tanh gate + RMSNorm.
-// Eliminates both [T, 64] x [H, 64]^T cuBLAS GEMMs and the 2x[T, H] fpre/gpre DRAM round-trip.
-struct GateFgSmem {
-  alignas(128) uint16_t sA[16][64];     // 2 KB: g16[t0..t0+15, 0..63]
-  alignas(128) uint16_t sB[8][16][64];  // 16 KB: per-warp weight tile [16, 64]
-  alignas(128) uint16_t sY[16][H];      // 72 KB: gated output y before RMSNorm
-  alignas(16) float sRed[8][16];        // 512 B: per-warp row sum-of-squares
-  alignas(16) float sRinv[16];          // 64 B: row inverse RMS
+// Fused BF16 Tensor Core loop gates.
+constexpr int GateBK = 128;
+static_assert(H % GateBK == 0);
+
+// One stage covers 16 tokens, 64 output ranks and 128 input channels in each half of w_down.
+struct GateDownStage {
+  alignas(128) uint16_t h[16 * GateBK], msg[16 * GateBK];
+  alignas(128) uint16_t wh[64 * GateBK], wm[64 * GateBK];
 };
-static_assert(sizeof(GateFgSmem) <= 99 * 1024);
 
-__global__ void __launch_bounds__(256, 1)
-gate_fg_apply_bf16_kernel(const uint16_t* __restrict__ g16, const uint16_t* __restrict__ w_forget,
-                          const uint16_t* __restrict__ w_gain, const uint16_t* __restrict__ h,
-                          const uint16_t* __restrict__ msg, const float* __restrict__ norm_w, int T,
-                          uint16_t* __restrict__ out) {
-  extern __shared__ __align__(128) unsigned char smem_raw[];
-  auto& sm = *reinterpret_cast<GateFgSmem*>(smem_raw);
+struct GateDownSmem {
+  GateDownStage stage[2];
+  float rh[16], rm[16];
+};
+
+struct GateApplySmem {
+  alignas(128) uint16_t sB[8][16][64];  // 16 KiB: per-warp weight tile
+  alignas(128) uint16_t sY[16][H];      // 72 KiB: BF16 y, reused for normalized values in the FP8 path
+  alignas(16) float sRed[8][16];
+  alignas(16) float sRinv[16];
+};
+
+struct GateFgSmem {
+  alignas(128) uint16_t sA[16][64];  // rank tile lives across the phase boundary
+  union {
+    GateDownSmem down;
+    GateApplySmem apply;
+  };
+};
+static_assert(sizeof(GateFgSmem) <= 93 * 1024);
+
+__device__ __forceinline__ void stage_gate_down(GateDownStage& stage, const uint16_t* h, const uint16_t* msg,
+                                                const uint16_t* wd, int rows, int k) {
+  const int tid = threadIdx.x, row = tid >> 4, chunk = tid & 15;
+  const int dst = swz<16>(row, chunk);
+  const int src = row * H + k + chunk * 8;
+  cp_async16(stage.h + dst, row < rows ? h + src : h, row < rows ? 16 : 0);
+  cp_async16(stage.msg + dst, row < rows ? msg + src : msg, row < rows ? 16 : 0);
+#pragma unroll
+  for (int n = row; n < 64; n += 16) {
+    const int wdst = swz<16>(n, chunk);
+    const uint16_t* w = wd + n * (2 * H) + k + chunk * 8;
+    cp_async16(stage.wh + wdst, w);
+    cp_async16(stage.wm + wdst, w + H);
+  }
+  cp_commit();
+}
+
+__device__ __forceinline__ float sumsq8(const uint16_t* p, float ss) {
+  const uint4 v = *reinterpret_cast<const uint4*>(p);
+  const uint32_t pairs[] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float lo = bf_lo(pairs[i]), hi = bf_hi(pairs[i]);
+    ss += lo * lo + hi * hi;
+  }
+  return ss;
+}
+
+__device__ __forceinline__ void gate_down_mma(float (&acc)[4], const uint16_t* x, const uint16_t* w,
+                                              int a_offset, int b_offset) {
+  uint32_t a[4], b0, b1;
+  ldmatrix_x4(a[0], a[1], a[2], a[3], smem_addr(x + a_offset));
+  asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
+               : "=r"(b0), "=r"(b1) : "r"(smem_addr(w + b_offset)));
+  mma_bf16(acc, a, b0, b1);
+}
+
+__device__ __forceinline__ void gate_down_tile(GateFgSmem& sm, const uint16_t* h, const uint16_t* msg,
+                                               const uint16_t* wd, int rows) {
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-  const int grp = lane >> 2, t4 = lane & 3;
-  const int t0 = blockIdx.x * 16;
-
-  // Load 16x64 BF16 g16 tile (128 uint4 loads -> first 128 threads).
-  if (tid < 128) {
-    const int r = tid >> 3, c8 = (tid & 7) * 8;
-    if (t0 + r < T)
-      *reinterpret_cast<uint4*>(&sm.sA[r][c8]) = *reinterpret_cast<const uint4*>(g16 + size_t(t0 + r) * 64 + c8);
-    else
-      *reinterpret_cast<uint4*>(&sm.sA[r][c8]) = make_uint4(0, 0, 0, 0);
+  const int rms_row = tid >> 4, rms_offset = swz<16>(rms_row, tid & 15);
+  float ah[4] = {}, am[4] = {}, ss_h = 0.f, ss_m = 0.f;
+  stage_gate_down(sm.down.stage[0], h, msg, wd, rows, 0);
+#pragma unroll 1
+  for (int k = 0; k < H; k += GateBK) {
+    const int stage_id = (k / GateBK) & 1;
+    cp_wait<0>();
+    // Publishes this stage and retires all CTA readers of the stage about to be refilled.
+    __syncthreads();
+    if (k + GateBK < H) stage_gate_down(sm.down.stage[stage_id ^ 1], h, msg, wd, rows, k + GateBK);
+    const auto& stage = sm.down.stage[stage_id];
+    ss_h = sumsq8(stage.h + rms_offset, ss_h);
+    ss_m = sumsq8(stage.msg + rms_offset, ss_m);
+#pragma unroll
+    for (int kk = 0; kk < GateBK / 16; ++kk) {
+      const int a_offset = swz<16>(lane & 15, kk * 2 + (lane >> 4));
+      const int b_offset = swz<16>(warp * 8 + (lane & 7), kk * 2 + ((lane >> 3) & 1));
+      gate_down_mma(ah, stage.h, stage.wh, a_offset, b_offset);
+      gate_down_mma(am, stage.msg, stage.wm, a_offset, b_offset);
+    }
+  }
+#pragma unroll
+  for (int d = 8; d; d >>= 1) {
+    ss_h += __shfl_xor_sync(0xffffffffu, ss_h, d);
+    ss_m += __shfl_xor_sync(0xffffffffu, ss_m, d);
+  }
+  if ((tid & 15) == 0) {
+    sm.down.rh[rms_row] = rsqrtf(ss_h * (1.f / H) + kEps);
+    sm.down.rm[rms_row] = rsqrtf(ss_m * (1.f / H) + kEps);
   }
   __syncthreads();
+  const int c = warp * 8 + (lane & 3) * 2;
+#pragma unroll
+  for (int half = 0; half < 2; ++half) {
+    const int r = (lane >> 2) + half * 8;
+    const float rh = sm.down.rh[r], rm = sm.down.rm[r];
+    *reinterpret_cast<uint32_t*>(&sm.sA[r][c]) =
+        pack_bf16x2(ah[half * 2] * rh + am[half * 2] * rm, ah[half * 2 + 1] * rh + am[half * 2 + 1] * rm);
+  }
+  __syncthreads();  // sA is complete and the phase-one storage can now be reused.
+}
 
+__device__ __forceinline__ void gate_fg_apply_tile(GateFgSmem& storage, const uint16_t* w_forget,
+                                                   const uint16_t* w_gain, const uint16_t* h, const uint16_t* msg,
+                                                   const float* norm_w, int t0, int T, uint16_t* out,
+                                                   uint8_t* out_fp8, float* out_scale) {
+  auto& sm = storage.apply;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int grp = lane >> 2, t4 = lane & 3;
   // Keep all 4 K-slices of g16 [16, 64] in registers across the entire H=2304 sweep.
   uint32_t a[4][4];
 #pragma unroll
   for (int kk = 0; kk < 4; ++kk) {
     ldmatrix_x4(a[kk][0], a[kk][1], a[kk][2], a[kk][3],
-                smem_addr(&sm.sA[lane & 15][kk * 16 + (lane >> 4) * 8]));
+                smem_addr(&storage.sA[lane & 15][kk * 16 + (lane >> 4) * 8]));
   }
 
   float ss0 = 0.f, ss1 = 0.f;
@@ -487,6 +578,7 @@ gate_fg_apply_bf16_kernel(const uint16_t* __restrict__ g16, const uint16_t* __re
       mma_bf16(f1, a[kk], b1, b3);
     }
 
+    __syncwarp();  // all lanes have finished loading forget weights before sB is overwritten
     // Load w_gain[c0..c0+15, 0..63] into warp-private sB[warp]
 #pragma unroll
     for (int u = 0; u < 4; ++u) {
@@ -525,6 +617,7 @@ gate_fg_apply_bf16_kernel(const uint16_t* __restrict__ g16, const uint16_t* __re
     };
     apply_pair(c0 + t4 * 2, f0, g0);
     apply_pair(c0 + 8 + t4 * 2, f1, g1);
+    __syncwarp();  // retire the gain tile before reusing sB on the next iteration
   }
 
   // Reduce row sum-of-squares across the 4 lanes per row, then across the 8 warps.
@@ -550,15 +643,69 @@ gate_fg_apply_bf16_kernel(const uint16_t* __restrict__ g16, const uint16_t* __re
   for (int r = warp; r < 16; r += 8) {
     if (t0 + r >= T) continue;
     const float rinv = sm.sRinv[r];
-    uint16_t* dst = out + size_t(t0 + r) * H;
+    const size_t row = size_t(t0 + r);
+    float amax = 0.f;
     for (int q = lane; q < H / 4; q += 32) {
       const int c = q * 4;
       float y[4];
       load_bf16x4(&sm.sY[r][c], y);
       const float4 w4 = __ldg(reinterpret_cast<const float4*>(norm_w + c));
-      store_bf16x4(dst + c, {y[0] * rinv * w4.x, y[1] * rinv * w4.y, y[2] * rinv * w4.z, y[3] * rinv * w4.w});
+      const uint2 val = make_uint2(pack_bf16x2(y[0] * rinv * w4.x, y[1] * rinv * w4.y),
+                                   pack_bf16x2(y[2] * rinv * w4.z, y[3] * rinv * w4.w));
+      if (out) *reinterpret_cast<uint2*>(out + row * H + c) = val;
+      if (out_fp8) {
+        *reinterpret_cast<uint2*>(&sm.sY[r][c]) = val;
+        amax = fmaxf(amax, fmaxf(fabsf(bf_lo(val.x)), fabsf(bf_hi(val.x))));
+        amax = fmaxf(amax, fmaxf(fabsf(bf_lo(val.y)), fabsf(bf_hi(val.y))));
+      }
+    }
+    if (out_fp8) {
+      amax = warp_max(amax);
+      if (lane == 0) out_scale[row] = amax > 0.f ? amax * (1.f / 448.f) : 1.f;
+      const float inv = amax > 0.f ? 448.f / amax : 0.f;
+      __syncwarp();  // the 8-wide loads below read adjacent lanes' 4-wide stores
+      for (int c = lane * 8; c < H; c += 32 * 8) {
+        const uint4 v = *reinterpret_cast<const uint4*>(&sm.sY[r][c]);
+        *reinterpret_cast<uint2*>(out_fp8 + row * H + c) = make_uint2(
+            pack_e4m3_x4(bf_lo(v.x) * inv, bf_hi(v.x) * inv, bf_lo(v.y) * inv, bf_hi(v.y) * inv),
+            pack_e4m3_x4(bf_lo(v.z) * inv, bf_hi(v.z) * inv, bf_lo(v.w) * inv, bf_hi(v.w) * inv));
+      }
     }
   }
+}
+
+__global__ void __launch_bounds__(256, 1)
+gate_fg_apply_bf16_kernel(const uint16_t* __restrict__ g16, const uint16_t* __restrict__ w_forget,
+                          const uint16_t* __restrict__ w_gain, const uint16_t* __restrict__ h,
+                          const uint16_t* __restrict__ msg, const float* __restrict__ norm_w, int T,
+                          uint16_t* __restrict__ out) {
+  extern __shared__ __align__(128) unsigned char smem_raw[];
+  auto& sm = *reinterpret_cast<GateFgSmem*>(smem_raw);
+  const int tid = threadIdx.x, t0 = blockIdx.x * 16;
+  if (tid < 128) {
+    const int r = tid >> 3, c = (tid & 7) * 8;
+    *reinterpret_cast<uint4*>(&sm.sA[r][c]) =
+        t0 + r < T ? *reinterpret_cast<const uint4*>(g16 + size_t(t0 + r) * 64 + c) : make_uint4(0, 0, 0, 0);
+  }
+  __syncthreads();
+  gate_fg_apply_tile(sm, w_forget, w_gain, h, msg, norm_w, t0, T, out, nullptr, nullptr);
+}
+
+__global__ void __launch_bounds__(256, 1)
+gate_fused_bf16_kernel(const __grid_constant__ GateRowsBf16 rows, int G, const uint16_t* __restrict__ w_down,
+                       const uint16_t* __restrict__ w_forget, const uint16_t* __restrict__ w_gain,
+                       const float* __restrict__ norm_w, int T, uint16_t* __restrict__ out,
+                       uint8_t* __restrict__ out_fp8, float* __restrict__ out_scale) {
+  extern __shared__ __align__(128) unsigned char smem_raw[];
+  auto& sm = *reinterpret_cast<GateFgSmem*>(smem_raw);
+  const int t0 = (blockIdx.x / G) * 16, g = blockIdx.x % G;
+  const auto* h = reinterpret_cast<const uint16_t*>(rows.h[g]);
+  const auto* msg = reinterpret_cast<const uint16_t*>(rows.msg[g]);
+  const size_t tile = size_t(t0) * H, weight = size_t(g) * H * 64, row = size_t(g) * T;
+  gate_down_tile(sm, h + tile, msg + tile, w_down + 2 * weight, T - t0);
+  gate_fg_apply_tile(sm, w_forget + weight, w_gain + weight, h, msg, norm_w + g * H, t0, T,
+                     out ? out + row * H : nullptr, out_fp8 ? out_fp8 + row * H : nullptr,
+                     out_scale ? out_scale + row : nullptr);
 }
 
 template <bool FgBf16>
@@ -747,6 +894,29 @@ void gate_inputs(const GateRows& rows, int G, int T, __nv_bfloat16* gin, cudaStr
 
 void gate_inputs_bf16(const GateRowsBf16& rows, int G, int T, __nv_bfloat16* gin, cudaStream_t stream) {
   gate_inputs_kernel<true><<<dim3(T, G), ROW_T, 0, stream>>>(rows, T, reinterpret_cast<uint16_t*>(gin));
+}
+
+void gate_fused_bf16(GateRowsBf16 rows, int G, const __nv_bfloat16* w_down, const __nv_bfloat16* w_forget,
+                     const __nv_bfloat16* w_gain, const float* norm_w, int T, __nv_bfloat16* out_bf16,
+                     uint8_t* out_fp8, float* out_scale, cudaStream_t stream) {
+  if ((G != 1 && G != 3) || T <= 0 || (!out_bf16 && !out_fp8) || bool(out_fp8) != bool(out_scale))
+    throw std::invalid_argument("gate_fused_bf16: invalid shape or outputs");
+  constexpr int shared_bytes = sizeof(GateFgSmem);
+  // The opt-in is per device. Multiple Prefillers may initialize the same kernel concurrently.
+  static auto configured = [] {
+    int count;
+    CUDA_CHECK(cudaGetDeviceCount(&count));
+    return std::vector<std::once_flag>(count);
+  }();
+  int device;
+  CUDA_CHECK(cudaGetDevice(&device));
+  std::call_once(configured.at(device), [] {
+    CUDA_CHECK(cudaFuncSetAttribute(gate_fused_bf16_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    sizeof(GateFgSmem)));
+  });
+  gate_fused_bf16_kernel<<<((T + 15) / 16) * G, 256, shared_bytes, stream>>>(
+      rows, G, reinterpret_cast<const uint16_t*>(w_down), reinterpret_cast<const uint16_t*>(w_forget),
+      reinterpret_cast<const uint16_t*>(w_gain), norm_w, T, reinterpret_cast<uint16_t*>(out_bf16), out_fp8, out_scale);
 }
 
 void gate_apply(const float* h, const float* msg, const float* f, const float* g, const float* norm_w, int T,

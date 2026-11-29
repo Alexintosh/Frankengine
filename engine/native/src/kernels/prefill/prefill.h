@@ -166,6 +166,12 @@ struct GateRowsBf16 {
 void gate_inputs(const GateRows& rows, int G, int T, __nv_bfloat16* gin, cudaStream_t stream);
 void gate_inputs_bf16(const GateRowsBf16& rows, int G, int T, __nv_bfloat16* gin, cudaStream_t stream);
 
+// Grouped loop gates. Outputs are gate-major [G,T,H], with one scale per FP8 row.
+// Request BF16, FP8 + scales, or both. G is 1 (MLP) or 3 (attention).
+void gate_fused_bf16(GateRowsBf16 rows, int G, const __nv_bfloat16* w_down, const __nv_bfloat16* w_forget,
+                     const __nv_bfloat16* w_gain, const float* norm_w, int T, __nv_bfloat16* out_bf16,
+                     uint8_t* out_fp8, float* out_scale, cudaStream_t stream);
+
 // out[t] = bf16(rms_norm((1 - tanh(f)) * h + tanh(g) * msg) * norm_w); f, g fp32 [T, H] (the forget / gain
 // products of the BF16 down projection).
 void gate_apply(const float* h, const float* msg, const float* f, const float* g, const float* norm_w, int T,
