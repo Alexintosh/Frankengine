@@ -25,10 +25,10 @@ df -h .
 - **Compiler & Build Tools:** GCC 12+ (`g++`), `cmake` ≥ 3.24, `ninja` (optional), `python3` ≥ 3.10, `git`
 - **Free Disk:** ≥ 28 GB (`~20.2 GB` base model + `~0.95 GB` DFlash 2 drafter + `~1.5 GB` build)
 - **Free VRAM (auto-selected in Step 4):**
-  - **`≥ 60 GiB` free (e.g., RTX PRO 6000 96 GB / B200 / DGX Spark 128 GB):** full **`MAX_CTX=262144` (256K solo `DFlash 2`) + `MAX_BATCH=32, BATCH_CTX=32768, BATCH_SPEC=7, BATCH_SPEC_THRESHOLD=0.30`** (`BatchDFlash2` `hybrid` auto-selected when `--dflash2-dir` & `--batch-spec >= 5`; ~`52 GiB` peak VRAM on `TP=1`).
+  - **`>= 60 GiB` free (e.g., RTX PRO 6000 96 GB / B200 / DGX Spark 128 GB):** full **`MAX_CTX=262144` (256K solo `DFlash 2`) + `MAX_BATCH=32, BATCH_CTX=32768, BATCH_SPEC=7, BATCH_SPEC_THRESHOLD=0.30`** with `KV_RING_FP8=0` (BF16 sliding rings, `~54.6 GiB` VRAM, `3 s` boot), `INGINE_BATCH_DFLASH2_SHORTLIST=1`, and `INGINE_BATCH_TC_MOE=1 INGINE_BATCH_TC_MOE_MIN_T=512 INGINE_BATCH_TC_MOE_TILE=128`. For 64 concurrent slots (`64x16K`), add `KV_RING_FP8=1` (`~56.9 GiB`).
   - **`27.5–59 GiB` free (e.g., dedicated 32 GB RTX 5090):**
     - For single-stream `256K` qualification (`scripts/bench_matrix.py`): **`MAX_CTX=262144 MAX_BATCH=1 BATCH_SPEC=0 PARK_MB=2048`** (`26.1 GiB` peak NVML).
-    - For live multi-agent batched speculative serving on 32 GB (with `BatchDFlash2`, `~20 MiB/slot`, plus `clone_slot` & Persistent Prefix Anchors): **`MAX_CTX=131072 MAX_BATCH=16 BATCH_CTX=4096 BATCH_SPEC=7 BATCH_SPEC_THRESHOLD=0.30 PARK_MB=0`** (or `MAX_BATCH=8 BATCH_CTX=8192`, ~`28–29 GiB`).
+    - For high-concurrency `BatchDFlash2` on 32 GB: enable opt-in **`KV_FP8=0 KV_Q4=1 KV_RING_FP8=1`** (`--kv-q4 --kv-ring-fp8`, saves `5.9 GB` at `c=64`, fitting `c=64 x 1024 BatchDFlash2` in **`28.0 GB`** with `~4 GB` headroom and `330/330` `ingine-validate` PASS). For mixed solo + batch serving (`128K` solo + `16x4K`), use `MAX_CTX=131072 MAX_BATCH=16 BATCH_CTX=4096 BATCH_SPEC=7 BATCH_SPEC_THRESHOLD=0.30 PARK_MB=0`.
   - **`23–27.4 GiB` free** (e.g., 32 GB RTX 5090 also driving a desktop display): **`MAX_CTX=131072 MAX_BATCH=1 BATCH_SPEC=0 PARK_MB=512`** (~`22–23 GiB` peak VRAM). `scripts/bench_matrix.py` auto-detects `max_model_len` from `/v1/models` and adjusts its maximum context test automatically.
 
 ---
@@ -137,7 +137,7 @@ Frankengine supports two single-GPU Blackwell production presets (both with **Vi
   - **Batched short-prompt prefill** (`INGINE_BATCH_SHORT_PREFILL=1`, default ON) + automatic GPU `clone_slot` (`>=32` net shared tokens) + zero-VRAM Persistent Prefix Anchors (`<|end_message|>` / `<|im_end|>` boundary detection) and live `GET /v1/telemetry` & `GET /metrics`.
 - **Context & Prefill Chunk:** `PREFILL_CHUNK=8192` is now the default (`+30%..+41%` prefill throughput). Use `MAX_CTX=262144` (256K) if `≥27.5 GiB` VRAM is free; otherwise set `MAX_CTX=131072 PARK_MB=512`. On 32 GB RTX 5090 in 100% lossless BF16-KV mode, use `MAX_CTX=131072 MAX_BATCH=1 BATCH_SPEC=0 PARK_MB=0` (or `VISION=0`) to leave comfortable KV headroom.
 
-Start the server in the background and log to `/tmp/frankengine_serve.log`:
+Start the server in the background and log to `/tmp/frankengine_serve.log` (or on **Google Colab G4 RTX PRO 6000 96 GB**, simply run `cd scripts/colab-g4 && ./start.sh fp8 --no-tunnel && ./sparkdash.sh --bg`, and `./stop.sh frank-g4 8834` when done):
 
 ```bash
 export BUILD_DIR="$(pwd)/engine/native/build-${ARCH}"
@@ -147,13 +147,27 @@ export HOST=127.0.0.1
 export PORT=8834
 export SERVED_NAME=inkling-2-mini
 export PREFILL_CHUNK=8192
+export VISION=1
 
-# Optional: uncomment the next 5 lines for 100% bit-exact lossless mode (PICO12 + CERT_HEAD, BF16 KV):
+# Verified RTX PRO 6000 / sm_120a flagship FP8 recipe:
+export DENSE_FP8=1
+export KV_FP8=1
+export KV_RING_FP8=0          # Keep BF16 sliding rings on 96 GB (faster c=1 & prefill); set 1 for 64-slot or 32 GB fit
+export HEAD_NVFP4=1
+export DRAFT_NVFP4=1
+export INGINE_BATCH_DFLASH2_SHORTLIST=1
+export INGINE_BATCH_TC_MOE=1
+export INGINE_BATCH_TC_MOE_MIN_T=512
+export INGINE_BATCH_TC_MOE_TILE=128
+
+# Optional: uncomment the next 7 lines for 100% bit-exact lossless mode (PICO12 + CERT_HEAD, BF16 KV & rings):
 # export DENSE_FP8=0
 # export KV_FP8=0
+# export KV_RING_FP8=0
 # export HEAD_NVFP4=0
 # export DENSE_PICO12=1
 # export CERT_HEAD=1
+# export INGINE_BATCH_TC_MOE=0
 
 # Auto-size solo context & BatchDFlash2 speculative pool for free VRAM on GPU 0:
 # (Note: scripts/config.sh defaults to Dual-Spark/96GB 32x32K spec=7; override on 32 GB GPUs to avoid OOM!)
@@ -259,35 +273,32 @@ python3 scripts/bench_matrix.py \
 
 ## 5b. Batched Speculative Concurrency Roofline (`ingine-batch-bench`, Optional)
 
-Stop `ingine-serve` first (Step 6) so the GPU has full free VRAM, then run the standalone batched speculative benchmark with the fused `--head-nvfp4` unembed (`-922 MB` VRAM) — comparing `BatchDFlash2` (`--spec 7`) and `BatchDrafter` (`--spec 4`):
+Stop `ingine-serve` first (Step 6) so the GPU has full free VRAM, then run the standalone batched speculative benchmark (`--head-nvfp4` unembed `-922 MB` VRAM, `INGINE_BATCH_DFLASH2_SHORTLIST=1` `4.2x` faster draft head). Note: on `1.8 TB/s` `sm_120a` GPUs, omitting `--dense-fp8` (using BF16 dense) is faster for standalone `BatchDecoder` `c=8..64`, while `ingine-serve` keeps `DENSE_FP8=1` for peak solo `c=1` and prefill:
 
 ```bash
 BATCH_BIN="engine/native/build-${ARCH}/apps/batch/ingine-batch-bench"
 PROMPTS="engine/bench/prompts-short.json"
 
-# 1. BatchDFlash2 (GAMMA=7, MXFP8 + FP8 KV rings, +27%..+46% over DSpark; fits 32 GB RTX 5090 up to c=32):
+# 1. BatchDFlash2 (GAMMA=7, SHORTLIST=1; fits 32 GB RTX 5090 up to c=32 with --kv-fp8, and c=64 with --kv-q4 --kv-ring-fp8):
 for C in 1 8 16 32; do
-  "$BATCH_BIN" --model-dir models/Inkling-2-Mini --prompts "$PROMPTS" \
-    --seqs "$C" --ctx 1024 --tokens 256 --kv-fp8 --head-nvfp4 --temperature 0 \
-    --spec 7 --spec-threshold 0.30 --spec-min 2 \
-    --batch-draft-type dflash2 --dflash2-dir models/Inkling-2-Mini-DFlash2
+  INGINE_BATCH_DFLASH2_SHORTLIST=1 \
+    "$BATCH_BIN" --model-dir models/Inkling-2-Mini --prompts "$PROMPTS" \
+      --seqs "$C" --slots "$C" --ctx 1024 --tokens 128 --ignore-eos --kv-fp8 --head-nvfp4 --temperature 0 \
+      --spec 7 --batch-draft-type dflash2 --dflash2-dir models/Inkling-2-Mini-DFlash2
 done
 
-# 2. High-concurrency BatchDrafter DSpark (fits 32 GB RTX 5090 up to c=64 @ ~28.2 GB with --head-nvfp4):
-for C in 8 16 32 64; do
+# 2. 32 GB RTX 5090 c=64 x 1024 BatchDFlash2 fit mode (~28.0 GB VRAM, -5.9 GB vs BF16 rings):
+INGINE_BATCH_DFLASH2_SHORTLIST=1 \
   "$BATCH_BIN" --model-dir models/Inkling-2-Mini --prompts "$PROMPTS" \
-    --seqs "$C" --ctx 640 --tokens 512 --kv-fp8 --head-nvfp4 --temperature 0 \
-    --spec 4 --spec-threshold 0.50 --spec-min 2
-done
+    --seqs 64 --slots 64 --ctx 1024 --tokens 128 --ignore-eos --kv-q4 --kv-ring-fp8 --head-nvfp4 --temperature 0 \
+    --spec 7 --batch-draft-type dflash2 --dflash2-dir models/Inkling-2-Mini-DFlash2
 
-# 3. 96 GB RTX PRO 6000 / B200 / Spark only (high concurrency & long-context pool):
+# 3. 96 GB RTX PRO 6000 / B200 high-concurrency c=128 (native Blackwell TC MoE crosses over at T>=512, +8%):
 if [ "${FREE_MIB:-0}" -ge 60000 ]; then
-  "$BATCH_BIN" --model-dir models/Inkling-2-Mini --prompts "$PROMPTS" \
-    --seqs 32 --ctx 8192 --tokens 256 --kv-fp8 --head-nvfp4 --temperature 0 \
-    --spec 4 --spec-threshold 0.50 --spec-min 2
-  "$BATCH_BIN" --model-dir models/Inkling-2-Mini --prompts "$PROMPTS" \
-    --seqs 128 --ctx 640 --tokens 512 --kv-fp8 --head-nvfp4 --temperature 0 \
-    --spec 4 --spec-threshold 0.50 --spec-min 2
+  INGINE_BATCH_TC_MOE=1 INGINE_BATCH_TC_MOE_TILE=128 INGINE_BATCH_DFLASH2_SHORTLIST=1 \
+    "$BATCH_BIN" --model-dir models/Inkling-2-Mini --prompts "$PROMPTS" \
+      --seqs 128 --slots 128 --ctx 1024 --tokens 128 --ignore-eos --kv-q4 --kv-ring-fp8 --head-nvfp4 --temperature 0 \
+      --spec 7 --batch-draft-type dflash2 --dflash2-dir models/Inkling-2-Mini-DFlash2
 fi
 ```
 
@@ -330,9 +341,9 @@ Package and share back **all three files** (e.g., `tar -czf bench_results_rtx509
 | **Startup Time (`Vision ON`)** | **`8 s`** | **`10 s`** | `~12 s` | `~5–8 s` |
 | **Quality (`inkqc`, 3-seed `/295`)** | `285.7 / 295` | **`286.0 / 295`** | — | `~286 / 295` |
 | **Peak Memory @ `256K` Context (`c=1`)** | `26.1 GiB` (`1` GPU) | `~38 GiB` (`BF16 KV`, `256K`)* | `31.3 GiB` (`32×32K` + `256K` solo) | `~26–27 GiB` (FP8 `c=1`) |
-| **Batched `BatchDFlash2` `c=32` (`spec=7`)** | **`493.1 tok/s`** (`1K` ctx) | — | **`585.1` wall / `846.4` sum** (`live SSE`) | `~2,800–3,600 tok/s` |
-| **Batched Spec `c=64` (`ctx=640`, `spec=4`)** | `600.8 tok/s` | — | `820.5 tok/s` (`1,132` SS) | `~4,100–4,500 tok/s` |
-| **Batched Spec `c=128` (`ctx=640` / `32K`)** | — | — | `1,187 / 1,228 tok/s` (`1,614 / 1,504` SS) | `~5,000–6,500 tok/s` (PRO 6000 96 GB) |
+| **Batched `BatchDFlash2` `c=32` (`spec=7`, `SHORTLIST=1`)** | **`493.1 tok/s`** (`1K` ctx) | — | **`585.1` wall / `846.4` sum** (`live SSE`) | **`2,694–3,227 tok/s`** live Code (`2,230` agg / `2,786` dec bench) |
+| **Batched `BatchDFlash2` `c=64` (`1K` ctx, `--kv-q4 --kv-ring-fp8`)** | `754.1 tok/s` (`28.0 GB`) | — | `820.5 tok/s` (`DSpark`) | **`3,602` agg / `4,381` dec** (`28.0 GB`, fits 32 GB!) |
+| **Batched `BatchDFlash2` `c=128` (`1K` ctx, `TC_MOE=1`)** | — | — | `1,187 / 1,228 tok/s` (`DSpark`) | **`5,812` agg / `6,913` dec** (`36.3 GB`, PRO 6000 96 GB) |
 | **6K Persistent Prefix Follow-Up (`c=1`)** | — | — | **`86 ms` TTFT** (`19.9×` vs `1.71s`) | `~15–25 ms` TTFT |
 | **`128K` / `240K` Exact Passkey Needles** | **`PASS`** (`34.2 / 74.1 s`) | **`PASS`** (`39.5 / 100.6 s`) | **`PASS`** | **`PASS`** |
 

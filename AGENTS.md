@@ -42,3 +42,38 @@ Run all 4 gates in order and record exact numbers:
      - Solo `/v1/telemetry` counters active (`total_decode_tokens > 0`, `total_prefill_tokens > 0`).
      - Prefill pacing under concurrent `2×15K` cold burst keeps streaming decode `>= 15 tok/s` (no single-digit starvation).
      - `100%` exact Needle-in-a-Haystack passkey retrieval (`16K` and `65K`) and clean 4-way mid-stream cancel recovery (`active=0, decoding=0`).
+
+## Verified Single-GPU Blackwell Launch Recipes (`sm_120a`: RTX PRO 6000 96 GB / RTX 5090 32 GB)
+
+### 1. RTX PRO 6000 96 GB Flagship Recipe (Colab G4 or Bare-Metal Linux)
+- **One-command Colab G4 + sparkDash:**
+  ```bash
+  cd scripts/colab-g4
+  ./start.sh fp8 --no-tunnel          # 256K solo + 32x32K BatchDFlash2, Vision ON (~54.6 GiB, 3s boot)
+  ./sparkdash.sh --bg                 # UI http://127.0.0.1:13000, OpenAI API http://127.0.0.1:8834/v1
+  # Always stop billing when finished:
+  ./stop.sh frank-g4 8834
+  ```
+- **Direct bare-metal launch (`scripts/serve_tp1.sh`, after `sm_120a` Release build in `engine/native/build-120a`):**
+  ```bash
+  export BUILD_DIR="$(pwd)/engine/native/build-120a"
+  export HEAD_MODEL_DIR="$(pwd)/models/Inkling-2-Mini"
+  export DFLASH2_DIR="$(pwd)/models/Inkling-2-Mini-DFlash2"
+  export HOST=127.0.0.1 PORT=8834 SERVED_NAME=inkling-2-mini
+  export MAX_CTX=262144 MAX_BATCH=32 BATCH_CTX=32768 BATCH_SPEC=7 BATCH_SPEC_THRESHOLD=0.30 BATCH_SPEC_MIN=2
+  export MAX_QUEUE=64 PARK_MB=2048 PREFILL_CHUNK=8192 VISION=1
+  export DENSE_FP8=1 KV_FP8=1 KV_RING_FP8=0 HEAD_NVFP4=1 DRAFT_NVFP4=1 DENSE_PICO12=0 CERT_HEAD=0
+  export INGINE_BATCH_DFLASH2_SHORTLIST=1
+  export INGINE_BATCH_TC_MOE=1 INGINE_BATCH_TC_MOE_MIN_T=512 INGINE_BATCH_TC_MOE_TILE=128
+  ./scripts/serve_tp1.sh
+  ```
+- **Critical `sm_120a` (`1,792 GB/s`) rules for agents:**
+  1. Keep `DENSE_FP8=1` and `KV_RING_FP8=0` on 96 GB `ingine-serve`: turning `DENSE_FP8=0` or `KV_RING_FP8=1` hurts solo `c=1` decode and `25k tok/s` cold prefill.
+  2. Keep `INGINE_BATCH_DFLASH2_SHORTLIST=1`: cuts `BatchDFlash2` head by `4.2x` (`-20%..-33%` draft latency) with zero acceptance loss.
+  3. Keep `INGINE_BATCH_TC_MOE_MIN_T=512`: below `T=512` (`c<=64`) `batch/moe.cu` is faster; above `T=512` (`c>=128`) native TC MoE wins by `+8%` (`5,812` agg / `6,913` decode tok/s).
+  4. For 100% bit-exact lossless mode (`exact`: `DENSE_PICO12=1 CERT_HEAD=1 DENSE_FP8=0 KV_FP8=0 KV_RING_FP8=0 HEAD_NVFP4=0`), ALWAYS set `INGINE_BATCH_TC_MOE=0` (and keep `INGINE_BATCH_DFLASH2_SHORTLIST=1`).
+- **Opt-in high-slot / 32 GB RTX 5090 mode (`--kv-ring-fp8`):**
+  - 96 GB 64-slot server: `./start.sh fp8 --max-batch 64 --batch-ctx 16384 --kv-ring-fp8` (`~56.9 GiB`).
+  - 32 GB RTX 5090 `c=64 x 1024 BatchDFlash2`: pass `--kv-q4 --kv-ring-fp8` (`KV_FP8=0 KV_Q4=1 KV_RING_FP8=1`, `28.0 GB` VRAM vs `33.9 GB` BF16 rings; `330/330` `ingine-validate` PASS).
+- **Agent / Harness Endpoint Defaults:** Base URL `http://127.0.0.1:8834/v1`, API key `dummy`, model `inkling-2-mini`, context window `262144` (`32768` per concurrent batch slot), recommended `max_tokens` `32768` (or `65536` for long single-stream reasoning).
+- Full step-by-step build, download, and benchmark instructions: see [`docs/RTX5090_AGENT_RUNBOOK.md`](docs/RTX5090_AGENT_RUNBOOK.md) and [`scripts/colab-g4/README.md`](scripts/colab-g4/README.md).
