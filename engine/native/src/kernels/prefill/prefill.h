@@ -126,11 +126,13 @@ struct AttnParams {
   const __nv_bfloat16* proj = nullptr; // [T, ld]: gate (sigmoid input) and sink logits in SEG order
   int ld = 0;
   __nv_bfloat16* out = nullptr;        // [T, 3072] = bf16(bf16(attention * sigmoid(lse - sink)) * sigmoid(gate))
-  // When both are provided, explicit sliding attention computes its own relative bias in shared memory.
+  // When both are provided, sliding BF16 and full BR64 FP8 attention compute relative bias in shared memory.
   const __nv_bfloat16* rel_query = nullptr;  // [T, local query heads, 16]
   const __nv_bfloat16* rel_proj = nullptr;   // packed by pack_rel_proj
   bool v_fp16 = false;                       // Transient FP16 values for tiled sliding attention.
 };
+bool full_attn_rel_supported(bool kv_fp8, bool kv_q4, bool kv_kv12);
+
 // flex.attend + the output gate of model._visit: scores (q.k)/sqrt(128) + rel bias (distance < 1024), masked,
 // softmax with the per-head sink folded in through the log-sum-exp. Q.K in BF16 MMA with FP32 accumulation
 // (exact products), probabilities in FP16 (scaled by 2^15) times FP16 values (exact for BF16/E4M3 values in

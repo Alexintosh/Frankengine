@@ -18,7 +18,7 @@
 // position bounds deciding which tiles are skipped, need no mask, or need the bias. CTAs run heaviest row tiles
 // (latest tokens) first.
 // The fused sliding path reuses the retired K tile for relative bias and double-buffers V.
-// The next K, V and relative weights are staged before the current P.V.
+// The next K and V are staged before the current P.V. BR128 also prefetches the next relative weights.
 #include "kernels/prefill/common.cuh"
 #include "kernels/common/kv12.cuh"
 #include "kernels/common/q4_g64.cuh"
@@ -27,6 +27,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <stdexcept>
+#include <string_view>
 #include <type_traits>
 
 namespace ingine::kernels::prefill {
@@ -36,22 +37,26 @@ constexpr int D = kHeadDim;   // 128
 constexpr int DCH = D / 8;    // 16-byte chunks per 16-bit row
 constexpr int BK = kAttnKeyTile;
 constexpr int NT = 256, BR = NT / 2;
+constexpr int BR64 = 64, BK64 = BK, NT64 = 128;
 constexpr int GQA = kHeads / kKvHeads;
 constexpr float kScale = 0.08838834764831845f;                    // 128 ** -0.5
 constexpr float kLog2e = 1.4426950408889634f;
 constexpr float kLn2 = 0.6931471805599453f;
 constexpr float kPScale = 32768.f, kPUnscale = 1.f / 32768.f;
 
-// A contiguous 64-key tile and 128 GQA rows span at most 64 + ceil(127 / 3) distances.
+// A contiguous key tile spans at most BK + ceil((Rows - 1) / GQA) distances across the query rows.
 // Pad weights to the MMA width and keep the bias rows aligned for BF16 pair stores.
-constexpr int kBiasCols = (BK + (BR + GQA - 2) / GQA + 3) / 4 * 4;
-constexpr int kBiasMmaCols = (kBiasCols + 7) / 8 * 8;
-
-struct RelTiles {
-  alignas(16) uint16_t bias[BR][kBiasCols];
-  alignas(16) uint16_t weights[kBiasMmaCols][kRel];
+template <int Rows>
+struct RelativeTiles {
+  static constexpr int Cols = (BK + (Rows + GQA - 2) / GQA + 3) / 4 * 4;
+  static constexpr int MmaCols = (Cols + 7) / 8 * 8;
+  alignas(16) uint16_t bias[Rows][Cols];
+  alignas(16) uint16_t weights[MmaCols][kRel];
 };
+using RelTiles = RelativeTiles<BR>;
+using RelTiles64 = RelativeTiles<BR64>;
 static_assert(offsetof(RelTiles, weights) >= BK * D * sizeof(uint16_t));
+static_assert(RelTiles64::Cols == 88 && sizeof(RelTiles64) == 14080);
 struct TileBounds { int4 data[kAttnMaxTiles]; };
 struct NoTileBounds {};
 
@@ -74,6 +79,23 @@ struct Smem {
   __device__ RelTiles& relative() { return *reinterpret_cast<RelTiles*>(data); }
 };
 static_assert(sizeof(Smem<true>) <= 64 * 1024);
+
+struct SmemLocal64 {
+  union {
+    alignas(128) uint16_t key[BK * D];
+    RelTiles64 rel;
+  };
+  alignas(128) uint16_t value[2][BK * D];
+  int kpos[1][BK];
+  uint16_t list[kAttnMaxTiles];
+  int nlist;
+
+  __device__ uint16_t* keys(int) { return key; }
+  __device__ uint16_t* values(int buf) { return value[buf]; }
+  __device__ RelTiles64& relative() { return rel; }
+};
+static_assert(sizeof(RelTiles64) <= BK * D * sizeof(uint16_t));
+static_assert(sizeof(SmemLocal64) <= 50688);
 
 template <bool FP8>
 struct KvRegs {
@@ -210,26 +232,27 @@ __device__ __forceinline__ void store_tile(Smem<false>& s, int buf, const std::c
   }
 }
 
-__device__ __forceinline__ void load_relative_weights(RelTiles& rel, const __nv_bfloat16* weights, int lo, int hi) {
+template <int Threads, int Rows>
+__device__ __forceinline__ void load_relative_weights(RelativeTiles<Rows>& rel, const __nv_bfloat16* weights, int lo, int hi) {
   const int tid = threadIdx.x;
   const int cols = hi - lo + 1;
   const int groups = (cols + 7) / 8;
-  if (tid < groups * 16) {
-    const int col = tid / 2, half = (tid % 2) * 8;
+  for (int id = tid; id < groups * 16; id += Threads) {
+    const int col = id / 2, half = (id % 2) * 8;
     const bool valid = col < cols;
     cp_async16(&rel.weights[col][half], valid ? weights + (lo + col) * kRel + half : weights, valid ? 16 : 0);
   }
 }
 
-template <int KvHeads, bool VFp16>
-__device__ __forceinline__ int4 stage_local_tile(Smem<true>& s, const AttnParams& p, int g, int kt, int buf,
+template <int KvHeads, bool VFp16, int Threads, class Shared>
+__device__ __forceinline__ int4 stage_local_tile(Shared& s, const AttnParams& p, int g, int kt, int buf,
                                                   int qmin, int qmax) {
   const int tid = threadIdx.x, j0 = kt * BK;
   const auto* K = static_cast<const uint16_t*>(p.k);
   const auto* V = static_cast<const uint16_t*>(p.v);
 #pragma unroll
-  for (int i = 0; i < BK * DCH / NT; ++i) {
-    const int id = tid + i * NT, row = id / DCH, c = id % DCH;
+  for (int i = 0; i < BK * DCH / Threads; ++i) {
+    const int id = tid + i * Threads, row = id / DCH, c = id % DCH;
     const int j = j0 + row;
     const bool valid = j < p.L;
     const size_t off = size_t(j) * KvHeads * D + g * D + c * 8;
@@ -244,14 +267,18 @@ __device__ __forceinline__ int4 stage_local_tile(Smem<true>& s, const AttnParams
   }
   if (tid < BK) s.kpos[0][tid] = j0 + tid < p.L ? p.kpos[j0 + tid] : -1;
   const int4 bounds = __ldg(p.bounds + kt);
-  const int rel_lo = max(0, qmin - bounds.y);
-  const int rel_hi = min(kRelExtent - 1, qmax - bounds.x);
-  load_relative_weights(s.relative(), p.rel_proj, rel_lo, min(rel_hi, rel_lo + kBiasCols - 1));
+  if constexpr (Threads == NT) {
+    // BR128 weights sit beyond K. BR64 weights overlap K and have to wait for QK.
+    const int rel_lo = max(0, qmin - bounds.y);
+    const int rel_hi = min(kRelExtent - 1, qmax - bounds.x);
+    load_relative_weights<Threads>(s.relative(), p.rel_proj, rel_lo, min(rel_hi, rel_lo + RelTiles::Cols - 1));
+  }
   cp_commit();
   return bounds;
 }
 
-__device__ __forceinline__ void stage_relative_bias(RelTiles& rel, int cols, const unsigned (&q)[4], int qr,
+template <int Rows>
+__device__ __forceinline__ void stage_relative_bias(RelativeTiles<Rows>& rel, int cols, const unsigned (&q)[4], int qr,
                                                     int lane) {
   // Same BF16 m16n8k16 dot and rounding as rel_logits_mma_kernel, with distances as the N axis.
   const int groups = (cols + 7) / 8;
@@ -263,7 +290,7 @@ __device__ __forceinline__ void stage_relative_bias(RelTiles& rel, int cols, con
     float bias[4] = {};
     mma_bf16(bias, q, b0, b1);
     const int c = group * 8 + (lane & 3) * 2;
-    if (c < kBiasCols) {
+    if (c < RelativeTiles<Rows>::Cols) {
       *reinterpret_cast<uint32_t*>(&rel.bias[qr][c]) = pack_bf16x2(bias[0], bias[1]);
       *reinterpret_cast<uint32_t*>(&rel.bias[qr + 8][c]) = pack_bf16x2(bias[2], bias[3]);
     }
@@ -271,17 +298,19 @@ __device__ __forceinline__ void stage_relative_bias(RelTiles& rel, int cols, con
   __syncwarp();
 }
 
-__device__ __forceinline__ void local_scores(Smem<true>& s, const AttnParams& p, int first, int last, bool need_mask,
+template <int Threads, class Shared>
+__device__ __forceinline__ void local_scores(Shared& s, const AttnParams& p, int first, int last, bool need_mask,
                                              const int (&qpos)[2], const unsigned (&relq)[4],
                                              float (&sc)[BK / 8][4], float (&rmax)[2], int warp, int lane) {
   const int qr = warp * 16 + (lane >> 2);
+  auto& rel = s.relative();
+  constexpr int kBiasCols = std::remove_reference_t<decltype(rel)>::Cols;
   const bool single_slab = last - first < kBiasCols;
-  RelTiles& rel = s.relative();
   for (int lo = first; lo <= last; lo += kBiasCols) {
     const int hi = min(last, lo + kBiasCols - 1);
-    if (lo != first) {
-      __syncthreads();  // all warps have consumed the previous weights
-      load_relative_weights(rel, p.rel_proj, lo, hi);
+    if (Threads == NT64 || lo != first) {
+      if (lo != first) __syncthreads();  // all warps have consumed the previous weights
+      load_relative_weights<Threads>(rel, p.rel_proj, lo, hi);
       cp_commit();
       cp_wait<0>();
       __syncthreads();
@@ -307,23 +336,22 @@ __device__ __forceinline__ void local_scores(Smem<true>& s, const AttnParams& p,
   }
 }
 
-template <bool FP8, bool EXPLICIT, int KvHeads, bool Local, bool Q4, bool VFp16, bool KV12 = false>
-__global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
-  extern __shared__ __align__(128) unsigned char smem_raw[];
-  auto& s = *reinterpret_cast<Smem<Local>*>(smem_raw);
+template <bool FP8, bool EXPLICIT, int KvHeads, bool Local, bool Q4, bool VFp16, bool KV12, int Threads, class Shared>
+__device__ __forceinline__ void attention_body(const AttnParams& p, Shared& s) {
+  constexpr int Rows = Threads / 2;
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   const int g = blockIdx.y;
   constexpr int Heads = KvHeads * GQA;
   constexpr int GateCol = Heads * D, SinkCol = Heads * (2 * D + kRel);
   const int rows = GQA * p.T;
-  const int R0 = (gridDim.x - 1 - blockIdx.x) * BR;  // heaviest (latest) rows first
+  const int R0 = (gridDim.x - 1 - blockIdx.x) * Rows;  // heaviest (latest) rows first
 
   // ---- Q tile -> registers (staged through the key buffers)
   {
-    uint16_t* stage = s.data;
+    uint16_t* stage = s.keys(0);
 #pragma unroll
-    for (int i = 0; i < (BR * DCH) / NT; ++i) {
-      const int id = tid + i * NT, r = id >> 4, c = id & 15;
+    for (int i = 0; i < (Rows * DCH) / Threads; ++i) {
+      const int id = tid + i * Threads, r = id >> 4, c = id & 15;
       const int R = min(R0 + r, rows - 1);
       const int t = R / GQA, h = g * GQA + R % GQA;
       cp_async16(stage + swz<DCH>(r, c), p.q + (size_t(t) * Heads + h) * D + c * 8);
@@ -349,7 +377,7 @@ __global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
     }
   }
   const int qmin = p.pos0 + R0 / GQA;
-  const int qmax = p.pos0 + min(R0 + BR - 1, rows - 1) / GQA;
+  const int qmax = p.pos0 + min(R0 + Rows - 1, rows - 1) / GQA;
 
   // ---- key tiles to visit
   int first = 0, ntiles = 0;
@@ -395,7 +423,7 @@ __global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
 #pragma unroll
   for (int kk = 0; kk < DCH / 2; ++kk)
     ldmatrix_x4(qf[kk][0], qf[kk][1], qf[kk][2], qf[kk][3],
-                smem_addr(s.data + swz<DCH>(warp * 16 + (lane & 15), kk * 2 + (lane >> 4))));
+                smem_addr(s.keys(0) + swz<DCH>(warp * 16 + (lane & 15), kk * 2 + (lane >> 4))));
   __syncthreads();  // Q staging is overwritten by the first key tile
 
   auto tile_at = [&](int i) { return EXPLICIT ? s.list[i] : first + i; };
@@ -409,7 +437,7 @@ __global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
   std::conditional_t<Q4, Q4Regs, KvRegs<FP8>> regs;
   if (ntiles > 0) {
     if constexpr (Local) {
-      local_bounds = stage_local_tile<KvHeads, VFp16>(s, p, g, tile_at(0), 0, qmin, qmax);
+      local_bounds = stage_local_tile<KvHeads, VFp16, Threads>(s, p, g, tile_at(0), 0, qmin, qmax);
       cp_wait<0>();
     } else {
       load_tile<FP8, EXPLICIT, KvHeads, Q4, KV12>(p, g, tile_at(0) * BK, regs);
@@ -474,10 +502,10 @@ __global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
     float rmax[2] = {m[0], m[1]};
     if constexpr (Local) {
       __syncthreads();  // all warps have finished Q.K^T before relative bias reuses K
-      local_scores(s, p, rel_lo, rel_hi, need_mask, qpos, relq, sc, rmax, warp, lane);
+      local_scores<Threads>(s, p, rel_lo, rel_hi, need_mask, qpos, relq, sc, rmax, warp, lane);
       if (more) {
         __syncthreads();  // retire bias, weights and positions before the next tile replaces them
-        local_bounds = stage_local_tile<KvHeads, VFp16>(s, p, g, tile_at(i + 1), buf ^ 1, qmin, qmax);
+        local_bounds = stage_local_tile<KvHeads, VFp16, Threads>(s, p, g, tile_at(i + 1), buf ^ 1, qmin, qmax);
       }
     } else {
 #pragma unroll
@@ -585,6 +613,28 @@ __global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
       *reinterpret_cast<uint32_t*>(out + col) = pack_bf16x2(a0 * s0, a1 * s1);
     }
   }
+}
+
+template <bool FP8, bool EXPLICIT, int KvHeads, bool Local, bool Q4, bool VFp16, bool KV12 = false>
+__global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
+  extern __shared__ __align__(128) unsigned char smem_raw[];
+  attention_body<FP8, EXPLICIT, KvHeads, Local, Q4, VFp16, KV12, NT>(p, *reinterpret_cast<Smem<Local>*>(smem_raw));
+}
+
+template <int KvHeads>
+__global__ void __launch_bounds__(NT64, 2) attn_local_64_kernel(const AttnParams p) {
+  extern __shared__ __align__(128) unsigned char smem_raw[];
+  attention_body<false, true, KvHeads, true, false, true, false, NT64>(p, *reinterpret_cast<SmemLocal64*>(smem_raw));
+}
+
+template <int KvHeads>
+void launch_local_64(const AttnParams& p, cudaStream_t stream) {
+  constexpr int shared_bytes = sizeof(SmemLocal64);
+  static const cudaError_t attr =
+      cudaFuncSetAttribute(attn_local_64_kernel<KvHeads>, cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes);
+  if (attr != cudaSuccess) throw std::runtime_error("prefill sliding attention: shared memory attribute failed");
+  const dim3 grid((GQA * p.T + BR64 - 1) / BR64, KvHeads);
+  attn_local_64_kernel<KvHeads><<<grid, NT64, shared_bytes, stream>>>(p);
 }
 
 template <bool FP8, bool EXPLICIT, int KvHeads, bool Local = false, bool Q4 = false, bool VFp16 = false,
@@ -902,10 +952,8 @@ void launch_fp8(const AttnParams& p, cudaStream_t stream) {
   attn_fp8_kernel<KvHeads><<<grid, NT, shared_bytes, stream>>>(p);
 }
 
-// ---- Multi-CTA (2 CTAs/SM) Blackwell FP8 Tensor Core global attention (BR=64, BK=64, 4 warps, 32 KB SMEM) ----
+// ---- Multi-CTA Blackwell FP8 Tensor Core global attention (BR=64, BK=64, 4 warps) ----
 // Overlaps SFU exp2f of one CTA with FP8 MMA of the second resident CTA on each SM.
-
-constexpr int BR64 = 64, BK64 = 64, NT64 = 128;
 
 struct Fp8Smem64 {
   alignas(128) uint8_t sK[2][BK64 * D];  // 16 KB (sK[0] reused as [64, 128] Q staging at startup)
@@ -914,10 +962,17 @@ struct Fp8Smem64 {
 };
 static_assert(sizeof(Fp8Smem64) <= 34 * 1024);
 
-template <int KvHeads>
+struct Fp8Smem64Rel : Fp8Smem64 {
+  RelTiles64 rel;
+};
+static_assert(sizeof(Fp8Smem64Rel) <= 49152);
+static_assert(BK64 + (BR64 + GQA - 2) / GQA <= RelTiles64::Cols,
+              "Implicit contiguous keys and GQA rows must fit one relative-bias slab");
+
+template <int KvHeads, bool LocalRel>
 __global__ void __launch_bounds__(NT64, 2) attn_fp8_64_kernel(const AttnParams p) {
   extern __shared__ __align__(128) unsigned char smem_raw[];
-  auto& s = *reinterpret_cast<Fp8Smem64*>(smem_raw);
+  auto& s = *reinterpret_cast<std::conditional_t<LocalRel, Fp8Smem64Rel, Fp8Smem64>*>(smem_raw);
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   const int g = blockIdx.y;
   constexpr int Heads = KvHeads * GQA;
@@ -954,25 +1009,29 @@ __global__ void __launch_bounds__(NT64, 2) attn_fp8_64_kernel(const AttnParams p
   }
   const int grp = lane >> 2, t4 = lane & 3;
   int qpos[2];
-  const uint16_t* relp[2];
   float qsc[2];
+  float qsc_log2[2];
 #pragma unroll
   for (int r = 0; r < 2; ++r) {
     const int rl = warp * 16 + grp + r * 8;
     const int R = min(R0 + rl, rows - 1);
-    const int t = R / GQA, h = g * GQA + R % GQA;
+    const int t = R / GQA;
     qpos[r] = p.pos0 + t;
-    relp[r] = reinterpret_cast<const uint16_t*>(p.rel) + (size_t(t) * Heads + h) * kRelExtent;
     qsc[r] = s.qscale[rl] * kScale;
+    qsc_log2[r] = qsc[r] * kLog2e;
   }
   __syncthreads();
 
   const int qmin = p.pos0 + R0 / GQA;
   const int qmax = p.pos0 + min(R0 + BR64 - 1, rows - 1) / GQA;
-  const int lo = p.window ? max(0, qmin - p.window + 1) : 0;
+  const int window = LocalRel ? 0 : p.window;
+  const int lo = window ? max(0, qmin - window + 1) : 0;
   const int hi = min(qmax, p.L - 1);
   const int first = lo / BK64;
   const int ntiles = hi >= lo ? hi / BK64 - first + 1 : 0;
+  // Tiles strictly before the relative-bias extent and fully in-bounds need neither mask nor bias.
+  const int far_tiles =
+      (window == 0) ? min(ntiles, max(0, min(p.L, qmin - kRelExtent + 1) / BK64 - first)) : 0;
 
   float o[D / 8][4];
 #pragma unroll
@@ -985,19 +1044,13 @@ __global__ void __launch_bounds__(NT64, 2) attn_fp8_64_kernel(const AttnParams p
   }
   __syncthreads();
 
+  // ---- Loop 1: Far tiles (no mask, no relative bias, zero bias/relq register pressure)
 #pragma unroll 1
-  for (int i = 0; i < ntiles; ++i) {
+  for (int i = 0; i < far_tiles; ++i) {
     const int kt = first + i, buf = i & 1;
     const bool more = i + 1 < ntiles;
     if (more)
       load_fp8_kv_async<KvHeads, BK64, NT64>(s.sK[buf ^ 1], s.sV[buf ^ 1], p, g, (kt + 1) * BK64);
-
-    const int kmin = kt * BK64;
-    const int kmax = min(kmin + BK64 - 1, p.L - 1);
-    const bool allv = kmin + BK64 <= p.L;
-    const int dmin = qmin - kmax, dmax = qmax - kmin;
-    const bool need_mask = !(allv && dmin >= 0 && (p.window == 0 || dmax < p.window));
-    const bool need_bias = dmin < kRelExtent;
 
     float sc[BK64 / 8][4];
 #pragma unroll
@@ -1022,13 +1075,129 @@ __global__ void __launch_bounds__(NT64, 2) attn_fp8_64_kernel(const AttnParams p
     for (int nt = 0; nt < BK64 / 8; ++nt) {
 #pragma unroll
       for (int e = 0; e < 4; ++e) {
+        const int r = e >> 1;
+        const float x = sc[nt][e] * qsc_log2[r];
+        sc[nt][e] = x;
+        rmax[r] = fmaxf(rmax[r], x);
+      }
+    }
+    float mref[2];
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      rmax[r] = fmaxf(rmax[r], __shfl_xor_sync(0xffffffffu, rmax[r], 1));
+      rmax[r] = fmaxf(rmax[r], __shfl_xor_sync(0xffffffffu, rmax[r], 2));
+      mref[r] = rmax[r] == -INFINITY ? 0.f : rmax[r];
+      if (rmax[r] > m[r]) {
+        const float alpha = exp2f(m[r] - mref[r]);
+        m[r] = rmax[r];
+        l[r] *= alpha;
+#pragma unroll
+        for (int dt = 0; dt < D / 8; ++dt) {
+          o[dt][2 * r] *= alpha;
+          o[dt][2 * r + 1] *= alpha;
+        }
+      }
+    }
+#pragma unroll
+    for (int nt = 0; nt < BK64 / 8; ++nt) {
+#pragma unroll
+      for (int e = 0; e < 4; ++e) {
+        const float pv = exp2f(sc[nt][e] - mref[e >> 1]);
+        l[e >> 1] += pv;
+        sc[nt][e] = pv * kFp8PScale;
+      }
+    }
+
+    accumulate_fp8_pv<BK64>(o, sc, s.sV[buf], lane);
+
+    if (more) cp_wait<0>();
+    __syncthreads();
+  }
+
+  // ---- Loop 2: Near-diagonal tiles (relative bias and/or causal/tail mask, <= 18 tiles)
+  const uint16_t* relp[2];
+  unsigned relq[4];
+  if (far_tiles < ntiles) {
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      const int rl = warp * 16 + grp + r * 8;
+      const int R = min(R0 + rl, rows - 1);
+      const int t = R / GQA, h = g * GQA + R % GQA;
+      if constexpr (LocalRel) {
+        const auto* q = reinterpret_cast<const uint32_t*>(p.rel_query + (size_t(t) * Heads + h) * kRel);
+        relq[r] = q[t4];
+        relq[r + 2] = q[4 + t4];
+      } else {
+        relp[r] = reinterpret_cast<const uint16_t*>(p.rel) + (size_t(t) * Heads + h) * kRelExtent;
+      }
+    }
+  }
+
+#pragma unroll 1
+  for (int i = far_tiles; i < ntiles; ++i) {
+    const int kt = first + i, buf = i & 1;
+    const bool more = i + 1 < ntiles;
+
+    const int kmin = kt * BK64;
+    const int kmax = min(kmin + BK64 - 1, p.L - 1);
+    const bool allv = kmin + BK64 <= p.L;
+    const int dmin = qmin - kmax, dmax = qmax - kmin;
+    const bool need_mask = !(allv && dmin >= 0 && (window == 0 || dmax < window));
+    const bool need_bias = dmin < kRelExtent;
+
+    const int rel_lo = max(0, dmin), rel_hi = min(kRelExtent - 1, dmax);
+    if constexpr (LocalRel) {
+      if (need_bias) {
+        load_relative_weights<NT64>(s.rel, p.rel_proj, rel_lo, rel_hi);
+        cp_commit();
+      }
+    }
+    if (more)
+      load_fp8_kv_async<KvHeads, BK64, NT64>(s.sK[buf ^ 1], s.sV[buf ^ 1], p, g, (kt + 1) * BK64);
+
+    float sc[BK64 / 8][4];
+#pragma unroll
+    for (int nt = 0; nt < BK64 / 8; ++nt) sc[nt][0] = sc[nt][1] = sc[nt][2] = sc[nt][3] = 0.f;
+    const uint8_t* Ks = s.sK[buf];
+#pragma unroll
+    for (int kk = 0; kk < D / 32; ++kk) {
+      uint32_t b[4][4];
+#pragma unroll
+      for (int np = 0; np < 4; ++np)
+        ldmatrix_x4(b[np][0], b[np][1], b[np][2], b[np][3],
+                    smem_addr(Ks + swz128_u8(np * 16 + (lane & 15), kk * 2 + (lane >> 4))));
+#pragma unroll
+      for (int np = 0; np < 4; ++np) {
+        mma_fp8_k32(sc[2 * np],     qf[kk], b[np][0], b[np][2]);
+        mma_fp8_k32(sc[2 * np + 1], qf[kk], b[np][1], b[np][3]);
+      }
+    }
+
+    if constexpr (LocalRel) {
+      if (need_bias) {
+        if (more) cp_wait<1>();  // only the younger next-K/V group may remain in flight
+        else cp_wait<0>();
+        __syncthreads();
+        stage_relative_bias(s.rel, rel_hi - rel_lo + 1, relq, warp * 16 + grp, lane);
+      }
+    }
+
+    float rmax[2] = {m[0], m[1]};
+#pragma unroll
+    for (int nt = 0; nt < BK64 / 8; ++nt) {
+#pragma unroll
+      for (int e = 0; e < 4; ++e) {
         const int r = e >> 1, jl = nt * 8 + t4 * 2 + (e & 1);
-        float x = sc[nt][e] * qsc[r];
+        // Match the precomputed path's rounded scale before either bias load.
+        float x = __fmul_rn(sc[nt][e], qsc[r]);
         if (need_mask || need_bias) {
           const int kp = kmin + jl;
           const int d = qpos[r] - kp;
-          const bool ok = d >= 0 && (p.window == 0 || d < p.window) && kp < p.L;
-          if (need_bias && ok && d < kRelExtent) x += bf2f(__ldg(relp[r] + d));
+          const bool ok = d >= 0 && (window == 0 || d < window) && kp < p.L;
+          if (need_bias && ok && d < kRelExtent) {
+            if constexpr (LocalRel) x += bf2f(s.rel.bias[warp * 16 + grp + r * 8][d - rel_lo]);
+            else x += bf2f(__ldg(relp[r] + d));
+          }
           x = ok ? x * kLog2e : -INFINITY;
         } else {
           x *= kLog2e;
@@ -1097,14 +1266,14 @@ __global__ void __launch_bounds__(NT64, 2) attn_fp8_64_kernel(const AttnParams p
   }
 }
 
-template <int KvHeads>
+template <int KvHeads, bool LocalRel>
 void launch_fp8_64(const AttnParams& p, cudaStream_t stream) {
-  constexpr int shared_bytes = sizeof(Fp8Smem64);
+  constexpr int shared_bytes = sizeof(std::conditional_t<LocalRel, Fp8Smem64Rel, Fp8Smem64>);
   static const cudaError_t attr =
-      cudaFuncSetAttribute(attn_fp8_64_kernel<KvHeads>, cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes);
+      cudaFuncSetAttribute(attn_fp8_64_kernel<KvHeads, LocalRel>, cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes);
   if (attr != cudaSuccess) throw std::runtime_error("prefill fp8_64 attention: shared memory attribute failed");
   const dim3 grid((GQA * p.T + BR64 - 1) / BR64, KvHeads);
-  attn_fp8_64_kernel<KvHeads><<<grid, NT64, shared_bytes, stream>>>(p);
+  attn_fp8_64_kernel<KvHeads, LocalRel><<<grid, NT64, shared_bytes, stream>>>(p);
 }
 
 // ---- sliding-visit key rows
@@ -1182,38 +1351,57 @@ __global__ void bounds_kernel(const int* __restrict__ kpos, int L, int4* __restr
   if (lane == 0) bounds[tile] = make_int4(lo, hi, valid == BK ? 1 : 0, valid > 0 ? 1 : 0);
 }
 
+int fp8_attention_mode() {
+  const char* env = std::getenv("INGINE_PREFILL_FP8_ATTN");
+  return (!env || !*env) ? 2 : std::atoi(env);
+}
+
+bool sliding_64_enabled() {
+  const char* env = std::getenv("INGINE_PREFILL_SLIDING_64");
+  const std::string_view mode = env ? env : "";
+  if (mode.empty() || mode == "auto" || mode == "1") return true;
+  if (mode == "0") return false;
+  throw std::invalid_argument("INGINE_PREFILL_SLIDING_64 must be 0, 1, auto or empty");
+}
+
 }  // namespace
 
+bool full_attn_rel_supported(bool kv_fp8, bool kv_q4, bool kv_kv12) {
+  return kv_fp8 && !kv_q4 && !kv_kv12 && fp8_attention_mode() == 2;
+}
+
 void attention(const AttnParams& p, cudaStream_t stream) {
+  const int fp8_mma = fp8_attention_mode();
+  const bool sliding_64 = sliding_64_enabled();
   const bool local = p.rel_query || p.rel_proj;
   if (p.T <= 0 || p.L <= 0 || !p.q || !p.k || !p.v || (!local && !p.rel) || !p.proj || !p.out)
     throw std::invalid_argument("prefill attention: missing argument");
   const bool expl = p.kpos != nullptr;
   if (expl && (!p.bounds || (p.L + BK - 1) / BK > kAttnMaxTiles))
-    throw std::invalid_argument("prefill attention: explicit keys need bounds and at most 64 tiles");
-  if (local && (!p.rel_query || !p.rel_proj || !expl || p.kv_fp8 || p.window != kRelExtent))
-    throw std::invalid_argument("prefill attention: tiled bias requires explicit BF16 sliding keys");
-  if (p.v_fp16 && !local)
+    throw std::invalid_argument("prefill attention: explicit keys need bounds and must fit the tile list");
+  const bool sliding = expl && !p.kv_fp8 && p.window == kRelExtent;
+  const bool full_fp8_64 = !expl && p.kv_fp8 && p.window == 0 && fp8_mma == 2;
+  if (local && (!p.rel_query || !p.rel_proj || !(sliding || full_fp8_64)))
+    throw std::invalid_argument("prefill attention: tiled bias requires BF16 sliding or BR64 FP8 full attention");
+  if (p.v_fp16 && !(local && sliding))
     throw std::invalid_argument("prefill attention: FP16 values need tiled sliding attention");
   if (p.kv_kv12 && (p.kv_fp8 || p.kv_q4 || expl || local || p.window != 0 || !p.k_scale || !p.v_scale))
     throw std::invalid_argument("prefill attention: KV12 needs implicit full-attention K/V overflow");
   if (p.kv_q4 && (p.kv_fp8 || expl || local || p.window != 0 || !p.k_scale || !p.v_scale))
     throw std::invalid_argument("prefill attention: Q4 needs implicit full-attention K/V scales");
-  static const int fp8_mma = [] {
-    const char* e = std::getenv("INGINE_PREFILL_FP8_ATTN");
-    return (!e || !*e) ? 2 : std::atoi(e);  // Default to BR64_BK64 ldmatrix.b8.trans.
-  }();
   auto dispatch = [&]<int KvHeads>() {
     if (p.kv_kv12) {
       launch<false, false, KvHeads, false, false, false, true>(p, stream);
     } else if (p.kv_q4) {
       launch<false, false, KvHeads, false, true>(p, stream);
-    } else if (local) {
-      if (p.v_fp16) launch<false, true, KvHeads, true, false, true>(p, stream);
+    } else if (local && sliding) {
+      if (p.v_fp16 && sliding_64) launch_local_64<KvHeads>(p, stream);
+      else if (p.v_fp16) launch<false, true, KvHeads, true, false, true>(p, stream);
       else launch<false, true, KvHeads, true>(p, stream);
     } else if (p.kv_fp8) {
       if (expl) launch<true, true, KvHeads>(p, stream);
-      else if (fp8_mma == 2) launch_fp8_64<KvHeads>(p, stream);
+      else if (local) launch_fp8_64<KvHeads, true>(p, stream);
+      else if (fp8_mma == 2) launch_fp8_64<KvHeads, false>(p, stream);
       else if (fp8_mma != 0) launch_fp8<KvHeads>(p, stream);
       else launch<true, false, KvHeads>(p, stream);
     } else {

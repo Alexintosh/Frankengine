@@ -69,7 +69,7 @@ Prefiller::Prefiller(const Weights& w, const Ablation& abl, int max_chunk, cudaS
   proj_ = bf16(C * layout_.projection_rows(true));
   q_ = bf16(C * layout_.q_dim_local);
   rel16_ = bf16(C * layout_.hq_local * D_REL);
-  rel_ = bf16(C * std::max(layout_.hq_local * REL_EXTENT, 3 * 2 * H));
+  rel_ = bf16(std::max(C * std::max(layout_.hq_local * REL_EXTENT, 3 * 2 * H), std::size_t(REL_EXTENT * D_REL)));
   krows_ = bf16(std::size_t(kpos_rows_) * layout_.kv_dim_local), vrows_ = bf16(std::size_t(kpos_rows_) * layout_.kv_dim_local);
   kpos_ = i32(kpos_rows_);
   bounds_ = static_cast<int4*>(alloc(std::size_t(kpos_rows_ / pk::kAttnKeyTile) * sizeof(int4)));
@@ -179,6 +179,14 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
   static const bool optimize = [] {
     const char* env = std::getenv("INGINE_PREFILL_OPT");
     return !env || !*env || std::strtol(env, nullptr, 10) != 0;
+  }();
+  static const bool full_attn_rel = [] {
+    const char* env = std::getenv("INGINE_PREFILL_FULL_ATTN_REL");
+    const std::string_view mode = env ? env : "";
+    if (mode.empty() || mode == "auto") return optimize;
+    if (mode == "0") return false;
+    if (mode == "1") return true;
+    throw std::invalid_argument("INGINE_PREFILL_FULL_ATTN_REL must be 0, 1, auto or empty");
   }();
   static const bool gate_fuse = [] {
     const char* env = std::getenv("INGINE_PREFILL_GATE_FUSE");
@@ -499,6 +507,9 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
       pk::attn_prep(ap, s);
       at.k = kc, at.v = vc, at.kv_fp8 = st.kv_fp8, at.kpos = nullptr, at.bounds = nullptr, at.L = pos0 + T;
       at.window = 0;
+      if (full_attn_rel && pk::full_attn_rel_supported(st.kv_fp8, st.kv_q4, st.kv_12)) {
+        at.rel_query = rel16_, at.rel_proj = rel_, at.rel = nullptr;
+      }
     } else {
       const int ri = ring_cache_index(v);
       void* k_ring = st.k_ring_at(ri).data;
