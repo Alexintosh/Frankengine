@@ -54,10 +54,11 @@ void fp8_dense_gemm(const uint8_t* A_q, const float* a_scale, int lda,
 // Keys/values of one sliding visit for the chunk: rows [0, 1024) are the ring before the chunk, rotated so
 // row i holds slot (pos0 + i) % 1024 (position order for a filled ring), rows [1024, 1024 + T) the chunk.
 // ring_gather fills rows [0, 1024) and the positions of every row (kpos int32 [kpos_rows], -1 = empty, padding
-// rows -1). attn_prep writes the chunk rows. v_fp16 stores transient value rows as FP16.
+// rows -1). attn_prep writes the chunk rows. out_fp8 packs both transient rows as E4M3. v_fp16 packs only values as FP16.
 void ring_gather(const void* k_ring, const void* v_ring, const int64_t* ring_pos, int pos0, int T,
-                 __nv_bfloat16* k_rows, __nv_bfloat16* v_rows, int* kpos, int kpos_rows, cudaStream_t stream,
-                 int hkv = kKvHeads, int ring_rows = 1024, bool v_fp16 = false, bool ring_fp8 = false);
+                 void* k_rows, void* v_rows, int* kpos, int kpos_rows, cudaStream_t stream,
+                 int hkv = kKvHeads, int ring_rows = 1024, bool v_fp16 = false, bool ring_fp8 = false,
+                 bool out_fp8 = false);
 
 // model.prefill's ring update: the last min(T, 1024) chunk rows (rows 1024.. of k_rows/v_rows) into their slots
 // (pos % 1024), ring_pos = pos.
@@ -81,7 +82,7 @@ struct AttnPrepParams {
   const float* conv_v = nullptr;
   __nv_bfloat16* q = nullptr;      // out [T, local query heads, 128]
   __nv_bfloat16* rel = nullptr;    // out [T, local query heads, 16]
-  void* k_out = nullptr;           // out [T, local KV heads, head elements] in the selected cache format
+  void* k_out = nullptr;           // out [T, local KV heads, head elements] in the selected output format
   void* v_out = nullptr;
   bool out_fp8 = false;
   bool out_q4 = false;
@@ -94,7 +95,7 @@ struct AttnPrepParams {
   void* v_ring = nullptr;
   int64_t* ring_pos = nullptr;
   bool v_fp16 = false;  // Convert BF16 values to FP16 for the transient sliding v_out.
-  bool ring_fp8 = false;  // quantize both chunk rows and persistent rings at the same boundary
+  bool ring_fp8 = false;  // persistent ring precision, independent of transient storage width
 };
 // model._qkv per token: q (scale, clip, tau, BF16), rel (scale, clip, tau, BF16), keys/values through the
 // static (sliding) or dynamic (full) conv, BF16, key clip / value RMS norm, stored at the cache precision.
@@ -126,11 +127,13 @@ struct AttnParams {
   const __nv_bfloat16* proj = nullptr; // [T, ld]: gate (sigmoid input) and sink logits in SEG order
   int ld = 0;
   __nv_bfloat16* out = nullptr;        // [T, 3072] = bf16(bf16(attention * sigmoid(lse - sink)) * sigmoid(gate))
-  // When both are provided, explicit sliding attention computes its own relative bias in shared memory.
+  // When both are provided, sliding attention and full BR64 FP8 attention compute relative bias in shared memory.
   const __nv_bfloat16* rel_query = nullptr;  // [T, local query heads, 16]
   const __nv_bfloat16* rel_proj = nullptr;   // packed by pack_rel_proj
   bool v_fp16 = false;                       // Transient FP16 values for tiled sliding attention.
 };
+bool full_attn_rel_supported(bool kv_fp8, bool kv_q4, bool kv_kv12);
+
 // flex.attend + the output gate of model._visit: scores (q.k)/sqrt(128) + rel bias (distance < 1024), masked,
 // softmax with the per-head sink folded in through the log-sum-exp. Q.K in BF16 MMA with FP32 accumulation
 // (exact products), probabilities in FP16 (scaled by 2^15) times FP16 values (exact for BF16/E4M3 values in
@@ -166,6 +169,12 @@ struct GateRowsBf16 {
 void gate_inputs(const GateRows& rows, int G, int T, __nv_bfloat16* gin, cudaStream_t stream);
 void gate_inputs_bf16(const GateRowsBf16& rows, int G, int T, __nv_bfloat16* gin, cudaStream_t stream);
 
+// Grouped loop gates. Outputs are gate-major [G,T,H], with one scale per FP8 row.
+// Request BF16, FP8 + scales, or both. G is 1 (MLP) or 3 (attention).
+void gate_fused_bf16(GateRowsBf16 rows, int G, const __nv_bfloat16* w_down, const __nv_bfloat16* w_forget,
+                     const __nv_bfloat16* w_gain, const float* norm_w, int T, __nv_bfloat16* out_bf16,
+                     uint8_t* out_fp8, float* out_scale, cudaStream_t stream);
+
 // out[t] = bf16(rms_norm((1 - tanh(f)) * h + tanh(g) * msg) * norm_w); f, g fp32 [T, H] (the forget / gain
 // products of the BF16 down projection).
 void gate_apply(const float* h, const float* msg, const float* f, const float* g, const float* norm_w, int T,
@@ -197,6 +206,10 @@ struct MoeWork {
   int tile_rows = 0;          // per-call override; zero uses the Prefiller policy
   bool force_native = false;  // BatchDecoder has an independent, opt-in numerical policy
 };
+// Validates the MoE launch settings. Auto enables fused combine on TP=2.
+// INGINE_PREFILL_MOE_GROUP_T groups native non-combine row tiles for L2 reuse:
+// auto/empty = 8, 0/1 = row-major, 2..64 = explicit group size.
+bool moe_fused_combine_enabled(bool tp = true);
 // Native prefill tiles default to 128 rows. INGINE_MOE_TILE_ROWS accepts 32, 128 or 256.
 int moe_tile_rows(int T);
 int moe_tile_rows(int T, int override_rows);

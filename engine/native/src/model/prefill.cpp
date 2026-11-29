@@ -53,6 +53,7 @@ Prefiller::Prefiller(const Weights& w, const Ablation& abl, int max_chunk, cudaS
   if (kpos_rows_ / pk::kAttnKeyTile > pk::kAttnMaxTiles)
     throw std::invalid_argument("Prefiller: max_chunk above " +
                                 std::to_string(pk::kAttnMaxTiles * pk::kAttnKeyTile - WINDOW));
+  fused_combine_max_t_ = pk::moe_fused_combine_enabled(tp_ != nullptr) ? max_chunk : 0;
   const std::size_t C = std::size_t(max_chunk);
   auto alloc = [&](std::size_t bytes) {
     storage_.emplace_back(bytes);
@@ -69,7 +70,7 @@ Prefiller::Prefiller(const Weights& w, const Ablation& abl, int max_chunk, cudaS
   proj_ = bf16(C * layout_.projection_rows(true));
   q_ = bf16(C * layout_.q_dim_local);
   rel16_ = bf16(C * layout_.hq_local * D_REL);
-  rel_ = bf16(C * std::max(layout_.hq_local * REL_EXTENT, 3 * 2 * H));
+  rel_ = bf16(std::max(C * std::max(layout_.hq_local * REL_EXTENT, 3 * 2 * H), std::size_t(REL_EXTENT * D_REL)));
   krows_ = bf16(std::size_t(kpos_rows_) * layout_.kv_dim_local), vrows_ = bf16(std::size_t(kpos_rows_) * layout_.kv_dim_local);
   kpos_ = i32(kpos_rows_);
   bounds_ = static_cast<int4*>(alloc(std::size_t(kpos_rows_ / pk::kAttnKeyTile) * sizeof(int4)));
@@ -89,46 +90,17 @@ Prefiller::Prefiller(const Weights& w, const Ablation& abl, int max_chunk, cudaS
   moe_a_codes_ = static_cast<std::uint8_t*>(alloc(std::max(C * H, C * TOP_K * layout_.I_local)));
   moe_a_scales_ = static_cast<std::uint8_t*>(alloc(std::max(C * (H / 16), C * TOP_K * ((layout_.I_local / 16 + 3) / 4 * 4))));
   moe_a_factors_ = f32(C * TOP_K);
-  const char* combine = std::getenv("INGINE_PREFILL_FUSED_COMBINE");
-  const std::string_view combine_mode = combine ? combine : "";
-  int l2_bytes = 0;
-  if (combine_mode.empty() || combine_mode == "auto") {
-    int dev = 0;
-    // Check device L2 cache once for L2-aware auto threshold.
-    CUDA_CHECK(cudaGetDevice(&dev));
-    CUDA_CHECK(cudaDeviceGetAttribute(&l2_bytes, cudaDevAttrL2CacheSize, dev));
-    // Scattered FP32 atomicAdd wins +31%..+48% on TP=2 while the [T, H] FP32 accumulator stays
-    // inside ~85% of L2 (T <= 2229 on 24 MiB GB10, T <= 8916 on 96 MiB 5090, T <= 11888 on 128 MiB PRO 6000),
-    // and regresses once it spills L2. Keep TP=1 auto off (BF16 down is half the bytes of TP=2 FP32 partials).
-    fused_combine_max_t_ =
-        tp_ ? int((static_cast<std::size_t>(std::max(l2_bytes, 0)) * 85 / 100) / (std::size_t(H) * sizeof(float))) : 0;
-  } else if (combine_mode == "0") {
-    fused_combine_max_t_ = 0;
-  } else if (combine_mode == "1") {
-    fused_combine_max_t_ = max_chunk;
+  if (tp_ && tp_->wire != TpWire::Bf16) partial_ = f32(C * H);
+  if (fused_combine_max_t_ >= max_chunk) {
+    // The gates have consumed both slabs on this stream before MoE clears its [T,H] accumulator.
+    fpre_ = f32(2 * C * H);
+    moe_acc_f32_ = fpre_;
+  } else if (tp_) {
+    down_partial_ = f32(C * TOP_K * H);
+    fpre_ = down_partial_;
   } else {
-    throw std::invalid_argument("INGINE_PREFILL_FUSED_COMBINE must be 0, 1, auto or empty");
-  }
-  if (tp_) {
-    if (tp_->wire != TpWire::Bf16) partial_ = f32(C * H);
-    if (fused_combine_max_t_ >= max_chunk) {
-      fpre_ = f32(2 * C * H);
-      moe_acc_f32_ = fpre_;
-    } else {
-      down_partial_ = f32(C * TOP_K * H);
-      fpre_ = down_partial_;
-      if (fused_combine_max_t_ > 0) moe_acc_f32_ = fpre_;
-    }
-  } else {
-    // Opt-in (=1) on TP=1: scattered FP32 atomicAdd regresses -6% to -12% on 24 MiB L2 GB10;
-    // keep opt-in for large-L2 sm_120a A/B.
-    if (fused_combine_max_t_ >= max_chunk) {
-      fpre_ = f32(2 * C * H);
-      moe_acc_f32_ = fpre_;
-    } else {
-      down_ = bf16(C * TOP_K * H);
-      fpre_ = reinterpret_cast<float*>(down_);
-    }
+    down_ = bf16(C * TOP_K * H);
+    fpre_ = reinterpret_cast<float*>(down_);
   }
   gin_ = rel_;
   gpre_ = fpre_ + C * H;
@@ -180,11 +152,38 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     const char* env = std::getenv("INGINE_PREFILL_OPT");
     return !env || !*env || std::strtol(env, nullptr, 10) != 0;
   }();
+  enum class SlidingFp8 { Auto, Off, On };
+  static const SlidingFp8 sliding_mode = [] {
+    const char* env = std::getenv("INGINE_PREFILL_SLIDING_FP8");
+    const std::string_view mode = env ? env : "";
+    if (mode.empty() || mode == "auto") return SlidingFp8::Auto;
+    if (mode == "0") return SlidingFp8::Off;
+    if (mode == "1") return SlidingFp8::On;
+    throw std::invalid_argument("INGINE_PREFILL_SLIDING_FP8 must be 0, 1, auto or empty");
+  }();
+  const bool sliding_fp8 = optimize && (sliding_mode == SlidingFp8::On ||
+                                        (sliding_mode == SlidingFp8::Auto && st.kv_fp8));
+  static const bool full_attn_rel = [] {
+    const char* env = std::getenv("INGINE_PREFILL_FULL_ATTN_REL");
+    const std::string_view mode = env ? env : "";
+    if (mode.empty() || mode == "auto") return optimize;
+    if (mode == "0") return false;
+    if (mode == "1") return true;
+    throw std::invalid_argument("INGINE_PREFILL_FULL_ATTN_REL must be 0, 1, auto or empty");
+  }();
   static const bool gate_fuse = [] {
     const char* env = std::getenv("INGINE_PREFILL_GATE_FUSE");
     return !env || !*env || std::strtol(env, nullptr, 10) != 0;
   }();
+  static const bool loop_tc = [] {
+    const char* env = std::getenv("INGINE_PREFILL_LOOP_TC");
+    const std::string_view mode = env ? env : "";
+    if (mode.empty() || mode == "auto" || mode == "1") return true;
+    if (mode == "0") return false;
+    throw std::invalid_argument("INGINE_PREFILL_LOOP_TC must be 0, 1, auto or empty");
+  }();
   const bool use_gate_fuse = optimize && gate_fuse;
+  const bool use_loop_tc = use_gate_fuse && loop_tc;
   auto* mixf_bf16 = reinterpret_cast<__nv_bfloat16*>(mixf_);
   auto* msgs_bf16 = reinterpret_cast<__nv_bfloat16*>(msgs_);
   auto* mixm_bf16 = reinterpret_cast<__nv_bfloat16*>(mixm_);
@@ -270,7 +269,12 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
   };
 
   auto gates_bf16 = [&](const pk::GateRowsBf16& rows, int G, const Tensor& down, const Tensor& forget16,
-                        const Tensor& gain16, const float* norm_w, __nv_bfloat16* out) {
+                        const Tensor& gain16, const float* norm_w, __nv_bfloat16* out, bool direct_fp8 = false) {
+    if (use_loop_tc) {
+      pk::gate_fused_bf16(rows, G, bf16p(down), bf16p(forget16), bf16p(gain16), norm_w, T,
+                          direct_fp8 ? nullptr : out, direct_fp8 ? xq_ : nullptr, direct_fp8 ? x_scale_ : nullptr, s);
+      return;
+    }
     pk::gate_inputs_bf16(rows, G, T, gin_, s);
     for (int g = 0; g < G; ++g) {
       const __nv_bfloat16* gd = bf16p(down) + std::size_t(g) * GATE_RANK * 2 * H;
@@ -326,6 +330,8 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     const int l = VISITS[wv].layer, p = VISITS[wv].pass;
     const Layer& layer = w.layers[l];
     const bool msgs = is_loop_layer(l) && p > 0;
+    const bool fp8_proj = fp8_dense_ && T >= 64 && layer.wproj.fp8();
+    const bool direct_fp8 = msgs && use_loop_tc && fp8_proj;
     const bool boundary = l % BLOCK == 0;
     const std::vector<const float*> blocks = blocks_of(l, p, B0_, B1_, B2_, E_, coda_pass);
 
@@ -392,7 +398,7 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
         for (int g = 0; g < 3; ++g)
           rows.h[g] = mixf_bf16 + (layer.full ? g : 0) * slab, rows.msg[g] = msgs_bf16 + g * slab;
         gates_bf16(rows, 3, layer.qkv_gate_down, layer.qkv_gate_forget16, layer.qkv_gate_gain16,
-                   f32p(layer.attn_norm3), xin_);
+                   f32p(layer.attn_norm3), xin_, direct_fp8);
       } else {
         pk::GateRows rows;
         for (int g = 0; g < 3; ++g) rows.h[g] = mixf_ + (layer.full ? g : 0) * slab, rows.msg[g] = msgs_ + g * slab;
@@ -408,14 +414,14 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     // ---- projections (fast.proj_layout): one GEMM for a single input, else per input segment
     const int R = layout_.projection_rows(layer.full);
     const bool single = !layer.full && !msgs;
-    if (fp8_dense_ && T >= 64 && layer.wproj.fp8()) {
+    if (fp8_proj) {
       const auto* wp_q = static_cast<const std::uint8_t*>(layer.wproj.w.data);
       const float* wp_sc = f32p(layer.wproj.scale);
       if (single) {
         pk::quantize_fp8_rows(xin_, H, T, H, xq_, x_scale_, s);
         pk::fp8_dense_gemm(xq_, x_scale_, H, wp_q, wp_sc, H, proj_, R, false, T, R, H, s);
       } else {
-        pk::quantize_fp8_rows(xin_, H, 3 * T, H, xq_, x_scale_, s);
+        if (!direct_fp8) pk::quantize_fp8_rows(xin_, H, 3 * T, H, xq_, x_scale_, s);
         struct Part {
           int begin, end, input;
         };
@@ -484,6 +490,9 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
       pk::attn_prep(ap, s);
       at.k = kc, at.v = vc, at.kv_fp8 = st.kv_fp8, at.kpos = nullptr, at.bounds = nullptr, at.L = pos0 + T;
       at.window = 0;
+      if (full_attn_rel && pk::full_attn_rel_supported(st.kv_fp8, st.kv_q4, st.kv_12)) {
+        at.rel_query = rel16_, at.rel_proj = rel_, at.rel = nullptr;
+      }
     } else {
       const int ri = ring_cache_index(v);
       void* k_ring = st.k_ring_at(ri).data;
@@ -491,11 +500,13 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
       void* v_ring = st.v_ring_at(ri).data;
       std::int64_t* ring_pos = st.ring_pos_at(ri);
       // keys = cat(ring, chunk) as model.prefill reads them, before the ring takes the chunk's last rows
-      ap.v_fp16 = at.v_fp16 = optimize;
+      ap.out_fp8 = at.kv_fp8 = sliding_fp8;
+      ap.v_fp16 = at.v_fp16 = optimize && !sliding_fp8;
       pk::ring_gather(k_ring, v_ring, ring_pos, pos0, T, krows_, vrows_, kpos_, kpos_rows_, s, layout_.hkv_local,
-                      st.ring_rows, ap.v_fp16, st.kv_ring_fp8);
-      ap.k_out = krows_ + std::size_t(WINDOW) * kv, ap.v_out = vrows_ + std::size_t(WINDOW) * kv;
-      ap.out_fp8 = false;
+                      st.ring_rows, ap.v_fp16, st.kv_ring_fp8, sliding_fp8);
+      const std::size_t ring_bytes = std::size_t(WINDOW) * kv * (sliding_fp8 ? 1 : sizeof(*krows_));
+      ap.k_out = reinterpret_cast<std::uint8_t*>(krows_) + ring_bytes;
+      ap.v_out = reinterpret_cast<std::uint8_t*>(vrows_) + ring_bytes;
       if (optimize) {
         ap.k_ring = k_ring, ap.v_ring = v_ring, ap.ring_pos = ring_pos;
         at.rel_query = rel16_, at.rel_proj = rel_, at.rel = nullptr;
@@ -503,7 +514,7 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
       pk::attn_prep(ap, s);
       if (!optimize) pk::ring_update(krows_, vrows_, pos0, T, k_ring, v_ring, ring_pos, s, layout_.hkv_local, st.kv_ring_fp8);
       pk::key_tile_bounds(kpos_, WINDOW + T, bounds_, s);
-      at.k = krows_, at.v = vrows_, at.kv_fp8 = false, at.kpos = kpos_, at.bounds = bounds_, at.L = WINDOW + T;
+      at.k = krows_, at.v = vrows_, at.kpos = kpos_, at.bounds = bounds_, at.L = WINDOW + T;
       at.window = WINDOW;
     }
     const auto* k_proj = proj_ + offsets[SEG_K];
