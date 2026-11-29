@@ -238,7 +238,8 @@ struct MoeExperts {
 // exactly as model.decode_experts). x bf16 [T, H], act bf16 [T * 8, 1152] by sorted pair.
 void moe_gate_up(const MoeExperts& e, const __nv_bfloat16* x, int T, const MoeWork& w, __nv_bfloat16* act,
                  cudaStream_t stream);
-// Like moe_gate_up, but may write native MXFP8 pairs directly into w.a_codes/scales.
+// May pack native MXFP8 or NVFP4 pairs directly into the work buffers. act is required scratch
+// and its contents are unspecified when this returns nullptr.
 // Returns the BF16 input for down, or nullptr when the work buffer already holds quantized pairs.
 const __nv_bfloat16* moe_gate_up_for_down(const MoeExperts& e, const __nv_bfloat16* x, int T, const MoeWork& w,
                                           __nv_bfloat16* act, cudaStream_t stream);

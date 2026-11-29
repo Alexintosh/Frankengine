@@ -22,6 +22,7 @@
 #include <map>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <type_traits>
 
@@ -61,6 +62,11 @@ struct GemmArgs {
   uint16_t* out = nullptr;
   uint8_t* mx_codes = nullptr;   // distinct from gate/up MMA input until the last CTA finishes
   uint8_t* mx_scales = nullptr;
+  uint8_t* nvfp4_codes = nullptr;
+  uint8_t* nvfp4_scales = nullptr;
+  float* nvfp4_factors = nullptr;
+  unsigned* nvfp4_tile_done = nullptr;
+  bool discard_act_l2 = false;
   const float* weights = nullptr;
   float* acc = nullptr;
   int combine_gn = 0;
@@ -210,6 +216,79 @@ __device__ __forceinline__ void nvfp4_mma_step(float (&acc)[M_TILES][2 * N_TILES
   }
 }
 
+__device__ __forceinline__ void unpack_bf16(uint4 v, float (&f)[8]) {
+  f[0] = bf_lo(v.x); f[1] = bf_hi(v.x); f[2] = bf_lo(v.y); f[3] = bf_hi(v.y);
+  f[4] = bf_lo(v.z); f[5] = bf_hi(v.z); f[6] = bf_lo(v.w); f[7] = bf_hi(v.w);
+}
+
+__device__ __forceinline__ float nvfp4_block_values(uint4 v0, uint4 v1, float (&f0)[8], float (&f1)[8]) {
+  unpack_bf16(v0, f0);
+  unpack_bf16(v1, f1);
+  float bmax = 0.f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) bmax = fmaxf(bmax, fmaxf(fabsf(f0[i]), fabsf(f1[i])));
+  return bmax;
+}
+
+__device__ __forceinline__ void encode_nvfp4_block(float (&f0)[8], float (&f1)[8], float bmax, float rfac,
+                                                   uint2* codes, uint8_t* scale) {
+  uint2 q = make_uint2(0, 0);
+  uint8_t sc_b = 0;
+  if (rfac > 0.f) {
+    sc_b = f2e4m3(__fdiv_rn(bmax, __fmul_rn(6.f, rfac)));
+    const float sc_f = float(*reinterpret_cast<const __nv_fp8_e4m3*>(&sc_b));
+    if (sc_f > 0.f) {
+      const float inv = __frcp_rn(__fmul_rn(sc_f, rfac));
+#pragma unroll
+      for (int i = 0; i < 8; ++i) f0[i] *= inv, f1[i] *= inv;
+      q.x = cvt_e2m1x8(f0);
+      q.y = cvt_e2m1x8(f1);
+    }
+  }
+  *codes = q;
+  *scale = sc_b;
+}
+
+// The last N tile owns these complete BF16 rows. Each warp stages a row before discarding its cache lines.
+template <int I>
+__device__ __forceinline__ void quantize_nvfp4_tile(const GemmArgs& g, uint8_t* smem, int pb, int n) {
+  constexpr int warps = NT / 32;
+  constexpr int lines = I * sizeof(uint16_t) / 128;
+  static_assert((I * sizeof(uint16_t)) % 128 == 0 && lines <= 32);
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  auto* staged = reinterpret_cast<uint4*>(smem) + warp * (I / 8);
+  for (int row = warp; row < n; row += warps) {
+    const size_t pair = pb + row;
+    const auto* src = reinterpret_cast<const uint4*>(g.out + pair * I);
+    float rmax = 0.f;
+    for (int i = lane; i < I / 8; i += 32) {
+      const uint4 v = __ldcg(src + i);
+      staged[i] = v;
+      float f[8];
+      unpack_bf16(v, f);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) rmax = fmaxf(rmax, fabsf(f[j]));
+    }
+    __syncwarp();
+    if (g.discard_act_l2 && lane < lines) {
+      const auto* line = reinterpret_cast<const uint8_t*>(src) + lane * 128;
+      asm volatile("discard.global.L2 [%0], 128;" :: "l"(line) : "memory");
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffffu, rmax, o));
+    const float rfac = rmax * (1.f / (448.f * 6.f));
+    if (lane == 0) g.nvfp4_factors[pair] = rfac;
+    for (int b = lane; b < I / 16; b += 32) {
+      float f0[8], f1[8];
+      const float bmax = nvfp4_block_values(staged[2 * b], staged[2 * b + 1], f0, f1);
+      encode_nvfp4_block(f0, f1, bmax, rfac,
+                         reinterpret_cast<uint2*>(g.nvfp4_codes + pair * (I / 2)) + b,
+                         g.nvfp4_scales + pair * (I / 16) + b);
+    }
+    __syncwarp();
+  }
+}
+
 #endif  // __CUDA_ARCH__ >= 1200
 
 // Single-pass per-row BF16 -> NVFP4 quantization (exact per-row outer scale = row_amax / (448 * 6)).
@@ -227,12 +306,7 @@ __global__ void quantize_nvfp4_rows_kernel(const uint16_t* __restrict__ src, uin
     const uint16_t* p = src + size_t(row) * K + tid * 16;
     const uint4 v0 = *reinterpret_cast<const uint4*>(p);
     const uint4 v1 = *reinterpret_cast<const uint4*>(p + 8);
-    f0[0] = bf_lo(v0.x); f0[1] = bf_hi(v0.x); f0[2] = bf_lo(v0.y); f0[3] = bf_hi(v0.y);
-    f0[4] = bf_lo(v0.z); f0[5] = bf_hi(v0.z); f0[6] = bf_lo(v0.w); f0[7] = bf_hi(v0.w);
-    f1[0] = bf_lo(v1.x); f1[1] = bf_hi(v1.x); f1[2] = bf_lo(v1.y); f1[3] = bf_hi(v1.y);
-    f1[4] = bf_lo(v1.z); f1[5] = bf_hi(v1.z); f1[6] = bf_lo(v1.w); f1[7] = bf_hi(v1.w);
-#pragma unroll
-    for (int i = 0; i < 8; ++i) bmax = fmaxf(bmax, fmaxf(fabsf(f0[i]), fabsf(f1[i])));
+    bmax = nvfp4_block_values(v0, v1, f0, f1);
   }
   float wm = bmax;
 #pragma unroll
@@ -245,21 +319,9 @@ __global__ void quantize_nvfp4_rows_kernel(const uint16_t* __restrict__ src, uin
   const float rfac = rmax * (1.f / (448.f * 6.f));
   if (tid == 0) factors[row] = rfac;
   if (tid < NB) {
-    uint2 q = make_uint2(0, 0);
-    uint8_t sc_b = 0;
-    if (rfac > 0.f) {
-      sc_b = f2e4m3(__fdiv_rn(bmax, __fmul_rn(6.f, rfac)));
-      const float sc_f = float(*reinterpret_cast<const __nv_fp8_e4m3*>(&sc_b));
-      if (sc_f > 0.f) {
-        const float inv = __frcp_rn(__fmul_rn(sc_f, rfac));
-#pragma unroll
-        for (int i = 0; i < 8; ++i) f0[i] *= inv, f1[i] *= inv;
-        q.x = cvt_e2m1x8(f0);
-        q.y = cvt_e2m1x8(f1);
-      }
-    }
-    *reinterpret_cast<uint2*>(codes + size_t(row) * (K / 2) + tid * 8) = q;
-    scales[size_t(row) * NB + tid] = sc_b;
+    encode_nvfp4_block(f0, f1, bmax, rfac,
+                       reinterpret_cast<uint2*>(codes + size_t(row) * (K / 2)) + tid,
+                       scales + size_t(row) * NB + tid);
   }
 #endif
 }
@@ -520,6 +582,20 @@ __global__ void __launch_bounds__(NT, 2) wgemm_nvfp4_kernel(const GemmArgs g) {
     for (int i = tid * 8; i < n * cols; i += NT * 8) {
       auto* dst = g.out + size_t(pb + i / cols) * I + n0 / 2 + i % cols;
       *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(activated + i);
+    }
+    if (g.nvfp4_tile_done) {
+      static_assert((NT / 32) * I * sizeof(uint16_t) <= C::SMEM);
+      __syncthreads();
+      __shared__ int is_last_cta;
+      if (tid == 0) {
+        unsigned prev;
+        // The acq_rel chain publishes every preceding CTA's BF16 stores to the final CTA.
+        asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                     : "=r"(prev) : "l"(g.nvfp4_tile_done + tile_idx) : "memory");
+        is_last_cta = (prev + 1 == NTILES_N);
+      }
+      __syncthreads();
+      if (is_last_cta) quantize_nvfp4_tile<I>(g, smem, pb, n);
     }
   }
 #endif
@@ -1052,6 +1128,20 @@ bool native_mx(const MoeWork& w) {
   return w.a_codes && w.a_scales && (backend == MmaBackend::Native || backend == MmaBackend::Mxfp8Only);
 }
 
+bool native_nvfp4(const MoeWork& w) {
+  const MmaBackend backend = w.force_native ? MmaBackend::Native : select_backend();
+  return w.a_codes && w.a_scales && w.a_factors && (backend == MmaBackend::Native || backend == MmaBackend::Nvfp4Only);
+}
+
+bool configured_switch(const char* name, bool automatic) {
+  const char* env = std::getenv(name);
+  const std::string_view value = env ? env : "";
+  if (value.empty() || value == "auto") return automatic;
+  if (value == "1") return true;
+  if (value == "0") return false;
+  throw std::invalid_argument(std::string(name) + " must be 0, 1, auto or empty");
+}
+
 int device_l2_bytes() {
   int device;
   auto err = cudaGetDevice(&device);
@@ -1101,12 +1191,10 @@ int combine_group_size(int T, int tn) {
 
 template <int FMT, Mode MODE, int K, int I = kInter>
 void launch_rows(GemmArgs g, int a_rows, int T, cudaStream_t stream) {
-  const auto backend = g.w.force_native ? MmaBackend::Native : select_backend();
-  const bool use_native = FMT == FMT_MXFP8 ? native_mx(g.w) :
-      g.w.a_codes && g.w.a_scales && g.w.a_factors && (backend == MmaBackend::Native || backend == MmaBackend::Nvfp4Only);
+  const bool use_native = FMT == FMT_MXFP8 ? native_mx(g.w) : native_nvfp4(g.w);
   if constexpr (MODE != Mode::Up) {
-    if (!g.a && (!use_native || FMT != FMT_MXFP8))
-      throw std::invalid_argument("prefill MoE down: null activation requires prequantized native MXFP8 input");
+    if (!g.a && !use_native)
+      throw std::invalid_argument("prefill MoE down: null activation requires prequantized native input");
   }
   const int tr = moe_tile_rows(T, g.w.tile_rows);
   if constexpr (MODE == Mode::DownCombine || MODE == Mode::DownPartialCombine) {
@@ -1116,11 +1204,11 @@ void launch_rows(GemmArgs g, int a_rows, int T, cudaStream_t stream) {
   } else if (use_native) {
     g.tile_group = configured_tile_group();
   }
-  if (use_native) {
+  if (use_native && g.a) {
     if constexpr (FMT == FMT_NVFP4) {
       constexpr int threads = (K / 16 + 31) / 32 * 32;
       quantize_nvfp4_rows_kernel<K><<<a_rows, threads, 0, stream>>>(g.a, g.w.a_codes, g.w.a_scales, g.w.a_factors);
-    } else if (g.a) {
+    } else {
       constexpr int threads = (K / 32 + 31) / 32 * 32;
       quantize_mxfp8_rows_kernel<K><<<a_rows, threads, 0, stream>>>(g.a, g.w.a_codes, g.w.a_scales);
     }
@@ -1161,12 +1249,9 @@ void launch_gate_up(const MoeExperts& e, const GemmArgs& g, int T, cudaStream_t 
 bool moe_fused_combine_enabled(bool tp) {
   configured_combine_gn();  // Validate launch settings before allocating prefill scratch.
   configured_tile_group();
-  const char* env = std::getenv("INGINE_PREFILL_FUSED_COMBINE");
-  const std::string_view value = env ? env : "";
-  if (value.empty() || value == "auto") return tp;
-  if (value == "1") return true;
-  if (value == "0") return false;
-  throw std::invalid_argument("INGINE_PREFILL_FUSED_COMBINE must be 0, 1, auto or empty");
+  configured_switch("INGINE_PREFILL_FUSED_NVFP4_QUANT", true);
+  configured_switch("INGINE_PREFILL_MOE_DISCARD_L2", true);
+  return configured_switch("INGINE_PREFILL_FUSED_COMBINE", tp);
 }
 
 void moe_gate_up(const MoeExperts& e, const __nv_bfloat16* x, int T, const MoeWork& w, __nv_bfloat16* act,
@@ -1176,11 +1261,37 @@ void moe_gate_up(const MoeExperts& e, const __nv_bfloat16* x, int T, const MoeWo
 
 const __nv_bfloat16* moe_gate_up_for_down(const MoeExperts& e, const __nv_bfloat16* x, int T, const MoeWork& w,
                                           __nv_bfloat16* act, cudaStream_t stream) {
-  static const bool fuse = [] {
-    const char* env = std::getenv("INGINE_PREFILL_FUSED_ACT_QUANT");
-    return !env || !*env || std::strtol(env, nullptr, 10) != 0;
-  }();
-  // NVFP4 needs the maximum across *all* N tiles of this row before encoding any block.
+  const char* env = std::getenv("INGINE_PREFILL_FUSED_ACT_QUANT");
+  const bool fuse = !env || !*env || std::strtol(env, nullptr, 10) != 0;
+  const bool nvfp4 = configured_switch("INGINE_PREFILL_FUSED_NVFP4_QUANT", true);
+  const bool aligned = (reinterpret_cast<uintptr_t>(act) & 127) == 0;
+  const bool discard = configured_switch("INGINE_PREFILL_MOE_DISCARD_L2", aligned);
+  if (!act) throw std::invalid_argument("prefill MoE gate/up requires activation scratch");
+  if (fuse && nvfp4 && e.fmt == FMT_NVFP4 && native_nvfp4(w)) {
+    const size_t pairs = size_t(T) * kTopK;
+    const size_t cap = std::max(size_t(T) * kHidden, pairs * e.inter);
+    const size_t token_codes = pairs * (e.inter / 2);
+    const size_t token_scales = token_codes + size_t(T) * (kHidden / 2);
+    const size_t token_factors = token_scales + size_t(T) * (kHidden / 16);
+    const size_t counters = (token_factors + size_t(T) * sizeof(float) + 15) & ~size_t(15);
+    const size_t counter_bytes = size_t(moe_max_tiles(T, moe_tile_rows(T, w.tile_rows))) * sizeof(unsigned);
+    if (counters + counter_bytes <= cap) {
+      GemmArgs g = expert_args(e.w13, e.w13_scale, e.w13_factor, x, w, act);
+      g.nvfp4_codes = w.a_codes;
+      g.nvfp4_scales = w.a_scales;
+      g.nvfp4_factors = w.a_factors;
+      // Pair outputs may become ready while other CTAs still need the token inputs.
+      g.w.a_codes = w.a_codes + token_codes;
+      g.w.a_scales = w.a_codes + token_scales;
+      g.w.a_factors = reinterpret_cast<float*>(w.a_codes + token_factors);
+      g.nvfp4_tile_done = reinterpret_cast<unsigned*>(w.a_codes + counters);
+      g.discard_act_l2 = aligned && discard;
+      const auto err = cudaMemsetAsync(g.nvfp4_tile_done, 0, counter_bytes, stream);
+      if (err != cudaSuccess) throw std::runtime_error(cudaGetErrorString(err));
+      launch_gate_up(e, g, T, stream);
+      return nullptr;
+    }
+  }
   if (!fuse || e.fmt != FMT_MXFP8 || !native_mx(w)) {
     moe_gate_up(e, x, T, w, act, stream);
     return act;
