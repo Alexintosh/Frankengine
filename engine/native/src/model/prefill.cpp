@@ -53,7 +53,7 @@ Prefiller::Prefiller(const Weights& w, const Ablation& abl, int max_chunk, cudaS
   if (kpos_rows_ / pk::kAttnKeyTile > pk::kAttnMaxTiles)
     throw std::invalid_argument("Prefiller: max_chunk above " +
                                 std::to_string(pk::kAttnMaxTiles * pk::kAttnKeyTile - WINDOW));
-  fused_combine_max_t_ = pk::moe_fused_combine_enabled() ? max_chunk : 0;
+  fused_combine_max_t_ = pk::moe_fused_combine_enabled(tp_ != nullptr) ? max_chunk : 0;
   const std::size_t C = std::size_t(max_chunk);
   auto alloc = [&](std::size_t bytes) {
     storage_.emplace_back(bytes);

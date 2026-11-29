@@ -1110,11 +1110,12 @@ void launch_gate_up(const MoeExperts& e, const GemmArgs& g, int T, cudaStream_t 
 
 }  // namespace
 
-bool moe_fused_combine_enabled() {
+bool moe_fused_combine_enabled(bool tp) {
   configured_combine_gn();  // Validate both settings before allocating prefill scratch.
   const char* env = std::getenv("INGINE_PREFILL_FUSED_COMBINE");
   const std::string_view value = env ? env : "";
-  if (value.empty() || value == "auto" || value == "1") return true;
+  if (value.empty() || value == "auto") return tp;
+  if (value == "1") return true;
   if (value == "0") return false;
   throw std::invalid_argument("INGINE_PREFILL_FUSED_COMBINE must be 0, 1, auto or empty");
 }
