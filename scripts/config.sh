@@ -94,7 +94,7 @@ case "${FRANK_PROFILE:-}" in
     ;;
   gb10-tp2)
     TP_WIRE="bf16-moe"
-    PREFILL_CHUNK=2048
+    PREFILL_CHUNK=8192
     PREFILL_FUSED_COMBINE="auto"
     VISION=0
     BATCH_DFLASH2_SHORTLIST=1

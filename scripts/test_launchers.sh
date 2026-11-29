@@ -46,11 +46,11 @@ assert_contains "tp1" "$out" "INGINE_BATCH_DFLASH2_SHORTLIST=1"
 assert_contains "tp1" "$out" "INGINE_BATCH_TC_MOE=0"
 echo "PASS serve_tp1.sh (default GB10 TP=1)"
 
-# 2. Dual-Spark TP=2 (bf16-moe wire, L2-optimal 2048 chunk, fused combine forwarded to rank 1)
+# 2. Dual-Spark TP=2 (bf16-moe wire, 8192 chunk + L2-aware auto fused combine forwarded to rank 1)
 out=$(DRY_RUN=1 "$SCRIPT_DIR/serve_tp2.sh")
 assert_contains "tp2" "$out" "profile=gb10-tp2"
 assert_contains "tp2" "$out" "--tp-wire bf16-moe"
-assert_contains "tp2" "$out" "--prefill-chunk 2048"
+assert_contains "tp2" "$out" "--prefill-chunk 8192"
 assert_contains "tp2" "$out" "--no-vision"
 assert_contains "tp2" "$out" "INGINE_PREFILL_FUSED_COMBINE=auto"
 assert_contains "tp2" "$out" "INGINE_BATCH_DFLASH2_SHORTLIST=1"
