@@ -44,6 +44,22 @@ Same-harness measurement using [`knapcio/inkling-2-mini-spark-bench`](https://gi
 | **Needle `128K` / `240K`** | `PASS` (`39.5 s` / `100.4 s`) | **`PASS` (`8.5 s` / `22.5 s`)** | **`4.65× / 4.46×`** |
 | **Quality Guard `30/30` / `inkqc` (`3×295`)** | `PASS` / `286.0 / 295` (`[287, 287, 284]`) | **`PASS`** (`379.9 tok/s`, drift `-0.022%`) | ✓ |
 
+### C. `1× RTX PRO 6000` (`sm_120a`) Live API & High-Concurrency Batch Roofline (Wave 1 + Wave 2)
+
+Measured on `main` (`BatchDFlash2` `SHORTLIST=1` + `FUSED_OPS=1`, `INGINE_BATCH_TC_MOE_MIN_T=512`, `DENSE_FP8=1`, `KV_FP8=1`, `KV_RING_FP8=0`, Vision ON, `54.6 / 97.9 GiB`, `3 s` boot):
+
+| Workload (`1× RTX PRO 6000`, `sm_120a`) | Aggregate / Throughput | Per-Stream / TTFT | Notes |
+|---|---:|---:|---|
+| **Live API Code `c=1` (`temp=0.7`, thinking off)** | **`732.5 tok/s`** | `732.5/str` · `31 ms` | `sparkDash` (`400 tok`) |
+| **Live API Code `c=1` (`temp=0.7`, thinking on)** | **`535.8 tok/s`** | `535.8/str` · `39 ms` | `sparkDash` (`400 tok`) |
+| **Live API Prose `c=1` (`temp=0.7`, thinking on)** | **`420.0 tok/s`** | `420.0/str` | Best of 3 (`+5.6%` vs `397.7` baseline) |
+| **Live API Code `c=24` (`temp=0.7`, off / on)** | **`2,597.5` / `2,523.7 tok/s`** | `166.0` / `133.8/str` | `sparkDash` (`400 tok`) |
+| **Live API Code `c=32` (`temp=0.7`, off / on)** | **`3,227.2` / `2,900.7 tok/s`** | `161.3` / `121.5/str` | `sparkDash` (`400 tok`) |
+| **Live API Cold Prefill `4K / 8K / 16K`** | **`32,225` / `27,843` / `26,935 tok/s`** | `156` / `324` / `638 ms` | `6/6` faster vs `2026-11-27` (`+3.4%` at `4K`) |
+| **Live API Cold Prefill `32K / 64K / 128K`** | **`25,616` / `23,308` / `19,833 tok/s`** | `1.31` / `2.84` / `6.64 s` | `26.7 s` full `4K..128K` sweep |
+| **Batch Engine `c=64 × 1024` (`--kv-q4 --kv-ring-fp8`)** | **`3,602.0 tok/s`** agg (**`4,381`** dec) | `37.8 ms/step` | **`28.0 GB` VRAM** (fits `32 GB` RTX 5090, `330/330` validate PASS) |
+| **Batch Engine `c=128 × 1024` (`TC_MOE=1`, `TILE=128`)** | **`5,812.1 tok/s`** agg (**`6,913`** dec) | `48.0 ms/step` (`-8.0%`) | `36.3 GB` VRAM (`TC_MOE` crossover at `T>=512`) |
+
 ---
 
 ## 2. `1× DGX Spark` (`TP=1`) Public Leaderboard Comparison

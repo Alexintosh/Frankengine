@@ -21,11 +21,24 @@ Measured with [`knapcio/inkling-2-mini-spark-bench`](https://github.com/knapcio/
 
 | Hardware & Preset | Lossy? | ALL 73 / Guard (`c1`) | Thinking `c1` | Thinking `c8` | Thinking `c24` | Startup | Quality (`/295`) |
 |---|---|---:|---:|---:|---:|---:|---:|
-| **1× RTX PRO 6000 96 GB (FP8)** | Yes (`FP8`) | **`398.4 tok/s`** | **`412.2`** | **`1,020`** | **`2,340`** | **`3 s`** | `30/30 PASS` |
-| **1× RTX PRO 6000 96 GB (`PICO12 + CERT`)** | **No (bit-exact)** | **`365.9 tok/s`** | **`357.6`** | **`809`** | **`1,764`** | **`4 s`** | `30/30 PASS` |
+| **1× RTX PRO 6000 96 GB (FP8)** | Yes (`FP8`) | **`410.4 tok/s`** *(med `398.4`)* | **`412.2`** | **`1,020`** | **`2,340`** | **`3 s`** | `30/30 PASS` |
+| **1× RTX PRO 6000 96 GB (`PICO12 + CERT`)** | **No (bit-exact)** | **`385.1 tok/s`** *(med `365.9`)* | **`357.6`** | **`809`** | **`1,764`** | **`4 s`** | `30/30 PASS` |
 | **2× DGX Spark GB10 (`TP=2` RoCEv2, FP8)** | Yes (`FP8`) | **`136.4 tok/s`** *(guard)* | **`142.3`** | **`365`** | **`699`** *(c32 `799`)* | **`8 s`** | `30/30 PASS` |
 | **1× DGX Spark GB10 (FP8, Vision ON)** | Yes (`FP8`) | **`89.0 tok/s`** *(med `84.2`)* | **`85.5`** | **`261`** | **`539`** | **`7 s`** | `285.7` |
 | **1× DGX Spark GB10 (`PICO12 + CERT`, Vision ON)** | **No (bit-exact)** | **`77.1 tok/s`** *(med `76.7`)* | **`73.2`** | **`219`** | **`449`** | **`10 s`** | **`286.0`** |
+
+### Latest `1× RTX PRO 6000` (`sm_120a`) Live API & Batch Roofline (`BatchDFlash2` Shortlist + `--kv-ring-fp8`)
+
+Measured on `main` (`256K` solo + `32×32K` batch, Vision ON, `3 s` boot, `54.6 / 97.9 GiB` VRAM, `temp=0.7`):
+
+- **Live OpenAI API Decode (`sparkDash`, `400 tok`, `temp=0.7`):**
+  - `1` stream: **`732.5 tok/s`** Code (thinking off) · **`535.8 tok/s`** Code (thinking on) · **`420.0 tok/s`** Prose (thinking on)
+  - `24` streams: **`2,598 tok/s`** Code off (`166/str`) · **`2,524 tok/s`** Code on (`134/str`)
+  - `32` streams: **`3,227 tok/s`** Code off (`161/str`) · **`2,901 tok/s`** Code on (`122/str`)
+- **Live OpenAI API Cold Prefill (`sparkDash`):** **`32,225 tok/s`** (`4K`) · **`27,843`** (`8K`) · **`25,616`** (`32K`) · **`23,308`** (`64K`) · **`19,833 tok/s`** (`128K`)
+- **High-Concurrency Batch Roofline (`ingine-batch-bench`, `BatchDFlash2`, `--kv-q4 --kv-ring-fp8`):**
+  - `64` streams (`ctx=1024`): **`3,602 tok/s`** agg (**`4,381 tok/s`** pure decode) in **`28.0 GB` VRAM** (fits `32 GB` RTX 5090 with ~4 GB headroom, `330/330` `ingine-validate` PASS)
+  - `128` streams (`ctx=1024`, `INGINE_BATCH_TC_MOE=1`): **`5,812 tok/s`** agg (**`6,913 tok/s`** pure decode) in **`36.3 GB` VRAM**
 
 Full tables (including `2× DGX Spark TP=2` RoCEv2, `Decode Table`, `Decode @32K/@128K`, and Persistent Prefix Cache): [**Benchmarks**](docs/BENCHMARKS.md).
 
@@ -54,10 +67,12 @@ cmake --build "engine/native/build-${ARCH}" -j "$(nproc)" \
   --target ingine-serve ingine-bench ingine-batch-bench ingine-validate
 
 # 3. Serve OpenAI-compatible API on http://127.0.0.1:8834/v1
-#    (Add DENSE_FP8=0 KV_FP8=0 HEAD_NVFP4=0 DENSE_PICO12=1 CERT_HEAD=1 for 100% bit-exact lossless)
+#    (Add DENSE_FP8=0 KV_FP8=0 HEAD_NVFP4=0 DENSE_PICO12=1 CERT_HEAD=1 INGINE_BATCH_TC_MOE=0 for 100% bit-exact lossless)
 BUILD_DIR="$(pwd)/engine/native/build-${ARCH}" \
 HEAD_MODEL_DIR="$(pwd)/models/Inkling-2-Mini" \
 DFLASH2_DIR="$(pwd)/models/Inkling-2-Mini-DFlash2" \
+INGINE_BATCH_DFLASH2_SHORTLIST=1 \
+INGINE_BATCH_TC_MOE=1 INGINE_BATCH_TC_MOE_MIN_T=512 INGINE_BATCH_TC_MOE_TILE=128 \
 ./scripts/serve_tp1.sh
 ```
 
