@@ -21,13 +21,33 @@
     auto* const new_q4 = reinterpret_cast<uint16_t*>(reinterpret_cast<char*>(sm) + L::Q4_PACKED);
     auto* const new_scale = reinterpret_cast<__half*>(reinterpret_cast<char*>(sm) + L::Q4_SCALE);
 
-    const int g = blockIdx.y, rank = blockIdx.x;  // cluster = the CS blocks of KV head g
+    constexpr bool split = CS == NO_CLUSTER;
+    static_assert(!split || FULL);
+    const int splits = split ? int(gridDim.x) : CS;
+    const int g = blockIdx.y, rank = blockIdx.x;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, half = lane >> 4, c = lane & 15;
     const int tok = warp / KW, kw = warp % KW;
     const bool owner = rank == 0;
     const int R = p.R;
     CT* const kc = static_cast<CT*>(p.k_cache);
     CT* const vc = static_cast<CT*>(p.v_cache);
+
+    int p0;
+    if constexpr (split) {
+        // The producer may update pos on replay. Wait before reading any mutable input,
+        // including on the empty-split path which also reuses the previous workspace.
+        asm volatile("griddepcontrol.wait;" ::: "memory");
+        const long long pos = ld_s64(p.pos);
+        if (pos < 0 || pos > p.cap - M) return;
+        p0 = int(pos);
+        constexpr int tile = M == 1 ? 4 * KW * U : L::KT;
+        if (!owner && rank * tile >= p0) {
+            float* part = p.part + size_t(g * splits + rank) * ROWS * PSTR;
+            for (int i = tid; i < ROWS * PSTR; i += NT)
+                part[i] = i % PSTR == D ? NEG_INIT : 0.f;
+            return;
+        }
+    }
 
     // ---- stage the inputs in shared memory with cp.async (one round trip, no registers held). Weights
     // first: they may be read before the previous kernel completes (programmatic dependent launch).
@@ -42,15 +62,18 @@
         for (int i = tid; i < DREL * 2; i += NT)  // rel_proj[:, 0..7]: the new keys' distances
             cp16(sm + L::RELP0 + 4 * i, p.rel_proj + (i / 2) * EXT + 4 * (i % 2));
     }
-    const int p0 = int(ld_s64(p.pos));
-    if (FULL && p0 + M > p.cap) return;  // out of cache capacity (uniform: no block reaches a barrier)
+    if constexpr (!split) {
+        p0 = int(ld_s64(p.pos));
+        if (FULL && p0 + M > p.cap) return;
+    }
     const int L_old = FULL ? p0 : WIN;
     const int P = p0 + tok;
 
     // ---- K/V streaming: two register buffers; the first two are issued now, K/V before the rel_proj
     // columns (whose addresses wait for `pos`). Keys go to the blocks in tiles of 2 STEP, round robin, so
     // the expensive relative-bias tail (distance < 1024) is spread over the whole cluster.
-    constexpr int STEP = KW * 2 * U, TILE = 2 * STEP, STRIDE = CS * TILE;
+    constexpr int STEP = KW * 2 * U, TILE = 2 * STEP;
+    const int STRIDE = splits * TILE;
     const int c0 = rank * TILE, old_end = L_old;
     const std::uint64_t kvpol = l2::policy<KV_L2>();
     auto load_kv = [&](Buf<KV>& b, const int base) {
@@ -163,7 +186,7 @@
     char* const raw = reinterpret_cast<char*>(sm + L::KVS);
     __half* const wv = reinterpret_cast<__half*>(sm);  // E4M3: the widened V tile [KT][D], chunks swizzled
     auto issue_raw = [&](const int t) {
-        const int base = rank * KT + t * CS * KT;
+        const int base = rank * KT + t * splits * KT;
         if (base < L_old) {
             for (int i = tid; i < KT * 2 * (D / 16); i += NT) {
                 const int key = i / (2 * (D / 16)), kv = (i / (D / 16)) % 2, ch = i % (D / 16), j = base + key;
@@ -188,19 +211,23 @@
         if (c0 + STEP < old_end) load_rp(B, c0 + STEP);
     }
     // a loop ptxas cannot see through: it would sink the loads above below a plain wait
+    if constexpr (!split) {
 #pragma unroll 1
-    for (int i = 0; i <= p.zero; ++i) asm volatile("griddepcontrol.wait;" ::: "memory");
+        for (int i = 0; i <= p.zero; ++i) asm volatile("griddepcontrol.wait;" ::: "memory");
+    }
     for (int i = tid; i < M * GQA * D / 4; i += NT)       // q rows of heads 3g..3g+2 are contiguous
         cp16(sm + L::Q + 4 * i, p.proj + size_t(i / (GQA * D / 4)) * R + g * GQA * D + 4 * (i % (GQA * D / 4)));
     for (int i = tid; i < M * GQA * DREL / 4; i += NT)
         cp16(sm + L::REL + 4 * i,
              p.proj + size_t(i / (GQA * DREL / 4)) * R + OFF_REL + g * GQA * DREL + 4 * (i % (GQA * DREL / 4)));
-    for (int i = tid; i < ROWS * OD / 4; i += NT) {
-        const int row = i / (OD / 4), part = i % (OD / 4);
-        cp16(sm + L::GATE + 4 * i,
-             p.proj + size_t(row / GQA) * R + OFF_GATE + (g * GQA + row % GQA) * D + rank * OD + 4 * part);
+    if constexpr (!split) {
+        for (int i = tid; i < ROWS * OD / 4; i += NT) {
+            const int row = i / (OD / 4), part = i % (OD / 4);
+            cp16(sm + L::GATE + 4 * i,
+                 p.proj + size_t(row / GQA) * R + OFF_GATE + (g * GQA + row % GQA) * D + rank * OD + 4 * part);
+        }
+        for (int i = tid; i < ROWS; i += NT) cp4(sm + L::SINK + i, p.proj + size_t(i / GQA) * R + OFF_SINK + g * GQA + i % GQA);
     }
-    for (int i = tid; i < ROWS; i += NT) cp4(sm + L::SINK + i, p.proj + size_t(i / GQA) * R + OFF_SINK + g * GQA + i % GQA);
     if (owner) {
         for (int i = tid; i < 3 * 2 * D / 4; i += NT) {  // [j][kv][D]
             const int j = i / (2 * D / 4), kv = (i / (D / 4)) % 2, q = i % (D / 4);
@@ -230,7 +257,7 @@
         }
     }
     // dependents (proj_conv) may launch now: their weight stream queues behind this block's K/V requests
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+    if constexpr (!split) asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 
     // ---- q and rel post-processing, once per block. q: one warp per row (lane = 4 dims); rel: one
     // half-warp per row. Fixed trip counts and clamped rows (no branches), so the reductions of a warp's
@@ -513,7 +540,7 @@
         }
         __syncthreads();
         // this block's partial (unnormalised o, then max and sum per row) to the workspace (L2)
-        float* part = p.part + size_t(g * CS + rank) * ROWS * PSTR;
+        float* part = p.part + size_t(g * splits + rank) * ROWS * PSTR;
         for (int idx = tid; idx < ROWS * (D / 4); idx += NT) {
             const int row = idx / (D / 4), d4 = idx % (D / 4);
             float mx = NEG_INIT;
@@ -777,7 +804,7 @@
         }
         if constexpr (RawTiles) {
             int t = 0;
-            for (int base = rank * KT; base < L_old; base += CS * KT, ++t) {
+            for (int base = rank * KT; base < L_old; base += splits * KT, ++t) {
                 asm volatile("cp.async.wait_group %0;" ::"n"(NRAW - 1) : "memory");  // this thread's part of tile t
                 __syncthreads();  // tile t landed for everyone; the previous tile's P V is done with wv
                 expand_v(t % NRAW);
@@ -788,11 +815,11 @@
             }
         } else {
             int st = 0;
-            for (int base = rank * KT; base < L_old; base += CS * KT, st ^= 1) {
+            for (int base = rank * KT; base < L_old; base += splits * KT, st ^= 1) {
                 asm volatile("cp.async.wait_group 0;" ::: "memory");  // tile `base` (the only one in flight)
                 if constexpr (!Q4) convert_v(st);
                 __syncthreads();  // tile landed for everyone; the previous tile's P V is done
-                if (base + CS * KT < L_old) issue(st ^ 1, base + CS * KT);
+                if (base + splits * KT < L_old) issue(st ^ 1, base + splits * KT);
                 consume([&](int key, int ch) { return kvs + kv_off(st, key, 0, ch); },
                         [&](int key, int ch) { return kvs + kv_off(st, key, 1, ch); }, SmemK{}, nullptr, st, base, false,
                         nothing);
@@ -800,7 +827,7 @@
         }
 
         // this block's partial (unnormalised o, then max and sum per row) to the workspace (L2)
-        float* part = p.part + size_t(g * CS + rank) * ROWS * PSTR;
+        float* part = p.part + size_t(g * splits + rank) * ROWS * PSTR;
 #pragma unroll
         for (int n = 0; n < NTN; ++n) {
 #pragma unroll
@@ -817,43 +844,44 @@
             }
         }
     }
-    // every partial of the head is written, and every block of the head is done reading the ring
-    asm volatile("barrier.cluster.arrive.release.aligned;\n\tbarrier.cluster.wait.acquire.aligned;" ::: "memory");
-    if (!FULL && M > 1 && owner && tid == NT - 1) {  // kpos is read by every head: the last head writes it
-        __threadfence();
-        if (atomicAdd(p.counter, 1) == HKV - 1) {
+    if constexpr (!split) {
+        // every partial of the head is written, and every block of the head is done reading the ring
+        asm volatile("barrier.cluster.arrive.release.aligned;\n\tbarrier.cluster.wait.acquire.aligned;" ::: "memory");
+        if (!FULL && M > 1 && owner && tid == NT - 1) {  // kpos is read by every head: the last head writes it
             __threadfence();
-            for (int m = 0; m < M; ++m) p.kpos[(p0 + m) & (WIN - 1)] = p0 + m;
-            *p.counter = 0;
+            if (atomicAdd(p.counter, 1) == HKV - 1) {
+                __threadfence();
+                for (int m = 0; m < M; ++m) p.kpos[(p0 + m) & (WIN - 1)] = p0 + m;
+                *p.counter = 0;
+            }
+        }
+
+        // Each block outputs its OD dims of every row.
+        for (int i = tid; i < ROWS * OD; i += NT) {
+            const int row = i / OD, dim = rank * OD + i % OD;
+            const float* src = p.part + size_t(g * CS) * ROWS * PSTR + row * PSTR;
+            float2 ml[CS];
+            float o[CS];
+#pragma unroll
+            for (int q = 0; q < CS; ++q) {
+                ml[q] = __ldcg(reinterpret_cast<const float2*>(src + q * ROWS * PSTR + D));
+                o[q] = __ldcg(src + q * ROWS * PSTR + dim);
+            }
+            const float sink = sm[L::SINK + row] * LOG2E;
+            float mx = sink;
+#pragma unroll
+            for (int q = 0; q < CS; ++q) mx = fmaxf(mx, ml[q].x);
+            float l = exp2f(sink - mx), a = 0.f;
+#pragma unroll
+            for (int q = 0; q < CS; ++q) {
+                const float f = exp2f(ml[q].x - mx);
+                l += ml[q].y * f;
+                a += o[q] * f;
+            }
+            const float gate = 1.f / (1.f + expf(-sm[L::GATE + i]));
+            p.out[size_t(row / GQA) * HQ * D + (g * GQA + row % GQA) * D + dim] = __float2bfloat16_rn(bf16r(a / l) * gate);
         }
     }
-
-    // Each block outputs its OD dims of every row.
-    for (int i = tid; i < ROWS * OD; i += NT) {
-        const int row = i / OD, dim = rank * OD + i % OD;
-        const float* src = p.part + size_t(g * CS) * ROWS * PSTR + row * PSTR;
-        float2 ml[CS];
-        float o[CS];
-#pragma unroll
-        for (int q = 0; q < CS; ++q) {
-            ml[q] = __ldcg(reinterpret_cast<const float2*>(src + q * ROWS * PSTR + D));
-            o[q] = __ldcg(src + q * ROWS * PSTR + dim);
-        }
-        const float sink = sm[L::SINK + row] * LOG2E;
-        float mx = sink;
-#pragma unroll
-        for (int q = 0; q < CS; ++q) mx = fmaxf(mx, ml[q].x);
-        float l = exp2f(sink - mx), a = 0.f;
-#pragma unroll
-        for (int q = 0; q < CS; ++q) {
-            const float f = exp2f(ml[q].x - mx);
-            l += ml[q].y * f;
-            a += o[q] * f;
-        }
-        const float gate = 1.f / (1.f + expf(-sm[L::GATE + i]));
-        p.out[size_t(row / GQA) * HQ * D + (g * GQA + row % GQA) * D + dim] = __float2bfloat16_rn(bf16r(a / l) * gate);
-    }
-
     // owner: the global writes, at the end so they delay nothing (and, for M > 1 on a ring, because the
     // overwritten slots were still being read)
     if (owner) {
@@ -882,7 +910,12 @@
         }
         for (int idx = tid; idx < 3 * 2 * D; idx += NT) {  // conv states of this head's channels
             const int i = idx / (2 * D), kv = (idx / D) % 2, ch = idx % D;
-            (kv ? p.conv_v : p.conv_k)[i * CONV_C + g * D + ch] = sm[L::NST + idx];
+            if constexpr (split) {
+                float* next = p.part + size_t(HKV) * splits * ROWS * PSTR;
+                next[g * 3 * 2 * D + idx] = sm[L::NST + idx];
+            } else {
+                (kv ? p.conv_v : p.conv_k)[i * CONV_C + g * D + ch] = sm[L::NST + idx];
+            }
         }
         if (!FULL && M == 1 && g == 0 && tid == 0) p.kpos[p0 & (WIN - 1)] = p0;
     }

@@ -1,9 +1,11 @@
-// Attention core of one Inkling-2-Mini layer visit for M = 1..8 consecutive decode tokens, in ONE kernel.
+// Attention core of one Inkling-2-Mini layer visit for M = 1..8 consecutive decode tokens, with clustered or two-pass reduction.
 // Contract: native/KERNELS.md, area `attn`.
 //
 // Design
 // ------
-// * Work: one thread-block cluster of CS blocks (16 when supported, otherwise 8) per KV head. The cached
+// * Consecutive full layers can instead use independent CTAs, followed by a stream-ordered
+//   merge of the same softmax partials and publication of staged convolution state.
+// * Cluster path: one thread-block cluster of CS blocks (16 when supported, otherwise 8) per KV head. The cached
 //   keys [0, L_old) (full layer: positions 0..p0-1 of the linear cache; sliding layer: the 1024 ring slots
 //   with their kpos) are dealt to the CS blocks in tiles, round robin, so every block gets an equal share
 //   of the expensive relative-bias tail (distance < 1024). Block 0 (the "owner") also takes the call's M
@@ -78,17 +80,20 @@
 // Ported from engine/csrc/attn/attn.cu (kernel bodies unchanged; torch launcher -> raw pointers).
 #include "kernels/attn/attn.h"
 #include "kernels/attn/attn_batch.h"
+#include "kernels/attn/split_kv.h"
 
 #include "kernels/common/l2.cuh"
 
 #include "kernels/attn/attn_impl.cuh"
 #include "core/device.h"
+#include "core/pdl.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 
 #include <cstdint>
+#include <cstdlib>
 #include "model/tp_layout.h"
 
 #include <stdexcept>
@@ -110,16 +115,17 @@ constexpr float INV_SQRT5 = 1.f / 2.2360679774997896f;  // torch: x / scalar == 
 constexpr float INV_3 = 1.f / 3.f;
 // workspace: int32 counter (kpos ordering for M > 1, zeroed once at allocation) then the split partials
 // fp32 [HKV][CS][3M][PSTR]: o (D) then (max, sum)
-constexpr size_t WS_PART = 256;
-constexpr int PSTR = D + 4;
-constexpr size_t ws_bytes(int M, int cs, int hkv) { return WS_PART + size_t(hkv) * cs * GQA * M * PSTR * 4; }
+constexpr size_t WS_PART = split_kv::partial_offset;
+constexpr int PSTR = split_kv::partial_stride;
+constexpr int NO_CLUSTER = 1;  // independent CTAs use gridDim.x as the split count
+static_assert(PSTR == D + 4 && D == 128 && GQA == 3);
 
 constexpr int NT = 256;  // threads per block (8 warps) for every M
 
 // dynamic shared memory layout (floats), per M
 template <int CS, int M, bool F8, bool Q4 = false>
 struct Smem {
-    static constexpr int OD = D / CS;
+    static constexpr int OD = CS == NO_CLUSTER ? 0 : D / CS;
     static constexpr int ROWS = GQA * M;
     // staged inputs (dead once the main loop starts)
     static constexpr int Q = 0;                          // proj q rows [M][3][D]
@@ -150,7 +156,7 @@ struct Smem {
     // dedicated regions
     static constexpr int GATE = (TILE_END + 3) & ~3;     // this block's output gates [ROWS][OD]
     static constexpr int SINK = GATE + ROWS * OD;        // [ROWS]
-    static constexpr int NKV = (SINK + ROWS + 3) & ~3;   // new k/v bf16 [2][M][D] (as floats: M * D)
+    static constexpr int NKV = (SINK + (CS == NO_CLUSTER ? 0 : ROWS) + 3) & ~3;   // new k/v bf16 [2][M][D] (as floats: M * D)
     static constexpr int RELP0 = NKV + M * D;            // rel_proj[:, 0..7] [16][8]
     static constexpr int NST = RELP0 + DREL * 8;         // advanced conv state [3][2][D]
     // M > 1 tensor-core path: query rows r = 3 token + head, padded to NRP (multiple of 8)
@@ -397,6 +403,63 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_batch_kernel(con
 
 }
 
+// One CTA per (query row, KV head). Warp zero finds the common maximum and
+// shares the rescaling factors. Each lane then streams one output channel in split order.
+template <int HKV, int S>
+__global__ void reduce_split_kv(Params p) {
+    constexpr model::TpLayout layout(model::KV_HEADS / HKV);
+    const int g = blockIdx.y, row = blockIdx.x, rows = gridDim.x, dim = threadIdx.x;
+    const int m = row / GQA, head = g * GQA + row % GQA;
+    const long long pos = ld_s64(p.pos);
+    if (pos < 0 || pos > p.cap - rows / GQA) return;
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+
+    // Pass 1 only appends cache rows at or above pos. This ordinary stream
+    // dependency completes all reads of the previous convolution state.
+    if (row < 3) {
+        const float* state = p.part + size_t(HKV) * S * rows * PSTR + (g * 3 + row) * 2 * D;
+        const int channel = (row * HKV + g) * D + dim;
+        p.conv_k[channel] = state[dim];
+        p.conv_v[channel] = state[D + dim];
+    }
+
+    const float* src = p.part + (size_t(g) * S * rows + row) * PSTR;
+    const float* proj = p.proj + size_t(m) * p.R;
+    const float sink = proj[layout.activation_offset(model::SEG_SINK) + head] * LOG2E;
+    __shared__ float2 stats[S];  // (exp2(split_max - max), split_sum)
+    __shared__ float sink_weight;
+    if (dim < 32) {
+        float2 ml[(S + 31) / 32];
+        float mx = sink;
+#pragma unroll
+        for (int i = 0; i < (S + 31) / 32; ++i) {
+            const int q = i * 32 + dim;
+            ml[i] = q < S ? __ldcg(reinterpret_cast<const float2*>(src + q * rows * PSTR + D))
+                          : make_float2(NEG_INIT, 0.f);
+            mx = fmaxf(mx, ml[i].x);
+        }
+#pragma unroll
+        for (int offset = 16; offset; offset >>= 1)
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, offset));
+#pragma unroll
+        for (int i = 0; i < (S + 31) / 32; ++i) {
+            const int q = i * 32 + dim;
+            if (q < S) stats[q] = make_float2(exp2f(ml[i].x - mx), ml[i].y);
+        }
+        if (dim == 0) sink_weight = exp2f(sink - mx);
+    }
+    __syncthreads();
+    float a = 0.f, l = sink_weight;
+#pragma unroll 4
+    for (int q = 0; q < S; ++q) {
+        const float2 stat = stats[q];
+        l += stat.y * stat.x;
+        a += __ldcg(src + q * rows * PSTR + dim) * stat.x;
+    }
+    const float gate = 1.f / (1.f + expf(-proj[layout.activation_offset(model::SEG_GATE) + head * D + dim]));
+    p.out[(size_t(m) * layout.hq_local + head) * D + dim] = __float2bfloat16_rn(bf16r(a / l) * gate);
+}
+
 void require(bool ok, const char* what) {
     if (!ok) throw std::invalid_argument(std::string("attn: ") + what);
 }
@@ -442,6 +505,9 @@ Kernel select(int M, int device) {
 
 template <bool FULL, bool F8 = false, int HKV = 8, bool Q4 = false, bool KV12 = false>
 Kernel select(int M, int cs, int device) {
+    if constexpr (FULL) {
+        if (cs == NO_CLUSTER) return select<NO_CLUSTER, FULL, F8, HKV, Q4, KV12>(M, device);
+    }
     return cs == 16 ? select<16, FULL, F8, HKV, Q4, KV12>(M, device) : select<8, FULL, F8, HKV, Q4, KV12>(M, device);
 }
 
@@ -460,6 +526,17 @@ cudaLaunchConfig_t launch_config(const Kernel& k, cudaStream_t stream, cudaLaunc
     cfg.attrs = attrs;
     cfg.numAttrs = 2;
     return cfg;
+}
+
+int full_splits(int device, int hkv, int cs) {
+    const auto mode = split_kv::parse_mode(std::getenv("INGINE_ATTN_SPLIT_KV"));
+    if (mode == split_kv::Mode::cluster) return 0;
+    static thread_local int cached_device = -1, sms = 0;
+    if (cached_device != device) {
+        CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
+        cached_device = device;
+    }
+    return split_kv::enabled(mode, sms, hkv, cs) ? split_kv::splits(sms, hkv) : 0;
 }
 
 int attn_cluster_size(int device) {
@@ -495,9 +572,7 @@ std::size_t workspace_bytes_batched(int max_m, int max_batch, int hkv) {
 std::size_t workspace_bytes(int max_m, int hkv) {
     require(hkv == 8 || hkv == 4, "hkv must be 8 or 4");
     require(max_m >= 1 && max_m <= MAXM, "max_m must be in 1..8");
-    int device;
-    CUDA_CHECK(cudaGetDevice(&device));
-    return ws_bytes(max_m, attn_cluster_size(device), hkv);
+    return split_kv::bytes(max_m, split_kv::max_splits, hkv);
 }
 
 int max_active_clusters(int M, int window) {
@@ -534,7 +609,10 @@ void attn_decode(const DecodeArgs& a, cudaStream_t stream) {
     CUDA_CHECK(cudaGetDevice(&device));
     const int cs = attn_cluster_size(device);
     require(a.hkv == 8 || a.hkv == 4, "hkv must be 8 or 4");
-    require(a.workspace_size >= ws_bytes(M, cs, a.hkv), "workspace too small: need workspace_bytes");
+    const int splits = full ? full_splits(device, a.hkv, cs) : 0;
+    const int cluster = splits ? NO_CLUSTER : cs;
+    const size_t required = splits ? split_kv::bytes(M, splits, a.hkv) : split_kv::partial_end(M, cs, a.hkv);
+    require(a.workspace_size >= required, "workspace too small: need workspace_bytes");
 
     Params p{};
     p.proj = a.proj;
@@ -558,13 +636,28 @@ void attn_decode(const DecodeArgs& a, cudaStream_t stream) {
     p.part = reinterpret_cast<float*>(static_cast<char*>(a.workspace) + WS_PART);
     p.out = a.out;
     const auto select_heads = [&]<int HKV>() {
-        if (!full && a.cache_fp8) return select<false, true, HKV>(M, cs, device);
-        if (!full) return select<false, false, HKV>(M, cs, device);
-        if (a.cache_kv12) return select<true, false, HKV, false, true>(M, cs, device);
-        if (a.cache_q4) return select<true, false, HKV, true>(M, cs, device);
-        return a.cache_fp8 ? select<true, true, HKV>(M, cs, device) : select<true, false, HKV>(M, cs, device);
+        if (!full && a.cache_fp8) return select<false, true, HKV>(M, cluster, device);
+        if (!full) return select<false, false, HKV>(M, cluster, device);
+        if (a.cache_kv12) return select<true, false, HKV, false, true>(M, cluster, device);
+        if (a.cache_q4) return select<true, false, HKV, true>(M, cluster, device);
+        return a.cache_fp8 ? select<true, true, HKV>(M, cluster, device) : select<true, false, HKV>(M, cluster, device);
     };
     const Kernel k = a.hkv == 8 ? select_heads.operator()<8>() : select_heads.operator()<4>();
+    if (splits) {
+        CUDA_CHECK(pdl::launch_dependent({dim3(splits, a.hkv), dim3(NT), k.smem, stream}, k.fn, p));
+        // No PDL launch attribute on the reduction: require completion of the entire scan grid.
+        const dim3 grid(M * GQA, a.hkv);
+        auto reduce = [&]<int HKV>() {
+            if (splits == split_kv::small_splits)
+                reduce_split_kv<HKV, split_kv::small_splits><<<grid, D, 0, stream>>>(p);
+            else
+                reduce_split_kv<HKV, split_kv::max_splits><<<grid, D, 0, stream>>>(p);
+        };
+        if (a.hkv == 8) reduce.operator()<8>();
+        else reduce.operator()<4>();
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     cudaLaunchAttribute attrs[2];
     const cudaLaunchConfig_t cfg = launch_config(k, stream, attrs, a.hkv);
     CUDA_CHECK(cudaLaunchKernelEx(&cfg, k.fn, p));
@@ -607,7 +700,7 @@ void attn_decode_batch(const DecodeArgs& a, const BatchAttnSlot* slots, int batc
     int device;
     CUDA_CHECK(cudaGetDevice(&device));
     const int cs = attn_cluster_size(device);
-    const auto stride = ws_bytes(1, cs, a.hkv);
+    const auto stride = split_kv::partial_end(1, cs, a.hkv);
     require(a.workspace_size >= batch * stride, "batch workspace needs one slice per row");
 
     BatchParams packet{};
