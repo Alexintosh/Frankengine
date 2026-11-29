@@ -4,6 +4,9 @@ foreach(name attention moe rows batch_moe)
   endif()
 endforeach()
 
+ingine_add_test(NAME prefill_mix_conv SOURCES test_mix_conv.cpp LIBS ingine_kernels_dense ingine_kernels_prefill
+                GPU ORACLE TIMEOUT 600)
+
 # Kernel timings at production sizes with real layer weights; exits 77 (skip) unless INGINE_BENCH=1.
 if(TARGET ingine_model AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/bench_prefill.cu)
   ingine_add_test(NAME prefill_bench SOURCES bench_prefill.cu LIBS ingine_model GPU MODEL LABELS bench
