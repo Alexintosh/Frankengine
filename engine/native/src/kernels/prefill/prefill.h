@@ -206,8 +206,9 @@ struct MoeWork {
   int tile_rows = 0;          // per-call override; zero uses the Prefiller policy
   bool force_native = false;  // BatchDecoder has an independent, opt-in numerical policy
 };
-// Auto enables fused down/combine for all prefill chunks on either TP layout.
-// Validates INGINE_PREFILL_FUSED_COMBINE and INGINE_PREFILL_MOE_COMBINE_GN; auto enables fused combine on TP=2.
+// Validates the MoE launch settings. Auto enables fused combine on TP=2.
+// INGINE_PREFILL_MOE_GROUP_T groups native non-combine row tiles for L2 reuse:
+// auto/empty = 8, 0/1 = row-major, 2..64 = explicit group size.
 bool moe_fused_combine_enabled(bool tp = true);
 // Native prefill tiles default to 128 rows. INGINE_MOE_TILE_ROWS accepts 32, 128 or 256.
 int moe_tile_rows(int T);

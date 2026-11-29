@@ -15,6 +15,7 @@
 #include <limits>
 #include <numeric>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 using namespace ingine::test;
@@ -116,12 +117,13 @@ bool check_scatter(const pk::MoeExperts& ex, const __nv_bfloat16* input, int T, 
   return bad == 0;
 }
 
-// Compare each 128-row specialization against a separate 32-row materialized GEMM.
+// Compare swizzled native tiles against an unswizzled 32-row materialized GEMM.
 // Each token visits one expert eight times with positive, unequal routing weights.
 // Its terms have the same sign, so cancellation cannot obscure a strict BF16 ULP check.
 bool check_grouped_tiles(pk::MoeExperts ex, int T, const __nv_bfloat16* x, pk::MoeWork w,
                          const DeviceArray<float>& weights, const std::vector<float>& wts) {
   const bool partial = ex.inter == I / 2;
+  const int candidate_rows = T >= 2048 ? 256 : 128;
   const int pairs = T * TOPK;
   const size_t elems = size_t(pairs) * H;
   std::vector<int> token, dst;
@@ -136,7 +138,8 @@ bool check_grouped_tiles(pk::MoeExperts ex, int T, const __nv_bfloat16* x, pk::M
       }
     }
     for (int j = 0; begin < int(token.size()); ++j) {
-      const int n = std::min(lengths[j % std::size(lengths)], int(token.size()) - begin);
+      const int rows = candidate_rows == 256 ? 256 : lengths[j % std::size(lengths)];
+      const int n = std::min(rows, int(token.size()) - begin);
       large.push_back(make_int4(e, begin, n, 0));
       for (int r = 0; r < n; r += 32) small.push_back(make_int4(e, begin + r, std::min(32, n - r), 0));
       begin += n;
@@ -156,27 +159,59 @@ bool check_grouped_tiles(pk::MoeExperts ex, int T, const __nv_bfloat16* x, pk::M
     w.tile_rows = rows;
   };
 
+  ScopedEnv legacy("INGINE_PREFILL_MOE_GROUP_T", "0");
   layout(32, small);
+  auto reference = w;
+  // A word-aligned slice selects scalar NVFP4 loads for an independent scale reference.
+  if (ex.fmt == 0) reference.a_scales += 4;
   DeviceArray<uint16_t> act(size_t(pairs) * ex.inter), out(size_t(T) * H);
   auto* a = reinterpret_cast<__nv_bfloat16*>(act.get());
   auto* o = reinterpret_cast<__nv_bfloat16*>(out.get());
-  pk::moe_gate_up(ex, x, T, w, a, nullptr);
+  pk::moe_gate_up(ex, x, T, reference, a, nullptr);
   const auto reference_act = act.download();
+  auto check_groups = [&]<typename D>(DeviceArray<D>& down, const std::vector<D>& expected) {
+    layout(candidate_rows, large);
+    bool ok = true;
+    for (const char* gt : {"0", "1", "3", "8", "auto"}) {
+      ScopedEnv group("INGINE_PREFILL_MOE_GROUP_T", gt);
+      INGINE_TEST_CUDA(cudaMemset(a, 0xff, act.count * sizeof(uint16_t)));
+      INGINE_TEST_CUDA(cudaMemset(down.get(), 0xff, elems * sizeof(D)));
+      pk::moe_gate_up(ex, x, T, w, a, nullptr);
+      if constexpr (std::is_same_v<D, float>)
+        pk::moe_down_partial(ex, a, T, w, down.get(), nullptr);
+      else
+        pk::moe_down(ex, a, T, w, reinterpret_cast<__nv_bfloat16*>(down.get()), nullptr);
+      const bool up_ok = act.download() == reference_act;
+      const auto got = down.download();
+      const bool down_ok = std::memcmp(got.data(), expected.data(), elems * sizeof(D)) == 0;
+      std::printf("%s native swizzle fmt=%d I=%d T=%d TM=%d GROUP_T=%s up=%d down=%d\n",
+                  up_ok && down_ok ? "PASS" : "FAIL", ex.fmt, ex.inter, T, candidate_rows, gt, up_ok, down_ok);
+      ok &= up_ok && down_ok;
+    }
+    return ok;
+  };
   std::vector<float> terms;
+  bool ok;
   if (partial) {
     DeviceArray<float> down(elems);
-    pk::moe_down_partial(ex, a, T, w, down.get(), nullptr);
+    pk::moe_down_partial(ex, a, T, reference, down.get(), nullptr);
     pk::moe_combine_partial(down.get(), weights.get(), T, nullptr, o, nullptr);
     terms = down.download();
+    ok = check_groups(down, terms);
   } else {
     DeviceArray<uint16_t> down(elems);
     auto* d = reinterpret_cast<__nv_bfloat16*>(down.get());
-    pk::moe_down(ex, a, T, w, d, nullptr);
+    pk::moe_down(ex, a, T, reference, d, nullptr);
     pk::moe_combine(d, weights.get(), T, o, nullptr);
     const auto bits = down.download();
-    terms.resize(elems);
-    std::transform(bits.begin(), bits.end(), terms.begin(), bf16_val);
+    ok = check_groups(down, bits);
+    if (candidate_rows == 128) {
+      terms.resize(elems);
+      std::transform(bits.begin(), bits.end(), terms.begin(), bf16_val);
+    }
   }
+  // The combine-group sweep uses the variable-length 128-row fixture.
+  if (candidate_rows != 128) return ok;
   const auto reference_out = out.download();
   std::vector<double> exact(out.count), magnitude(out.count);
   for (int p = 0; p < pairs; ++p) {
@@ -188,11 +223,6 @@ bool check_grouped_tiles(pk::MoeExperts ex, int T, const __nv_bfloat16* x, pk::M
     }
   }
 
-  layout(128, large);
-  INGINE_TEST_CUDA(cudaMemset(a, 0xff, act.count * sizeof(uint16_t)));
-  pk::moe_gate_up(ex, x, T, w, a, nullptr);
-  bool ok = act.download() == reference_act;
-  std::printf("%s native gate/up TM=128 vs 32, fmt=%d I=%d T=%d\n", ok ? "PASS" : "FAIL", ex.fmt, ex.inter, T);
   DeviceArray<float> acc(out.count);
   for (const char* gn : {"0", "1", "3", "4", "5", "18", "auto"}) {
     ScopedEnv group("INGINE_PREFILL_MOE_COMBINE_GN", gn);
@@ -366,7 +396,7 @@ bool run(Rng& rng, int fmt, int T) {
   if (T >= 700) {
     ok &= check_scatter(ex, reinterpret_cast<const __nv_bfloat16*>(act.get()), T, wk, d_wts, wts, down_g, out);
     const size_t pairs = size_t(T) * TOPK;
-    DeviceArray<uint8_t> codes(pairs * I), scales(pairs * (I / 16));
+    DeviceArray<uint8_t> codes(pairs * I), scales(pairs * (I / 16) + 4);  // room for the word-aligned reference slice
     DeviceArray<float> factors(pairs);
     wk.a_codes = codes.get();
     wk.a_scales = scales.get();
@@ -375,12 +405,11 @@ bool run(Rng& rng, int fmt, int T) {
     auto* abf = reinterpret_cast<__nv_bfloat16*>(act.get());
     auto* dbf = reinterpret_cast<__nv_bfloat16*>(down.get());
     auto* obf = reinterpret_cast<__nv_bfloat16*>(out.get());
-    if (T == 700) {
-      for (int width : {I, I / 2}) {
-        auto shard = ex;
-        shard.inter = width;
-        for (int tokens : {9, T}) ok &= check_grouped_tiles(shard, tokens, xbf, wk, d_wts, wts);
-      }
+    for (int width : {I, I / 2}) {
+      auto shard = ex;
+      shard.inter = width;
+      if (T == 700) ok &= check_grouped_tiles(shard, 9, xbf, wk, d_wts, wts);
+      ok &= check_grouped_tiles(shard, T, xbf, wk, d_wts, wts);
     }
     pk::moe_gate_up(ex, xbf, T, wk, abf, nullptr);
     pk::moe_down(ex, abf, T, wk, dbf, nullptr);
@@ -537,8 +566,9 @@ bool check_route(int T) {
 
 void check_combine_settings() {
   const char* group = "INGINE_PREFILL_MOE_COMBINE_GN";
+  const char* tiles = "INGINE_PREFILL_MOE_GROUP_T";
   const char* fused = "INGINE_PREFILL_FUSED_COMBINE";
-  ScopedEnv default_group(group), default_fused(fused);
+  ScopedEnv default_group(group), default_tiles(tiles), default_fused(fused);
   INGINE_CHECK(pk::moe_fused_combine_enabled());
   for (const char* value : {"", "auto", "0", "1"}) {
     ScopedEnv env(fused, value);
@@ -546,6 +576,10 @@ void check_combine_settings() {
   }
   for (const char* value : {"", "auto", "0", "1", "3", "4", "5", "18"}) {
     ScopedEnv env(group, value);
+    INGINE_CHECK(pk::moe_fused_combine_enabled());
+  }
+  for (const char* value : {"", "auto", "0", "1", "3", "8", "64"}) {
+    ScopedEnv env(tiles, value);
     INGINE_CHECK(pk::moe_fused_combine_enabled());
   }
   auto rejects = [](const char* name, const char* value) {
@@ -558,6 +592,8 @@ void check_combine_settings() {
   INGINE_CHECK(rejects(fused, "2"));
   for (const char* value : {"-1", "19", "3x", " 3", "4294967296", "AUTO"})
     INGINE_CHECK(rejects(group, value));
+  for (const char* value : {"-1", "65", "3x", " 3", "4294967296", "AUTO"})
+    INGINE_CHECK(rejects(tiles, value));
 }
 
 bool rejects_null_activation() {
