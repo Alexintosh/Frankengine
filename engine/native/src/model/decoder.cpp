@@ -53,14 +53,15 @@ DeviceBuffer upload_ints(const std::vector<int>& v) {
 }  // namespace
 
 Decoder::Decoder(const Weights& w, const Ablation& abl, State& st, bool pdl, TpSimulation* simulation, TpRuntime* tp,
-                 const float* loopcd_omega)
+                 const float* loopcd_omega, int max_decode_width)
     : w_(w), abl_(abl), st_(st),
       pdl_(pdl && !simulation && (!tp || (tp->gb10_spec && !tp->profile))),
-      simulation_(simulation), tp_(tp), loopcd_omega_(loopcd_omega),
-      down_workspace_(tp && tp->gb10_spec ? sizeof(float) * std::size_t(8) * TOP_K * HIDDEN : 0),
+      simulation_(simulation), max_decode_width_(simulation ? simulation->max_decode_width() : max_decode_width),
+      tp_(tp), loopcd_omega_(loopcd_omega),
+      down_workspace_(tp && tp->gb10_spec ? sizeof(float) * std::size_t(max_decode_width) * TOP_K * HIDDEN : 0),
       cert_head_ws_(!simulation && !tp && !st.loopcd.uses_ref_coda() && w.unembed_certified.bounds
           ? kernels::head::cert_head_workspace(w.unembed.rows()) : 0),
-      attn_ws_(simulation ? 0 : attn::workspace_bytes(8, tp ? tp->layout.hkv_local : KV_HEADS)) {
+      attn_ws_(simulation ? 0 : attn::workspace_bytes(max_decode_width, tp ? tp->layout.hkv_local : KV_HEADS)) {
   validate_loopcd_tp(st.loopcd, tp ? tp->layout.tp_size : simulation ? 2 : 1);
   if (st.loopcd.auto_mode() && !loopcd_omega_)
     throw std::invalid_argument("Decoder requires a device weight for LoopCD Auto");
@@ -113,6 +114,8 @@ void Decoder::decode_impl(Buffers& b, const std::int64_t* pos, bool history, cud
   if (profile) tp_->mark(0, stream);
   const TpLayout layout = tp_ ? tp_->layout : TpLayout{};
   const int m = b.m;
+  if (m < 1 || (!slots && m > max_decode_width_))
+    throw std::invalid_argument("decode width exceeds the configured workspace");
   const int H = HIDDEN;
   const bool pdl = pdl_;
   const bool fuse_mlp = !simulation_ && !profile && m >= 2 && m <= 8 && fuse_mlp_prologue_enabled();

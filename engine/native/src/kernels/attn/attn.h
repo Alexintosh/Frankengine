@@ -1,4 +1,4 @@
-// Attention core of one layer visit for M = 1..8 consecutive decode tokens (the PyTorch extension's kernel ported
+// Attention core of one layer visit for M = 1..16 consecutive decode tokens (the PyTorch extension's kernel ported
 // to a raw-pointer launcher; contract in native/KERNELS.md, area `attn`): q/rel post-processing, key/value convs +
 // state update, KV cache write, split-K attention with relative bias, sink and output gate.
 // Consecutive-token decode is graph capturable. Full layers support a two-pass non-clustered scan
@@ -16,7 +16,7 @@ namespace ingine::kernels::attn {
 struct DecodeArgs {
   const float* proj = nullptr;
   const __nv_bfloat16* proj16 = nullptr;  // fp32 [M, R]: R = (full ? 8664 : 8600) * hkv / 8, SEG order
-  int M = 1;                    // 1..8
+  int M = 1;                    // 1..16 for solo decode
   const float* q_scale = nullptr;   // fp32 [3*hkv, 128]
   const float* r_scale = nullptr;   // fp32 [3*hkv, 16]
   const float* rel_proj = nullptr;  // fp32 [16, 1024]

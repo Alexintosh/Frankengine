@@ -18,7 +18,6 @@ __global__ void f32_to_bf16_rows_kernel(const float* __restrict__ src, int rows,
 }
 
 constexpr int kThreads = 256;
-constexpr int kMaxRows = 8;                      // widest decode call
 constexpr int kRowVec = CONV_ROW_FLOATS / 4;     // float4 per visit across the four conv states (1664)
 
 // float4 q of [visit][k | v | attn | mlp] -> (tensor, visit, float4 column, float4 per row of the tensor)
@@ -48,7 +47,7 @@ __device__ __forceinline__ uint4* ring_row(void* ring, int r, int slot, int kv_d
 unsigned blocks_for(long long items) { return unsigned((items + kThreads - 1) / kThreads); }
 
 struct StepInputs {
-  long long tokens[kMaxRows];
+  long long tokens[kMaxDecodeWidth];
   long long pos;
   int m;
 };
@@ -146,7 +145,7 @@ __global__ void verify_save_kernel(StatePtrs st, VerifyBackup bk, const long lon
     const int r = j / per_ring, k = j % per_ring;
     const int row = k / (2 * ring_vec), c = k % (2 * ring_vec);
     const int slot = (P + row) % WINDOW;
-    const std::size_t b = (std::size_t(r) * kMaxRows + row) * ring_vec;
+    const std::size_t b = (std::size_t(r) * bk.stride + row) * ring_vec;
     if (c < ring_vec)
       reinterpret_cast<uint4*>(bk.k)[b + c] = ring_row<RingFp8>(st.k_ring, r, slot, st.kv_dim)[c];
     else
@@ -156,7 +155,7 @@ __global__ void verify_save_kernel(StatePtrs st, VerifyBackup bk, const long lon
   j -= rings * per_ring;
   if (j < rings * m) {
     const int r = j / m, row = j % m;
-    bk.pos[r * kMaxRows + row] = st.ring_pos[std::size_t(r) * WINDOW + (P + row) % WINDOW];
+    bk.pos[r * bk.stride + row] = st.ring_pos[std::size_t(r) * WINDOW + (P + row) % WINDOW];
   }
 }
 
@@ -191,7 +190,7 @@ __global__ void verify_rollback_kernel(StatePtrs st, VerifyBackup bk, Hist hist,
     const int row = k / (2 * ring_vec), c = k % (2 * ring_vec);
     if (row < commit) return;
     const int slot = (P + row) % WINDOW;
-    const std::size_t b = (std::size_t(r) * kMaxRows + row) * ring_vec;
+    const std::size_t b = (std::size_t(r) * bk.stride + row) * ring_vec;
     if (c < ring_vec)
       ring_row<RingFp8>(st.k_ring, r, slot, st.kv_dim)[c] = reinterpret_cast<const uint4*>(bk.k)[b + c];
     else
@@ -201,7 +200,7 @@ __global__ void verify_rollback_kernel(StatePtrs st, VerifyBackup bk, Hist hist,
   j -= rings * per_ring;
   if (j < rings * m) {
     const int r = j / m, row = j % m;
-    if (row >= commit) st.ring_pos[std::size_t(r) * WINDOW + (P + row) % WINDOW] = bk.pos[r * kMaxRows + row];
+    if (row >= commit) st.ring_pos[std::size_t(r) * WINDOW + (P + row) % WINDOW] = bk.pos[r * bk.stride + row];
   }
 }
 
@@ -211,22 +210,22 @@ __device__ __forceinline__ unsigned width_index(const Widths& widths, int m) {
   return idx;  // widths.n (no body) if m is not a width
 }
 
-__device__ int choose_width(const float* conf, float threshold, const Widths& widths) {
+__device__ int choose_width(const float* conf, float threshold, const Widths& widths, int slots) {
   int lead = 0;
-  while (lead < 7 && conf[lead] > threshold) ++lead;
+  while (lead < slots && conf[lead] > threshold) ++lead;
   for (int i = 0; i < widths.n; ++i)
     if (widths.w[i] >= lead + 1) return widths.w[i];
   return widths.w[widths.n - 1];
 }
 
-__device__ int choose_width_dp(const float* conf, const Widths& widths, const DpWidthPolicy& dp) {
-  if (widths.n < 1 || widths.n > kMaxRows) return widths.w[0];
-  float expected[kMaxRows + 1];
+__device__ int choose_width_dp(const float* conf, const Widths& widths, const DpWidthPolicy& dp, int slots) {
+  if (widths.n < 1 || widths.n > kMaxDecodeWidth) return widths.w[0];
+  float expected[kMaxDecodeWidth + 1];
   expected[1] = 1.f;
   float survival = 1.f;
 #pragma unroll
-  for (int m = 2; m <= kMaxRows; ++m) {
-    const float v = conf[m - 2];
+  for (int m = 2; m <= kMaxDecodeWidth; ++m) {
+    const float v = m - 2 < slots ? conf[m - 2] : 0.f;
     const float c = v > 0.f ? fminf(v, 1.f) : 0.f;
     survival = dp.cumulative ? c : survival * c;
     expected[m] = expected[m - 1] + (dp.gamma == 1.f ? survival : powf(survival, dp.gamma));
@@ -237,12 +236,12 @@ __device__ int choose_width_dp(const float* conf, const Widths& widths, const Dp
   unsigned configured = 0;
   for (int i = 0; i < widths.n; ++i) {
     const int m = widths.w[i];
-    if (m >= 1 && m <= kMaxRows) configured |= 1u << m;
+    if (m >= 1 && m <= slots + 1) configured |= 1u << m;
   }
   int best = 0;
   float best_score = -CUDART_INF_F;
 #pragma unroll
-  for (int m = 1; m <= kMaxRows; ++m) {
+  for (int m = 1; m <= kMaxDecodeWidth; ++m) {
     if (!(configured & (1u << m))) continue;
     const float score = expected[m] - dp.rate * dp.cost_ms[m];
     if (!best || score > best_score) {
@@ -255,12 +254,12 @@ __device__ int choose_width_dp(const float* conf, const Widths& widths, const Dp
 
 __global__ void verify_proposal_kernel(const float* conf, const int* drafts, float threshold,
                                        const __grid_constant__ Widths widths, int fixed_width, VerifyProposal* proposal,
-                                       const __grid_constant__ DpWidthPolicy dp) {
+                                       const __grid_constant__ DpWidthPolicy dp, int slots) {
   const int i = threadIdx.x;
-  if (i < 7 && fixed_width >= 0) proposal->drafts[i] = drafts[i];
-  if (i == 7) {
+  if (i < kMaxDecodeWidth - 1) proposal->drafts[i] = fixed_width >= 0 && i < slots ? drafts[i] : 0;
+  if (i == 0) {
     int m = fixed_width;
-    if (m == 0) m = dp.enabled ? choose_width_dp(conf, widths, dp) : choose_width(conf, threshold, widths);
+    if (m == 0) m = dp.enabled ? choose_width_dp(conf, widths, dp, slots) : choose_width(conf, threshold, widths, slots);
     proposal->width = fixed_width < 0 ? 0 : m;
   }
 }
@@ -268,24 +267,26 @@ __global__ void verify_proposal_kernel(const float* conf, const int* drafts, flo
 __global__ void verify_select_kernel(const float* __restrict__ conf, const int* __restrict__ drafts, float threshold,
                                      const __grid_constant__ Widths widths, int fixed_width, long long* __restrict__ token,
                                      int* __restrict__ m_out, cudaGraphConditionalHandle handle,
-                                     const __grid_constant__ DpWidthPolicy dp) {
+                                     const __grid_constant__ DpWidthPolicy dp, int slots) {
   const int i = threadIdx.x;
-  if (i < 7) token[1 + i] = drafts[i];
+  if (i < slots) token[1 + i] = drafts[i];
   if (i == 0) {
     int m = fixed_width;
-    if (m == 0) m = dp.enabled ? choose_width_dp(conf, widths, dp) : choose_width(conf, threshold, widths);
+    if (m == 0) m = dp.enabled ? choose_width_dp(conf, widths, dp, slots) : choose_width(conf, threshold, widths, slots);
     *m_out = m;
     cudaGraphSetConditional(handle, width_index(widths, m));
   }
 }
 
 __global__ void set_verify_inputs_from_device_kernel(int anchor, int position, int m, const int* drafts,
-                                                     long long* tokens, long long* pos, VerifyProposal* proposal) {
+                                                     long long* tokens, long long* pos, VerifyProposal* proposal, int slots) {
   const int i = threadIdx.x;
-  if (i < 7) {
+  if (i < slots) {
     const int draft = drafts[i];
     tokens[i + 1] = draft;
     proposal->drafts[i] = draft;
+  } else if (i < kMaxDecodeWidth - 1) {
+    proposal->drafts[i] = 0;
   }
   if (i == 0) {
     tokens[0] = anchor;
@@ -300,14 +301,22 @@ __global__ void width_select_kernel(const int* __restrict__ m, Widths widths, cu
 
 __global__ void verify_publish_kernel(const int* __restrict__ m, const int* __restrict__ accepted,
                                       const int* __restrict__ next, const long long* __restrict__ token,
-                                      volatile VerifyRecord* rec) {
+                                      volatile VerifyRecord* rec, int slots) {
   const int i = threadIdx.x;
-  if (i < 7) rec->drafts[i] = int(token[1 + i]);
+  if (i < kMaxDecodeWidth - 1) rec->drafts[i] = i < slots ? int(token[1 + i]) : 0;
   if (i == 0) {
     rec->m = *m;
     rec->accepted = *accepted;
     if (next) rec->next = *next;
   }
+}
+
+__global__ void verify_greedy_accept_kernel(const int* target, const int* drafts, int eligible,
+                                           kernels::draft::AcceptResult* out) {
+  int accepted = 0;
+  while (accepted < eligible && target[accepted] == drafts[accepted]) ++accepted;
+  out->accepted = accepted;
+  out->next = target[accepted];
 }
 
 StatePtrs checked(const StatePtrs& st) {
@@ -329,7 +338,7 @@ void f32_to_bf16_rows(const float* src, int rows, int cols, __nv_bfloat16* dst, 
 
 void set_step_inputs(const std::int32_t* tokens, int m, int position, std::int64_t* token, std::int64_t* pos,
                      cudaStream_t stream) {
-  if (m < 1 || m > kMaxRows) throw std::invalid_argument("set_step_inputs: width out of range");
+  if (m < 1 || m > kMaxDecodeWidth) throw std::invalid_argument("set_step_inputs: width out of range");
   StepInputs in{};
   for (int i = 0; i < m; ++i) in.tokens[i] = tokens[i];
   in.pos = position;
@@ -366,7 +375,7 @@ void chain_undo(const StatePtrs& st, const StepUndo& undo, int position, cudaStr
 
 void verify_save(const StatePtrs& st, const VerifyBackup& bk, const std::int64_t* pos_dev, int pos_host, int m,
                  cudaStream_t stream) {
-  if (m < 1 || m > kMaxRows) throw std::invalid_argument("verify_save: width out of range");
+  if (m < 1 || m > kMaxDecodeWidth || m > bk.stride) throw std::invalid_argument("verify_save: width out of range");
   const int visits = NUM_VISITS + (st.ref_coda ? CODA_VISITS : 0);
   const int rings = NUM_SLIDING_VISITS + (st.ref_coda ? REF_RING_VISITS : 0);
   const long long items = 2LL * visits * 2 * (st.kv_dim + HIDDEN) / 4 + rings * m * (st.kv_dim / (st.kv_ring_fp8 ? 8 : 4) + 1);
@@ -381,7 +390,7 @@ void verify_save(const StatePtrs& st, const VerifyBackup& bk, const std::int64_t
 void verify_rollback(const StatePtrs& st, const VerifyBackup& bk, const float* const hist[4],
                      const std::int64_t* pos_dev, int pos_host, const std::int32_t* accepted_dev, int commit_host,
                      int m, cudaStream_t stream) {
-  if (m < 1 || m > kMaxRows) throw std::invalid_argument("verify_rollback: width out of range");
+  if (m < 1 || m > kMaxDecodeWidth || m > bk.stride) throw std::invalid_argument("verify_rollback: width out of range");
   if (!accepted_dev && (commit_host < 1 || commit_host > m))
     throw std::invalid_argument("verify_rollback: commit out of range");
   const int visits = NUM_VISITS + (st.ref_coda ? CODA_VISITS : 0);
@@ -398,30 +407,30 @@ void verify_rollback(const StatePtrs& st, const VerifyBackup& bk, const float* c
 
 void verify_select(const float* conf, const std::int32_t* drafts, float threshold, const Widths& widths,
                    std::int64_t* token, std::int32_t* m_out, cudaGraphConditionalHandle handle, cudaStream_t stream) {
-  if (widths.n < 1 || widths.n > 8) throw std::invalid_argument("verify_select: 1 to 8 widths");
+  if (widths.n < 1 || widths.n > kMaxDecodeWidth) throw std::invalid_argument("verify_select: 1 to 16 widths");
   verify_select_dflash2(conf, drafts, threshold, widths, 0, token, m_out, handle, stream);
 }
 
 void verify_select_dflash2(const float* conf, const std::int32_t* drafts, float threshold, const Widths& widths,
                            int fixed_width, std::int64_t* tokens, std::int32_t* width,
-                           cudaGraphConditionalHandle handle, cudaStream_t stream, DpWidthPolicy dp) {
+                           cudaGraphConditionalHandle handle, cudaStream_t stream, DpWidthPolicy dp, int slots) {
   verify_select_kernel<<<1, 32, 0, stream>>>(conf, drafts, threshold, widths, fixed_width,
-                                             reinterpret_cast<long long*>(tokens), width, handle, dp);
+                                             reinterpret_cast<long long*>(tokens), width, handle, dp, slots);
   CUDA_CHECK(cudaGetLastError());
 }
 
 void verify_proposal(const float* conf, const std::int32_t* drafts, float threshold, const Widths& widths,
-                     int fixed_width, VerifyProposal* proposal, cudaStream_t stream, DpWidthPolicy dp) {
-  verify_proposal_kernel<<<1, 32, 0, stream>>>(conf, drafts, threshold, widths, fixed_width, proposal, dp);
+                     int fixed_width, VerifyProposal* proposal, cudaStream_t stream, DpWidthPolicy dp, int slots) {
+  verify_proposal_kernel<<<1, 32, 0, stream>>>(conf, drafts, threshold, widths, fixed_width, proposal, dp, slots);
   CUDA_CHECK(cudaGetLastError());
 }
 
 void set_verify_inputs_from_device(std::int32_t anchor, int position, int width, const std::int32_t* drafts,
                                    std::int64_t* tokens, std::int64_t* pos, VerifyProposal* proposal,
-                                   cudaStream_t stream) {
+                                   cudaStream_t stream, int slots) {
   set_verify_inputs_from_device_kernel<<<1, 32, 0, stream>>>(
       anchor, position, width, drafts, reinterpret_cast<long long*>(tokens), reinterpret_cast<long long*>(pos),
-      proposal);
+      proposal, slots);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -432,8 +441,19 @@ void width_select(const std::int32_t* m, const Widths& widths, cudaGraphConditio
 }
 
 void verify_publish(const std::int32_t* m, const std::int32_t* accepted, const std::int32_t* next,
-                    const std::int64_t* token, VerifyRecord* rec, cudaStream_t stream) {
-  verify_publish_kernel<<<1, 32, 0, stream>>>(m, accepted, next, reinterpret_cast<const long long*>(token), rec);
+                    const std::int64_t* token, VerifyRecord* rec, cudaStream_t stream, int slots) {
+  verify_publish_kernel<<<1, 32, 0, stream>>>(m, accepted, next, reinterpret_cast<const long long*>(token), rec, slots);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void verify_greedy_accept(const std::int32_t* target, const std::int32_t* drafts, int eligible,
+                          kernels::draft::AcceptResult* out, cudaStream_t stream) {
+  if (eligible <= kernels::draft::GAMMA) {
+    kernels::draft::greedy_accept(target, drafts, eligible, out, stream);
+    return;
+  }
+  if (eligible >= kMaxDecodeWidth) throw std::invalid_argument("verify_greedy_accept: too many drafts");
+  verify_greedy_accept_kernel<<<1, 1, 0, stream>>>(target, drafts, eligible, out);
   CUDA_CHECK(cudaGetLastError());
 }
 

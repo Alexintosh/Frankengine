@@ -228,6 +228,19 @@ bool test_router(Rng& rng, int M, bool wf32, bool ties = false) {
   }
   const auto gi = idx.download();
   const auto gw = wts.download();
+  if (M > 8) {
+    DeviceArray<int> split_idx(M * 8);
+    DeviceArray<float> split_wts(M * 8);
+    const ScopedEnv mma("INGINE_ROUTER_MMA", wf32 ? "0" : "1");
+    for (int first = 0; first < M; first += 8)
+      dense::router(dx.get() + first * H, std::min(8, M - first),
+                    wf32 ? static_cast<const void*>(dwf.get()) : static_cast<const void*>(dwb.get()),
+                    wf32, db.get(), split_idx.get() + first * 8, split_wts.get() + first * 8, false, g_stream);
+    sync();
+    INGINE_CHECK(gi == split_idx.download());
+    const auto reference = split_wts.download();
+    INGINE_CHECK(std::memcmp(gw.data(), reference.data(), gw.size() * sizeof(float)) == 0);
+  }
   bool parity = true;
   if (compare_mma) {
     DeviceArray<int> scalar_idx(gi.size());
@@ -579,6 +592,43 @@ template <class T>
 bool same_bits(const DeviceArray<T>& ref, const DeviceArray<T>& got) {
   const auto a = ref.download(), b = got.download();
   return std::memcmp(a.data(), b.data(), a.size() * sizeof(T)) == 0;
+}
+
+// Keep all three input planes distinct. The upper tile starts within each
+// [M,H] plane, so treating it as a compact [3,8,H] tensor gives wrong dots.
+bool test_wide_proj(Rng& rng, int M, bool fp8) {
+  constexpr int Rows = 51;
+  const auto weights = make_weights(rng, Rows, H, fp8, 0.02);
+  const auto inputs = to_bf16(randn(rng, size_t(3) * M * H, 0.5));
+  DeviceArray<__nv_bfloat16> x(inputs);
+  DeviceArray<int> seg(std::vector<int>{0, 11, 2, 11, 31, 0, 31, Rows, 1});
+  DeviceArray<float> wide(M * Rows), ref(M * Rows);
+  dense::proj(x.get(), M, weights.matrix(), seg.get(), 3, wide.get(), true, g_stream);
+  for (int first = 0; first < M; first += 8) {
+    const int n = std::min(8, M - first);
+    std::vector<__nv_bfloat16> tile(3 * n * H);
+    for (int i = 0; i < 3; ++i)
+      std::copy_n(inputs.data() + (i * M + first) * H, n * H, tile.data() + i * n * H);
+    DeviceArray<__nv_bfloat16> compact(tile);
+    dense::proj(compact.get(), n, weights.matrix(), seg.get(), 3, ref.get() + first * Rows, false, g_stream);
+    sync();
+  }
+  return same_bits(ref, wide);
+}
+
+bool test_wide_conv(Rng& rng, int M) {
+  DeviceArray<float> x(randn(rng, M * H, 0.75)), taps(randn(rng, 4 * H, 0.25));
+  const auto initial = randn_bf16(rng, 3 * H, 0.5);
+  DeviceArray<float> state(initial), reference_state(initial);
+  DeviceArray<float> out(M * H), hist(M * H), ref(M * H), reference_hist(M * H);
+  dense::conv_residual_epilogue(x.get(), nullptr, M, dense::ConvKind::Attention, taps.get(),
+                                state.get(), out.get(), hist.get(), true, g_stream);
+  for (int first = 0; first < M; first += 8)
+    dense::conv_residual_epilogue(x.get() + first * H, nullptr, std::min(8, M - first), dense::ConvKind::Attention,
+                                  taps.get(), reference_state.get(), ref.get() + first * H,
+                                  reference_hist.get() + first * H, false, g_stream);
+  sync();
+  return same_bits(ref, out) && same_bits(reference_hist, hist) && same_bits(reference_state, state);
 }
 
 bool test_mlp_prologue(Rng& rng, int M, int NS, int ablation, bool ties, bool pdl) {
@@ -936,6 +986,17 @@ int main() {
     for (int M : {2, 4, 8})
       for (bool shared : {false, true}) ok &= test_gates_mma(rng, G, M, shared);
   ok &= test_gates_mma(rng, 3, 3, true);  // partial final input staging group
+  for (int m : {12, 16}) {
+    ok &= test_wide_proj(rng, m, false);
+    ok &= test_wide_proj(rng, m, true);
+    ok &= test_wide_conv(rng, m);
+    ok &= test_proj_conv(rng, m, m == 16);
+    ok &= test_router(rng, m, false, true);
+    ok &= test_router(rng, m, true, true);
+    ok &= test_gates(rng, 3, m, m == 12, m == 16);
+    ok &= test_mix(rng, m, cases[3]);
+    ok &= test_embed(rng, m);
+  }
   ok &= test_mlp_prologues();
   ok &= test_bit_lock();
   INGINE_TEST_CUDA(cudaStreamDestroy(g_stream));

@@ -121,7 +121,7 @@ void copy_state_prefix(const State& src, State& dst, int len, cudaStream_t strea
 }
 
 Buffers make_buffers(int m, const TpLayout& tp, bool full_logits, bool mixed, bool cert_head, bool uses_ref_coda) {
-  if (m < 1 || m > 8) throw std::invalid_argument("call width must be in 1..8");
+  if (m < 1 || m > kMaxDecodeWidth) throw std::invalid_argument("call width must be in 1..16");
   Buffers b;
   b.m = m;
   auto& s = b.storage;

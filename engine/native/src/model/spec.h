@@ -17,6 +17,7 @@
 #include "kernels/head/head.h"
 #include "model/drafter.h"
 #include "model/model_kernels.h"
+#include "model/prompt_lookup.h"
 #include "model/runtime.h"
 
 #include "ingine/generator.h"
@@ -25,6 +26,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <span>
 #include <vector>
 
@@ -40,7 +42,7 @@ class SpecLoop {
  public:
   // The runtime and drafter must outlive the loop and share a CUDA stream. Pass no drafter on the TP worker.
   SpecLoop(Runtime& rt, Drafter* drafter, DFlash2* dflash2 = nullptr,
-           DFlash2Head* dflash2_head = nullptr);
+           DFlash2Head* dflash2_head = nullptr, int dflash2_block = 8);
   ~SpecLoop();
   SpecLoop(const SpecLoop&) = delete;
   SpecLoop& operator=(const SpecLoop&) = delete;
@@ -50,8 +52,8 @@ class SpecLoop {
   // Emits tokens through on_tokens (several per round; stops after a token in stop_ids, after
   // max_new_tokens tokens, or when on_tokens returns false). Appends every processed token to
   // tokens_in_state and sets stats.generated_tokens, spec_rounds and spec_accepted. Sampled acceptance draws
-  // from `rng` (and seeds the drafter's Gumbel noise from it). The caller reserves BLOCK positions of
-  // max_ctx for the verify calls (engine.generate: prompt + max_new_tokens + 8 <= max_ctx).
+  // from `rng` (and seeds the drafter's Gumbel noise from it). The caller reserves max_verify_width positions
+  // in max_ctx for verify calls.
   void generate(std::int32_t token, int max_new_tokens, const Sampling& sampling, kernels::head::SamplerRng& rng,
                 std::span<const std::int32_t> stop_ids,
                 const std::function<bool(std::span<const std::int32_t>)>& on_tokens, GenerateStats& stats,
@@ -78,6 +80,8 @@ class SpecLoop {
   Drafter* drafter_;
   DFlash2* dflash2_;
   DFlash2Head* dflash2_head_;
+  int neural_block_;
+  std::unique_ptr<PromptLookupIndex> prompt_lookup_;
   DpWidthPolicy dflash2_dp_{};
   bool host_verify_, dflash2_device_;
   DeviceBuffer proposal_, host_accept_;

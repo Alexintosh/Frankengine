@@ -1,4 +1,4 @@
-// Attention core of one Inkling-2-Mini layer visit for M = 1..8 consecutive decode tokens, with clustered or two-pass reduction.
+// Attention core of one Inkling-2-Mini layer visit for M = 1..16 consecutive decode tokens, with clustered or two-pass reduction.
 // Contract: native/KERNELS.md, area `attn`.
 //
 // Design
@@ -104,7 +104,7 @@ namespace ingine::kernels::attn {
 namespace {
 
 constexpr int D = model::HEAD_DIM, DREL = model::D_REL, EXT = 1024, WIN = 1024, GQA = 3;
-constexpr int MAXM = 8;
+constexpr int MAXM = 8, WIDE_MAXM = 16;
 constexpr int U = 2;  // key pairs per warp per register buffer
 constexpr int MAXWARPS = 8;
 constexpr float CLIP_QK = 22.627416997969522f, CLIP_REL = 8.f;
@@ -136,8 +136,9 @@ struct Smem {
     static constexpr int X = ST + 3 * 2 * D;             // k/v projections [M][2][D]
     static constexpr int W = X + M * 2 * D;              // conv weights [2][D][4] (sliding) | [2][4][D] (full)
     static constexpr int DYN = W + 2 * D * 4;            // dynamic taps [M][2][4]
-    static constexpr int NKF = DYN + M * 2 * 4;          // conv outputs [2][M][D]
-    static constexpr int STAGE_END = NKF + 2 * M * D;
+    // Wide rounds reuse the staged Q region after all Q reads finish.
+    static constexpr int NKF = M > MAXM ? Q : DYN + M * 2 * 4;          // conv outputs [2][M][D]
+    static constexpr int STAGE_END = M > MAXM ? DYN + M * 2 * 4 : NKF + 2 * M * D;
     // block merge, aliases the staged inputs
     static constexpr int RED_O = 0;                      // [warps][3][D]
     static constexpr int RED_ML = RED_O + MAXWARPS * GQA * D;
@@ -148,17 +149,20 @@ struct Smem {
     // BF16 caches: double-buffered 16-bit stages [2][KT][2][D], K rows bf16, V rows converted to fp16
     // in place. E4M3 caches (full layers): two raw tiles [2][K: KT][D] + [V: KT][D] bytes (K chunks
     // swizzled; K is read straight from them), V widened to fp16 in the staging region.
-    static constexpr int KT = F8 ? 64 : 32;              // keys per tile
-    static constexpr int KVS = (UNION_END + 3) & ~3;     // 32 KB either way
+    static constexpr int KT = F8 && M <= MAXM ? 64 : 32;              // keys per tile
+    // Wide rounds start loading cached tiles after staging dies. The raw FP8
+    // tiles begin beyond the shared widened-V and new-K rows.
+    static constexpr int KVS = M > MAXM ? (F8 ? 3 * 16 * D / 2 : 0) : (UNION_END + 3) & ~3;     // 32 KB either way
     static constexpr int KPS = KVS + (M > 1 ? 2 * KT * 2 * D * (F8 ? 1 : 2) / 4 : 0);  // kpos (int) [2][KT]
+    static constexpr int NEAR = M > MAXM ? WIDE_MAXM : MAXM;
     static constexpr int SRP = KPS + (M > 1 && !F8 ? 2 * KT : 0);      // rel_proj window [2][DREL][KT + MAXM]
-    static constexpr int TILE_END = SRP + (M > 1 && !F8 ? 2 * DREL * (KT + MAXM) : 0);
+    static constexpr int TILE_END = SRP + (M > 1 && !F8 ? 2 * DREL * (KT + NEAR) : 0);
     // dedicated regions
-    static constexpr int GATE = (TILE_END + 3) & ~3;     // this block's output gates [ROWS][OD]
+    static constexpr int GATE = ((M > MAXM && UNION_END > TILE_END ? UNION_END : TILE_END) + 3) & ~3;     // this block's output gates [ROWS][OD]
     static constexpr int SINK = GATE + ROWS * OD;        // [ROWS]
     static constexpr int NKV = (SINK + (CS == NO_CLUSTER ? 0 : ROWS) + 3) & ~3;   // new k/v bf16 [2][M][D] (as floats: M * D)
-    static constexpr int RELP0 = NKV + M * D;            // rel_proj[:, 0..7] [16][8]
-    static constexpr int NST = RELP0 + DREL * 8;         // advanced conv state [3][2][D]
+    static constexpr int RELP0 = NKV + M * D;            // rel_proj[:, 0..NEAR-1]
+    static constexpr int NST = RELP0 + DREL * NEAR;         // advanced conv state [3][2][D]
     // M > 1 tensor-core path: query rows r = 3 token + head, padded to NRP (multiple of 8)
     static constexpr int NRP = M > 1 ? (ROWS + 7) / 8 * 8 : 0;
     static constexpr int QB = NST + 3 * 2 * D;           // q bf16 [NRP][D] (swizzled; as floats NRP D / 2)
@@ -170,7 +174,7 @@ struct Smem {
     static constexpr int Q4_PACKED = END * 4;
     static constexpr int Q4_SCALE = Q4_PACKED + 2 * M * q4_g64::head_bytes;
     static constexpr size_t BYTES = Q4 ? Q4_SCALE + 2 * M * q4_g64::groups * sizeof(__half) : size_t(END) * 4;
-    static_assert(CS != 8 || BYTES <= 101376, "attention must fit in GB10 shared memory");
+    static_assert(CS == 16 || BYTES <= 101376, "attention must fit in GB10 shared memory");
 };
 
 __device__ __forceinline__ uint32_t smem_u32(const void* p) { return unsigned(__cvta_generic_to_shared(p)); }
@@ -499,8 +503,22 @@ Kernel select(int M, int device) {
         case 5: return configured_kernel<CS, 5, FULL, F8, HKV, Q4, KV12>(device);
         case 6: return configured_kernel<CS, 6, FULL, F8, HKV, Q4, KV12>(device);
         case 7: return configured_kernel<CS, 7, FULL, F8, HKV, Q4, KV12>(device);
-        default: return configured_kernel<CS, 8, FULL, F8, HKV, Q4, KV12>(device);
+        case 8: return configured_kernel<CS, 8, FULL, F8, HKV, Q4, KV12>(device);
+        default: break;
     }
+    if constexpr (CS != 16) {
+        switch (M) {
+            case 9: return configured_kernel<CS, 9, FULL, F8, HKV, Q4, KV12>(device);
+            case 10: return configured_kernel<CS, 10, FULL, F8, HKV, Q4, KV12>(device);
+            case 11: return configured_kernel<CS, 11, FULL, F8, HKV, Q4, KV12>(device);
+            case 12: return configured_kernel<CS, 12, FULL, F8, HKV, Q4, KV12>(device);
+            case 13: return configured_kernel<CS, 13, FULL, F8, HKV, Q4, KV12>(device);
+            case 14: return configured_kernel<CS, 14, FULL, F8, HKV, Q4, KV12>(device);
+            case 15: return configured_kernel<CS, 15, FULL, F8, HKV, Q4, KV12>(device);
+            case 16: return configured_kernel<CS, 16, FULL, F8, HKV, Q4, KV12>(device);
+        }
+    }
+    throw std::invalid_argument("attention width exceeds the selected cluster specialization");
 }
 
 template <bool FULL, bool F8 = false, int HKV = 8, bool Q4 = false, bool KV12 = false>
@@ -571,15 +589,15 @@ std::size_t workspace_bytes_batched(int max_m, int max_batch, int hkv) {
 
 std::size_t workspace_bytes(int max_m, int hkv) {
     require(hkv == 8 || hkv == 4, "hkv must be 8 or 4");
-    require(max_m >= 1 && max_m <= MAXM, "max_m must be in 1..8");
+    require(max_m >= 1 && max_m <= WIDE_MAXM, "max_m must be in 1..16");
     return split_kv::bytes(max_m, split_kv::max_splits, hkv);
 }
 
 int max_active_clusters(int M, int window) {
-    require(M >= 1 && M <= MAXM, "M must be in 1..8");
+    require(M >= 1 && M <= WIDE_MAXM, "M must be in 1..16");
     int device;
     CUDA_CHECK(cudaGetDevice(&device));
-    const int cs = attn_cluster_size(device);
+    const int cs = M > MAXM ? 8 : attn_cluster_size(device);
     const Kernel k = window == 0 ? select<true>(M, cs, device) : select<false>(M, cs, device);
     cudaLaunchAttribute attrs[2];
     cudaLaunchConfig_t cfg = launch_config(k, nullptr, attrs);
@@ -594,7 +612,7 @@ void attn_decode(const DecodeArgs& a, cudaStream_t stream) {
     require(a.window == 0 || a.window == WIN, "window must be 0 (full layer) or 1024 (sliding layer)");
     const bool full = a.window == 0;
     const int M = a.M;
-    require(M >= 1 && M <= MAXM, "M must be in 1..8");
+    require(M >= 1 && M <= WIDE_MAXM, "M must be in 1..16");
     require(a.proj && a.q_scale && a.r_scale && a.rel_proj && a.k_conv && a.v_conv && a.conv_k_state &&
                 a.conv_v_state && a.k_cache && a.v_cache && a.pos && a.workspace && a.out,
             "null argument");
@@ -607,7 +625,7 @@ void attn_decode(const DecodeArgs& a, cudaStream_t stream) {
     }
     int device;
     CUDA_CHECK(cudaGetDevice(&device));
-    const int cs = attn_cluster_size(device);
+    const int cs = M > MAXM ? 8 : attn_cluster_size(device);
     require(a.hkv == 8 || a.hkv == 4, "hkv must be 8 or 4");
     const int splits = full ? full_splits(device, a.hkv, cs) : 0;
     const int cluster = splits ? NO_CLUSTER : cs;

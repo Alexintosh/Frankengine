@@ -3,7 +3,7 @@
 // ids, positions and routing from device memory, and is CUDA-graph capturable. pdl = programmatic dependent
 // launch: the kernel prefetches weights/constants, then waits for its predecessor before reading activations or
 // state.
-// M (tokens per call) is 1..8 (mix and embed: any M >= 1, one CTA per row). Shapes are row-major (Python
+// M (tokens per call) is 1..16 (fused mix_router: 2..8; mix and embed: any M >= 1, one CTA per row). Shapes are row-major (Python
 // order). Invalid arguments throw std::invalid_argument.
 #pragma once
 

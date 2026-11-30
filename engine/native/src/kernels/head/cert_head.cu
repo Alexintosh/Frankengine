@@ -76,11 +76,11 @@ __global__ void row_bounds(const __nv_bfloat16* exact, Nvfp4Matrix proxy, float*
 }
 
 struct State {
-  unsigned long long best[8];
-  float norms[8], cutoff[8];
-  unsigned suspects[8];
+  unsigned long long best[16];
+  float norms[16], cutoff[16];
+  unsigned suspects[16];
   unsigned seed_count, tile_count, fallback;
-  int seed_tiles[8];
+  int seed_tiles[16];
 };
 
 struct Workspace {
@@ -235,7 +235,7 @@ void cert_head(const __nv_bfloat16* x, int M, dense::Matrix exact, CertifiedHead
                void* workspace, int32_t* ids, cudaStream_t stream, unsigned* counts, unsigned suspect_limit) {
   const int rows = exact.rows;
   const auto proxy = cert.proxy;
-  if (!x || M < 1 || M > 8 || !exact.w || exact.scale || rows < 1 || proxy.rows != rows ||
+  if (!x || M < 1 || M > 16 || !exact.w || exact.scale || rows < 1 || proxy.rows != rows ||
       proxy.v_begin != 0 || !proxy.codes || !proxy.scales || !cert.bounds || !dots || !workspace || !ids)
     throw std::invalid_argument("invalid certified head arguments");
   const Workspace w = carve_workspace(workspace, rows, M);

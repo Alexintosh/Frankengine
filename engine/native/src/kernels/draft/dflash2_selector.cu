@@ -8,7 +8,6 @@
 namespace ingine::kernels::draft {
 namespace {
 
-constexpr int kSlots = GAMMA;
 constexpr int kCandidates = DFLASH2_SUPPORT;
 constexpr int kRank = 256;
 
@@ -95,14 +94,15 @@ __device__ int pick(const std::int32_t* ids, const float* scores, int edge, floa
   return picked;
 }
 
+template <int FixedSlots>
 __global__ void walk(const std::int32_t* ids, const float* lattice, std::int32_t* tokens, float* confidence,
                      bool cumulative, const float* temperature, const std::uint64_t* seed,
-                     DFlash2Support support) {
+                     DFlash2Support support, int slots) {
   const float temp = temperature ? *temperature : 0.f;
   const std::uint64_t rng = temp > 0.f ? *seed : 0;
   float product = 1.f;
   int previous = 0;
-  for (int edge = 0; edge < kSlots; ++edge) {
+  for (int edge = 0; edge < (FixedSlots ? FixedSlots : slots); ++edge) {
     const auto* row = ids + edge * kCandidates;
     const float* scores = lattice + (edge * kCandidates + previous) * kCandidates;
     float conf;
@@ -115,11 +115,12 @@ __global__ void walk(const std::int32_t* ids, const float* lattice, std::int32_t
   }
 }
 
+template <int FixedSlots>
 __global__ void fused_walk(const std::int32_t* ids, const float* unary,
                            const __nv_bfloat16* projected, const __nv_bfloat16* predecessors,
                            const __nv_bfloat16* successors, const std::int32_t* anchor,
                            std::int32_t* tokens, float* confidence, bool cumulative,
-                           const float* temperature, const std::uint64_t* seed, DFlash2Support support, float edge_scale) {
+                           const float* temperature, const std::uint64_t* seed, DFlash2Support support, float edge_scale, int slots) {
   __shared__ float scores[kCandidates];
   __shared__ int predecessor;
   const int next = threadIdx.x / 32;
@@ -129,7 +130,7 @@ __global__ void fused_walk(const std::int32_t* ids, const float* unary,
   float product = 1.f;
   if (threadIdx.x == 0) predecessor = *anchor;
   __syncthreads();
-  for (int edge = 0; edge < kSlots; ++edge) {
+  for (int edge = 0; edge < (FixedSlots ? FixedSlots : slots); ++edge) {
     const auto* row = ids + edge * kCandidates;
     const float score = score_edge(unary[edge * kCandidates + next], projected + edge * kRank,
                                    predecessors + predecessor * kRank, successors + row[next] * kRank, lane, edge_scale);
@@ -262,9 +263,9 @@ __global__ void normalize_residual(const float* p, int vocab, int eligible, cons
 void dflash2_greedy_selector(const std::int32_t* ids, const float* unary,
                             const __nv_bfloat16* projected, const __nv_bfloat16* predecessors,
                             const __nv_bfloat16* successors, const std::int32_t* anchor,
-                            float* lattice, std::int32_t* tokens, cudaStream_t stream, float* confidence) {
+                            float* lattice, std::int32_t* tokens, cudaStream_t stream, float* confidence, int slots) {
   dflash2_lattice_selector(ids, unary, projected, predecessors, successors, anchor, lattice, tokens,
-                           confidence, false, nullptr, nullptr, {}, stream);
+                           confidence, false, nullptr, nullptr, {}, stream, 1.f, slots);
 }
 
 void dflash2_fused_selector(const std::int32_t* ids, const float* unary,
@@ -272,9 +273,11 @@ void dflash2_fused_selector(const std::int32_t* ids, const float* unary,
                            const __nv_bfloat16* successors, const std::int32_t* anchor,
                            std::int32_t* tokens, float* confidence, bool cumulative,
                            const float* temperature, const std::uint64_t* seed,
-                           DFlash2Support support, cudaStream_t stream, float edge_scale) {
-  fused_walk<<<1, kCandidates * 32, 0, stream>>>(ids, unary, projected, predecessors, successors, anchor,
-                                                tokens, confidence, cumulative, temperature, seed, support, edge_scale);
+                           DFlash2Support support, cudaStream_t stream, float edge_scale, int slots) {
+  if (slots < 1 || slots > DFLASH2_MAX_SLOTS) throw std::invalid_argument("invalid DFlash2 selector slots");
+  auto kernel = slots == GAMMA ? fused_walk<GAMMA> : fused_walk<0>;
+  kernel<<<1, kCandidates * 32, 0, stream>>>(ids, unary, projected, predecessors, successors, anchor,
+                                                tokens, confidence, cumulative, temperature, seed, support, edge_scale, slots);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -283,19 +286,21 @@ void dflash2_lattice_selector(const std::int32_t* ids, const float* unary,
                              const __nv_bfloat16* successors, const std::int32_t* anchor,
                              float* lattice, std::int32_t* tokens, float* confidence, bool cumulative,
                              const float* temperature, const std::uint64_t* seed,
-                             DFlash2Support support, cudaStream_t stream, float edge_scale) {
-  score_edges<<<dim3(kSlots, kCandidates, kCandidates), 32, 0, stream>>>(
+                             DFlash2Support support, cudaStream_t stream, float edge_scale, int slots) {
+  if (slots < 1 || slots > DFLASH2_MAX_SLOTS) throw std::invalid_argument("invalid DFlash2 selector slots");
+  score_edges<<<dim3(slots, kCandidates, kCandidates), 32, 0, stream>>>(
       ids, unary, projected, predecessors, successors, anchor, lattice, edge_scale);
-  walk<<<1, 1, 0, stream>>>(ids, lattice, tokens, confidence, cumulative, temperature, seed, support);
+  auto kernel = slots == GAMMA ? walk<GAMMA> : walk<0>;
+  kernel<<<1, 1, 0, stream>>>(ids, lattice, tokens, confidence, cumulative, temperature, seed, support, slots);
   CUDA_CHECK(cudaGetLastError());
 }
 
 void dflash2_audit(const float* confidence, const std::int32_t* ids, int eligible, int vocab,
                    const std::int32_t* target, const float* p, const float* q,
-                   const std::int32_t* picked, DFlash2Audit* out, cudaStream_t stream) {
-  if (eligible < 0 || eligible > kSlots || vocab < 1)
+                   const std::int32_t* picked, DFlash2Audit* out, cudaStream_t stream, int slots) {
+  if (slots < 1 || slots > DFLASH2_MAX_SLOTS || eligible < 0 || eligible > slots || vocab < 1)
     throw std::invalid_argument("dflash2_audit: invalid verify shape");
-  gather_audit<<<1, kSlots * 32, 0, stream>>>(confidence, ids, eligible, vocab, target, p, q, picked, out);
+  gather_audit<<<1, slots * 32, 0, stream>>>(confidence, ids, eligible, vocab, target, p, q, picked, out);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -305,7 +310,7 @@ void dflash2_exact_accept(const float* p, int vocab, const std::int32_t* drafts,
                          const std::int32_t* support_ids, const float* support_probs,
                          const std::int32_t* picked, const float* uniforms, float* ws,
                          float* residual, AcceptResult* out, cudaStream_t stream) {
-  if (eligible < 0 || eligible > kSlots || vocab < 1)
+  if (eligible < 0 || eligible > DFLASH2_MAX_SLOTS || vocab < 1)
     throw std::invalid_argument("dflash2_exact_accept: invalid verify shape");
   const int blocks = residual_blocks(vocab);
   sparse_residual<<<blocks, kResidualThreads, 0, stream>>>(

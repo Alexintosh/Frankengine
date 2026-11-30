@@ -15,6 +15,7 @@
 
 #include <math_constants.h>
 #include <mma.h>
+#include <nlohmann/json.hpp>
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -37,12 +38,43 @@ constexpr int H = 2304, I = 6912, Q = 4096, KV = 1024, W = 2048;
 constexpr int D = 128, QHeads = Q / D, KVHeads = KV / D;
 constexpr int Group = 16, Groups = H / Group, Coefficients = 4 * Groups;
 constexpr int CommitBatch = 128, Threads = 128, LayerCount = 5;
-constexpr int Block = DFlash2::block, Proposals = Block - 1;
-static_assert(Block == 8 && Coefficients == 576 && Coefficients % 16 == 0 && (KV / 2) % 16 == 0);
+constexpr int DefaultBlock = DFlash2::block, WideBlock = 16;
+static_assert(DefaultBlock == 8 && Coefficients == 576 && Coefficients % 16 == 0 && (KV / 2) % 16 == 0);
 constexpr int Rank = 256, Vocabulary = 201024, AttentionTile = 128;
 
-__host__ __device__ constexpr bool short_attention(int position) {
-  return position + Block <= AttentionTile;
+__host__ __device__ constexpr bool short_attention(int position, int width = DefaultBlock) {
+  return position + width <= AttentionTile;
+}
+
+int checkpoint_block_size(const std::filesystem::path& path, const SafetensorsModel& model) {
+  const auto config = (std::filesystem::is_directory(path) ? path : path.parent_path()) / "config.json";
+  int width = 0;
+  auto set_width = [&](int value) {
+    if (value != DefaultBlock && value != WideBlock)
+      throw std::invalid_argument("DFlash2 block_size must be 8 or 16");
+    if (width && width != value)
+      throw std::invalid_argument("DFlash2 checkpoint has conflicting block_size values");
+    width = value;
+  };
+  if (std::ifstream in(config); in) {
+    const auto json = nlohmann::json::parse(in);
+    if (auto value = json.find("block_size"); value != json.end()) {
+      if (!value->is_number_integer() || (*value != DefaultBlock && *value != WideBlock))
+        throw std::invalid_argument("DFlash2 block_size must be the integer 8 or 16");
+      set_width(value->get<int>());
+    }
+  }
+  for (const auto& file : model.files()) {
+    const auto value = file->metadata().find("block_size");
+    if (value == file->metadata().end()) continue;
+    int parsed = 0;
+    const auto* end = value->second.data() + value->second.size();
+    const auto result = std::from_chars(value->second.data(), end, parsed);
+    if (result.ec != std::errc{} || result.ptr != end)
+      throw std::invalid_argument("DFlash2 block_size metadata must be an integer");
+    set_width(parsed);
+  }
+  return width ? width : DefaultBlock;
 }
 
 bool enabled_by_default(const char* name) {
@@ -271,15 +303,15 @@ __global__ void store_commit(const Bf* keys, const Bf* values, CommitRing ring, 
 template<bool Fast>
 __global__ void store_commit_all_fast(const Bf* kv, const __grid_constant__ CommitRings rings,
                                       int heads, int start,
-                                      const int* device_start, const int* accepted, Bf* undo) {
+                                      const int* device_start, const int* accepted, Bf* undo, int block) {
   const int row = blockIdx.x / heads, head = blockIdx.x % heads, layer = blockIdx.y;
   if (accepted && row > *accepted) return;
   const int pos = (device_start ? *device_start : start) + row;
   const int width = heads * D;
   const Bf* key = kv + (row * LayerCount + layer) * 2 * width + head * D;
-  Bf* old_keys = undo ? undo + layer * 2 * Block * width : nullptr;
+  Bf* old_keys = undo ? undo + layer * 2 * block * width : nullptr;
   store_commit_head<Fast>(key, key + width, rings.layer[layer], (pos % W * heads + head) * D, pos,
-                          old_keys, old_keys ? old_keys + Block * width : nullptr, row * width + head * D);
+                          old_keys, old_keys ? old_keys + block * width : nullptr, row * width + head * D);
 }
 
 __global__ void undo_commit(Bf* keys, Bf* values, const Bf* undo_keys, const Bf* undo_values,
@@ -489,9 +521,9 @@ __device__ __forceinline__ unsigned swiglu_pair(unsigned gate, unsigned up) {
 constexpr int SwigluThreads = 64;
 
 template <bool Fused>
-__global__ void swiglu_fast(const Bf* gate, const Bf* up, int width, Bf* out) {
+__global__ void swiglu_fast(const Bf* gate, const Bf* up, int width, Bf* out, int block) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= Block * width) return;
+  if (i >= block * width) return;
   const int j = Fused ? i + i / width * width : i;
   const uint4 g = reinterpret_cast<const uint4*>(gate)[j];
   const uint4 u = reinterpret_cast<const uint4*>(up)[j];
@@ -529,13 +561,13 @@ __global__ void sum_f32_pair_to_bf16(const float* a, const float* b, Bf* out_a, 
 
 // One CTA per query. Warp-cooperative dot products followed by a stable
 // softmax and a channel-parallel value reduction.
-template <int LocalQHeads, int LocalKVHeads>
+template <int LocalQHeads, int LocalKVHeads, int Block = DefaultBlock>
 __global__ void attend(const Bf* query, const Bf* ring_k, const Bf* ring_v,
                        const Bf* block_k, const Bf* block_v, int position, Bf* out,
                        const int* device_position = nullptr, bool only_short = false) {
   constexpr int LocalKV = LocalKVHeads * D;
   if (device_position) position = *device_position;
-  if (only_short && !short_attention(position)) return;
+  if (only_short && !short_attention(position, Block)) return;
   __shared__ float scores[W + Block];
   __shared__ float reductions[Threads];
   const int tid = threadIdx.x;
@@ -588,15 +620,15 @@ __global__ void attend(const Bf* query, const Bf* ring_k, const Bf* ring_v,
 
 // Split long windows across CTAs. Each warp streams one subset of rows
 // and accumulates a local online softmax in registers.
-constexpr int MaxSplits = (W + Block + AttentionTile - 1) / AttentionTile;
+constexpr int MaxSplits = (W + WideBlock + AttentionTile - 1) / AttentionTile;
 
-template <int LocalQHeads, int LocalKVHeads>
+template <int LocalQHeads, int LocalKVHeads, int Block = DefaultBlock>
 __global__ void attend_split(const Bf* query, const Bf* ring_k, const Bf* ring_v,
                              const Bf* block_k, const Bf* block_v, int position,
                              float* partial, const int* device_position = nullptr) {
   constexpr int LocalKV = LocalKVHeads * D;
   if (device_position) position = *device_position;
-  if (short_attention(position) || int(blockIdx.y) * AttentionTile >= min(position, W - 1) + Block)
+  if (short_attention(position, Block) || int(blockIdx.y) * AttentionTile >= min(position, W - 1) + Block)
     return;
   constexpr int Warps = Threads / 32;
   __shared__ float numerators[Warps][D];
@@ -660,8 +692,8 @@ __global__ void attend_split(const Bf* query, const Bf* ring_k, const Bf* ring_v
 }
 
 // Reuse each 128-bit K/V load across all 32 queries in one KV group.
-constexpr int GqaTile = 32, QPerKV = QHeads / KVHeads, GqaRows = Block * QPerKV;
-constexpr int GqaSplits = (W + Block + GqaTile - 1) / GqaTile;
+constexpr int GqaTile = 32, QPerKV = QHeads / KVHeads, GqaRows = DefaultBlock * QPerKV;
+constexpr int GqaSplits = (W + WideBlock + GqaTile - 1) / GqaTile;
 constexpr int GqaShortRows = 16;
 
 template <int LocalKVHeads>
@@ -684,16 +716,16 @@ __device__ __forceinline__ void stage_gqa_short(const Bf* ring, const Bf* block,
 
 // Each CTA produces 16 queries from one KV group. The entire short window
 // fits in one CTA, so softmax needs neither global partials nor a merge.
-template <int LocalQHeads, int LocalKVHeads>
+template <int LocalQHeads, int LocalKVHeads, int Block = DefaultBlock>
 __global__ void gqa_attention_short(const Bf* query, const Bf* ring_k, const Bf* ring_v,
                                      const Bf* block_k, const Bf* block_v, int position, Bf* out,
                                      const int* device_position, bool only_short) {
   using namespace nvcuda::wmma;
   constexpr int Tile = 16, Rows = GqaShortRows, ProbStride = 2 * AttentionTile;
-  static_assert(LocalQHeads / LocalKVHeads == QPerKV && GqaRows % Rows == 0);
+  static_assert(LocalQHeads / LocalKVHeads == QPerKV && Block * QPerKV % Rows == 0);
   static_assert(AttentionTile == Warps * GqaTile && D == Warps * GqaTile);
   if (device_position) position = *device_position;
-  if (only_short && !short_attention(position)) return;
+  if (only_short && !short_attention(position, Block)) return;
 
   __shared__ __align__(32) Bf kv[AttentionTile * D];  // K during QK, V during PV
   __shared__ __align__(32) Bf q_or_probs[Rows][ProbStride];
@@ -807,7 +839,7 @@ __global__ void gqa_attention(const Bf* query, const Bf* ring_k, const Bf* ring_
   const int head = blockIdx.x;
   const int begin = max(0, position - W + 1);
   const int first = begin + blockIdx.y * GqaTile;
-  const int end = min(first + GqaTile, position + Block);
+  const int end = min(first + GqaTile, position + DefaultBlock);
   if (first >= end) return;
   for (int i = tid; i < GqaTile * D / 8; i += Threads) {
     const int row = i / (D / 8), col = i % (D / 8);
@@ -876,12 +908,12 @@ __global__ void gqa_attention(const Bf* query, const Bf* ring_k, const Bf* ring_
   }
 }
 
-template <int Slots, int TileSize>
+template <int Slots, int TileSize, int Block = DefaultBlock>
 __global__ void merge_attention(const float* partial, int splits, Bf* out,
                                 const int* device_position) {
   if (device_position) {
     const int position = *device_position;
-    if (short_attention(position)) return;
+    if (short_attention(position, Block)) return;
     splits = (min(position, W - 1) + Block + TileSize - 1) / TileSize;
   }
   partial += blockIdx.x * Slots * (D + 2);
@@ -1061,6 +1093,7 @@ struct DraftProfile {
 
 struct DFlash2::Impl {
   cudaStream_t s;
+  int Block = DefaultBlock, Proposals = DefaultBlock - 1;
   TpRuntime* tp = nullptr;
   int tp_size = 1;
   int tp_rank = 0;
@@ -1086,8 +1119,8 @@ struct DFlash2::Impl {
 
   std::size_t ring_bytes() const { return std::size_t(W) * kv_dim * sizeof(Bf); }
 
-  static int attention_splits(int position) {
-    if (short_attention(position)) return 0;
+  int attention_splits(int position) const {
+    if (short_attention(position, Block)) return 0;
     return (std::min(position, W - 1) + Block + AttentionTile - 1) / AttentionTile;
   }
   std::vector<DeviceBuffer> buffers;
@@ -1256,8 +1289,10 @@ struct DFlash2::Impl {
     fused_embed = fast_kernels && tp_size == 1 && dump_dir.empty() && enabled_by_default("INGINE_DFLASH2_FUSED_EMBED");
     if (dump_dir.empty())
       device_position = allocate<int>(1);
-    gqa = dflash2_gqa(tp_size);
     SafetensorsModel model(path);
+    Block = checkpoint_block_size(path, model);
+    Proposals = Block - 1;
+    gqa = Block == DefaultBlock && dflash2_gqa(tp_size);
     auto upload = [&](const std::string& name, std::vector<std::int64_t> shape, DeviceBuffer& buffer) {
       const auto tensor = model.at(name);
       if (tensor->dtype != "BF16" || tensor->shape != shape)
@@ -1527,9 +1562,14 @@ struct DFlash2::Impl {
       throw std::runtime_error("Could not write DFlash2 fixture");
   }
 
+  void fp8_block(const Bf* input, const kernels::dense::Matrix& w, Bf* out) {
+    for (int row = 0; row < Block; row += DefaultBlock)
+      kernels::dense::dflash2_fp8(input + row * w.cols, w, out + row * w.rows, s);
+  }
+
   void linear(const Bf* input, int n, const Linear& w, Bf* out) {
     if (w.fp8.w && n == Block) {
-      kernels::dense::dflash2_fp8(input, w.fp8, out, s);
+      fp8_block(input, w.fp8, out);
     } else if (w.bf16) {
       gemm.run(input, n, w.bf16, w.rows, w.cols, out, s);
     } else {
@@ -1549,7 +1589,8 @@ struct DFlash2::Impl {
 
   void linear_f32(const Bf* input, const Linear& w, float* out) {
     if (w.fp8.w) {
-      kernels::dense::dflash2_fp8_f32(input, w.fp8, out, s);
+      for (int row = 0; row < Block; row += DefaultBlock)
+        kernels::dense::dflash2_fp8_f32(input + row * w.cols, w.fp8, out + row * w.rows, s);
     } else if (w.packed.codes) {
       head::project_nvfp4(input, Block, w.cols, w.packed, out, s);
     } else {
@@ -1574,14 +1615,14 @@ struct DFlash2::Impl {
   }
 
   void project_and_store_commit(int rows, int start, const int* device_start, const int* accepted, Bf* old) {
-    kernels::dense::dflash2_fp8(ctx, all_commit_kv, all_commit_kv_out, s);
+    fp8_block(ctx, all_commit_kv, all_commit_kv_out);
     const dim3 grid(rows * kv_heads, LayerCount);
     if (fast_kernels)
       store_commit_all_fast<true><<<grid, Warp, 0, s>>>(all_commit_kv_out, commit_rings, kv_heads,
-                                                       start, device_start, accepted, old);
+                                                       start, device_start, accepted, old, Block);
     else
       store_commit_all_fast<false><<<grid, Threads, 0, s>>>(all_commit_kv_out, commit_rings, kv_heads,
-                                                          start, device_start, accepted, old);
+                                                          start, device_start, accepted, old, Block);
   }
 
   void commit(const Bf* taps, int n, int start, bool decode) {
@@ -1603,7 +1644,7 @@ struct DFlash2::Impl {
       const int pos = start + first;
       const int projected_rows = decode_fp8 ? Block : count;
       if (decode_fp8) {
-        kernels::dense::dflash2_fp8(n == Block ? taps : padded_taps, fc.fp8, ctx, s);
+        fp8_block(n == Block ? taps : padded_taps, fc.fp8, ctx);
       } else {
         gemm.run(taps + std::size_t(first) * 4 * H, count, fc.bf16, H, 4 * H, ctx, s);
       }
@@ -1635,7 +1676,7 @@ struct DFlash2::Impl {
 
   void record_commit(int rows) {
     if (fc.fp8.w)
-      kernels::dense::dflash2_fp8(commit_taps, fc.fp8, ctx, s);
+      fp8_block(commit_taps, fc.fp8, ctx);
     else
       gemm.run(commit_taps, rows, fc.bf16, H, 4 * H, ctx, s);
     hidden_norm_rows(ctx, hidden_norm, rows, ctx);
@@ -1750,7 +1791,7 @@ struct DFlash2::Impl {
     if (fast_kernels) {
       const int width = i_dim / VectorWidth;
       const int blocks = (Block * width + SwigluThreads - 1) / SwigluThreads;
-      swiglu_fast<Fused><<<blocks, SwigluThreads, 0, s>>>(gate_src, up_src, width, gate);
+      swiglu_fast<Fused><<<blocks, SwigluThreads, 0, s>>>(gate_src, up_src, width, gate, Block);
     } else {
       swiglu<Fused><<<Block * i_dim / Threads, Threads, 0, s>>>(gate_src, up_src, i_dim, gate);
     }
@@ -1758,6 +1799,26 @@ struct DFlash2::Impl {
 
   template <int LocalQHeads, int LocalKVHeads>
   void run_attention(const DraftLayer& l, int splits, const int* position, bool may_be_short) {
+    if (Block == WideBlock) {
+      if (!splits || may_be_short) {
+        if (fast_kernels) {
+          gqa_attention_short<LocalQHeads, LocalKVHeads, WideBlock>
+              <<<dim3(LocalKVHeads, WideBlock * QPerKV / GqaShortRows), Threads, 0, s>>>(
+              q, l.keys, l.values, block_key, value, length, attention, position, may_be_short);
+        } else {
+          attend<LocalQHeads, LocalKVHeads, WideBlock><<<WideBlock * LocalQHeads, Threads, 0, s>>>(
+              q, l.keys, l.values, block_key, value, length, attention, position, may_be_short);
+        }
+      }
+      if (splits) {
+        attend_split<LocalQHeads, LocalKVHeads, WideBlock>
+            <<<dim3(WideBlock * LocalQHeads, splits), Threads, 0, s>>>(
+            q, l.keys, l.values, block_key, value, length, attention_partial, position);
+        merge_attention<MaxSplits, AttentionTile, WideBlock><<<WideBlock * LocalQHeads, Threads, 0, s>>>(
+            attention_partial, splits, attention, position);
+      }
+      return;
+    }
     if (!splits || may_be_short) {
       if (fast_kernels) {
         gqa_attention_short<LocalQHeads, LocalKVHeads>
@@ -1897,10 +1958,10 @@ struct DFlash2::Impl {
     const auto* temp = proposal ? temperature : nullptr;
     if (fused_selector && dump_dir.empty()) {
       draft::dflash2_fused_selector(candidates, logits, projected, pred, succ, anchor, tokens,
-                                    confidence, cumulative, temp, seed, support, s, edge_scale);
+                                    confidence, cumulative, temp, seed, support, s, edge_scale, Proposals);
     } else {
       draft::dflash2_lattice_selector(candidates, logits, projected, pred, succ, anchor, lattice, tokens,
-                                      confidence, cumulative, temp, seed, support, s, edge_scale);
+                                      confidence, cumulative, temp, seed, support, s, edge_scale, Proposals);
     }
     return tokens;
   }
@@ -1932,17 +1993,15 @@ struct DFlash2::Impl {
 };
 
 namespace {
-constexpr int HeadCandidates = Proposals * 16;
-
 __global__ void pack_head_candidates(const float* values, const int* ids, int offset, head::Candidate* out) {
   const int i = threadIdx.x;
   out[i] = {values[i], ids[i] + offset};
 }
 
-__global__ void merge_head_candidates(const head::Candidate* gathered, int* ids, float* values) {
+__global__ void merge_head_candidates(const head::Candidate* gathered, int* ids, float* values, int proposals) {
   const int row = threadIdx.x;
   const auto* first = gathered + row * 16;
-  const auto* second = first + HeadCandidates;
+  const auto* second = first + proposals * 16;
   int a = 0, b = 0;
   for (int i = 0; i < 16; ++i) {
     const auto x = first[a], y = second[b];
@@ -1959,14 +2018,15 @@ struct DFlash2Head::Impl {
   kernels::draft::DFlash2DraftHead draft_head;
   cudaStream_t stream;
   bool fused, small;
+  const int Proposals, HeadCandidates;
   DeviceBuffer hidden{Proposals * H * sizeof(Bf)};
   DeviceBuffer logits, pool_values, pool_ids;
   DeviceBuffer top_values{HeadCandidates * sizeof(float)}, top_ids{HeadCandidates * sizeof(int)};
   DeviceBuffer local{HeadCandidates * sizeof(head::Candidate)}, gathered{2 * local.bytes};
   DeviceBuffer workspace;
 
-  Impl(TpRuntime& tp_in, head::Nvfp4Matrix matrix, cudaStream_t s)
-      : tp(tp_in), draft_head(matrix, s), stream(s) {
+  Impl(TpRuntime& tp_in, head::Nvfp4Matrix matrix, cudaStream_t s, int block_size)
+      : tp(tp_in), draft_head(matrix, s), stream(s), Proposals(block_size - 1), HeadCandidates(Proposals * 16) {
     const char* dump = std::getenv("INKLING_DFLASH2_DUMP");
     // Opt-in only: batch head_topk16_nvfp4 uses TM=32 MMA tiles (+0.88 ms slower at M=7 solo than GEMV).
     fused = batch_head_requested() && (!dump || !*dump) && !draft_head.token_ids();
@@ -1986,10 +2046,11 @@ struct DFlash2Head::Impl {
   }
 };
 
-DFlash2Head::DFlash2Head(TpRuntime& tp, head::Nvfp4Matrix matrix, cudaStream_t stream) {
+DFlash2Head::DFlash2Head(TpRuntime& tp, head::Nvfp4Matrix matrix, cudaStream_t stream, int block_size) {
   if (!matrix.codes || !matrix.scales)
     throw std::invalid_argument("DFlash2 sharded head requires --head-nvfp4");
-  impl_ = std::make_unique<Impl>(tp, matrix, stream);
+  if (block_size != DefaultBlock && block_size != WideBlock) throw std::invalid_argument("invalid DFlash2 head width");
+  impl_ = std::make_unique<Impl>(tp, matrix, stream, block_size);
 }
 DFlash2Head::~DFlash2Head() = default;
 
@@ -2009,26 +2070,28 @@ void DFlash2Head::run(const Bf* hidden, bool replicated, bool run_merge) {
   auto* ids = static_cast<int*>(d.top_ids.p);
   const auto matrix = d.draft_head.matrix();
   if (d.fused) {
-    batch::head_topk16_nvfp4(input, H, matrix, Proposals, d.workspace.p, values, ids, d.stream);
+    batch::head_topk16_nvfp4(input, H, matrix, d.Proposals, d.workspace.p, values, ids, d.stream);
   } else if (d.small) {
-    head::project_nvfp4_topk16_small(input, Proposals, H, matrix, d.draft_head.token_ids(),
+    head::project_nvfp4_topk16_small(input, d.Proposals, H, matrix, d.draft_head.token_ids(),
                                    values, ids, d.workspace.p, d.stream);
   } else {
-    head::project_nvfp4(input, Proposals, H, matrix, logits, d.stream);
-    draft::topk_candidates(logits, Proposals, matrix.rows, d.draft_head.token_ids(),
+    head::project_nvfp4(input, d.Proposals, H, matrix, logits, d.stream);
+    draft::topk_candidates(logits, d.Proposals, matrix.rows, d.draft_head.token_ids(),
                             pool_values, pool_ids, d.workspace.p, d.stream);
-    best16<<<Proposals, Threads, 0, d.stream>>>(pool_values, pool_ids, values, ids);
+    best16<<<d.Proposals, Threads, 0, d.stream>>>(pool_values, pool_ids, values, ids);
   }
   // The fused head and mapped shortlists already return global token IDs.
-  pack_head_candidates<<<1, HeadCandidates, 0, d.stream>>>(
+  pack_head_candidates<<<1, d.HeadCandidates, 0, d.stream>>>(
       values, ids, d.fused || d.small || d.draft_head.token_ids() ? 0 : matrix.v_begin,
       static_cast<head::Candidate*>(d.local.p));
   d.tp.exchange_draft_head(d.local.p, d.local.bytes, d.gathered.p, d.stream);
   if (replicated ? run_merge : (hidden != nullptr))
-    merge_head_candidates<<<1, Proposals, 0, d.stream>>>(
-        static_cast<const head::Candidate*>(d.gathered.p), ids, values);
+    merge_head_candidates<<<1, d.Proposals, 0, d.stream>>>(
+        static_cast<const head::Candidate*>(d.gathered.p), ids, values, d.Proposals);
   CUDA_CHECK(cudaGetLastError());
 }
+
+int DFlash2Head::block_size() const { return impl_->Proposals + 1; }
 
 const int* DFlash2Head::ids() const { return static_cast<const int*>(impl_->top_ids.p); }
 const float* DFlash2Head::values() const { return static_cast<const float*>(impl_->top_values.p); }
@@ -2039,6 +2102,7 @@ DFlash2::DFlash2(const std::filesystem::path& path, cudaStream_t stream, bool nv
 DFlash2::~DFlash2() = default;
 
 bool DFlash2::is_sharded() const { return impl_->tp != nullptr; }
+int DFlash2::block_size() const { return impl_->Block; }
 int DFlash2::tp_size() const { return impl_->tp_size; }
 int DFlash2::tp_rank() const { return impl_->tp_rank; }
 
@@ -2055,17 +2119,17 @@ void DFlash2::bind_head(head::Nvfp4Matrix matrix, const Bf* embed, const float* 
   // Opt-in only: batch head_topk16_nvfp4 uses TM=32 MMA tiles (+0.88 ms slower at M=7 solo than GEMV).
   d.fused_head = batch_head_requested() && !d.draft_head.token_ids() && d.dump_dir.empty();
   d.small_head = small_head_enabled();
-  d.top_values = d.allocate<float>(HeadCandidates);
-  d.top_ids = d.allocate<int>(HeadCandidates);
+  d.top_values = d.allocate<float>(d.Proposals * 16);
+  d.top_ids = d.allocate<int>(d.Proposals * 16);
   if (d.fused_head) {
-    d.top_workspace = d.allocate<std::byte>(batch::head_topk16_nvfp4_workspace_bytes(Proposals, rows));
+    d.top_workspace = d.allocate<std::byte>(batch::head_topk16_nvfp4_workspace_bytes(d.Proposals, rows));
   } else if (d.small_head) {
-    d.top_workspace = d.allocate<std::byte>(head::nvfp4_topk16_small_workspace(Proposals, rows));
+    d.top_workspace = d.allocate<std::byte>(head::nvfp4_topk16_small_workspace(d.Proposals, rows));
   } else {
-    d.unary = d.allocate<float>(Proposals * rows);
-    d.pool_values = d.allocate<float>(Proposals * draft::CANDIDATES);
-    d.pool_ids = d.allocate<int>(Proposals * draft::CANDIDATES);
-    const auto bytes = draft::topk_workspace_bytes(Proposals, rows);
+    d.unary = d.allocate<float>(d.Proposals * rows);
+    d.pool_values = d.allocate<float>(d.Proposals * draft::CANDIDATES);
+    d.pool_ids = d.allocate<int>(d.Proposals * draft::CANDIDATES);
+    const auto bytes = draft::topk_workspace_bytes(d.Proposals, rows);
     d.top_workspace = d.allocate<std::byte>(bytes);
     CUDA_CHECK(cudaMemsetAsync(d.top_workspace, 0, bytes, d.s));
   }
@@ -2075,6 +2139,7 @@ void DFlash2::bind_sharded_head(DFlash2Head& head, const Bf* embed, const float*
   auto& d = *impl_;
   if (!d.dump_dir.empty())
     throw std::invalid_argument("DFlash2 oracle dump requires the full head");
+  if (head.block_size() != d.Block) throw std::invalid_argument("DFlash2 head and checkpoint block sizes differ");
   d.sharded_head = &head;
   d.bind_embeddings(embed, embed_norm);
 }
@@ -2095,10 +2160,10 @@ void DFlash2::warmup() {
   propose(0, 0.f, 0, true);
 
   // Capture one graph for each split count. GQA has a single split graph.
-  for (int length = AttentionTile - Block + 1; length < W; length += AttentionTile) {
+  for (int length = AttentionTile - d.Block + 1; length < W; length += AttentionTile) {
     d.commit(static_cast<const Bf*>(taps.p), length - d.length, d.length, false);
     propose(0, 0.f, 0, true);
-    if (length == AttentionTile - Block + 1 && supports_device_loop() &&
+    if (length == AttentionTile - d.Block + 1 && supports_device_loop() &&
         enabled_by_default("INGINE_DFLASH2_DEVICE_LOOP")) {
       launch_proposal(AttentionTile, true);
     }
@@ -2130,7 +2195,7 @@ const int* DFlash2::propose(int anchor, float temperature, std::uint64_t seed, b
     d.profile.end();
   }
   const float draft_temp = d.draft_temperature(temperature);
-  input_ids<<<1, Block, 0, d.s>>>(d.ids, d.anchor_dev, anchor, d.device_position, d.length,
+  input_ids<<<1, d.Block, 0, d.s>>>(d.ids, d.anchor_dev, anchor, d.device_position, d.length,
                                  d.temperature, draft_temp, d.seed, seed);
   launch_proposal(d.length);
   const bool in_graph_sharded_head = d.sharded_head && d.tp != nullptr;
@@ -2146,12 +2211,12 @@ const int* DFlash2::propose(int anchor, float temperature, std::uint64_t seed, b
     std::ofstream scale_file(d.dump_dir / "head_scale.f32", std::ios::binary);
     if (!scale_file.write(reinterpret_cast<const char*>(&scale), sizeof(scale)))
       throw std::runtime_error("Could not write DFlash2 head scale");
-    d.dump("embeddings.bf16", d.embeddings, Block * H);
-    d.dump("hidden.bf16", hidden, Proposals * H);
-    d.dump("unary.f32", d.unary, Proposals * d.target_head.rows);
-    d.dump("top.i32", d.top_ids, Proposals * 16);
+    d.dump("embeddings.bf16", d.embeddings, d.Block * H);
+    d.dump("hidden.bf16", hidden, d.Proposals * H);
+    d.dump("unary.f32", d.unary, d.Proposals * d.target_head.rows);
+    d.dump("top.i32", d.top_ids, d.Proposals * 16);
     d.dump("anchor.i32", d.anchor_dev, 1);
-    d.dump("tokens.i32", tokens, Proposals);
+    d.dump("tokens.i32", tokens, d.Proposals);
     const int rows = std::min(d.length, W);
     const int first_slot = (d.length - rows) % W;
     const int contiguous = std::min(rows, W - first_slot);
@@ -2174,14 +2239,14 @@ const int* DFlash2::propose(int anchor, float temperature, std::uint64_t seed, b
 void DFlash2::launch_proposal(int max_position, bool may_be_short) {
   auto& d = *impl_;
   const bool in_graph_sharded_head = d.sharded_head && d.tp != nullptr;
-  const int splits = Impl::attention_splits(max_position);
+  const int splits = d.attention_splits(max_position);
   auto launch = [&](const int* position) {
     d.profile.begin(DraftProfile::Embedding);
     if (d.fused_embed) {
-      embed_and_pre_norm<<<Block, Threads, 0, d.s>>>(d.ids, d.embed, d.embed_norm, d.layers.front().pre, d.x, d.normed);
+      embed_and_pre_norm<<<d.Block, Threads, 0, d.s>>>(d.ids, d.embed, d.embed_norm, d.layers.front().pre, d.x, d.normed);
     } else {
-      kernels::dense::embed(d.ids, Block, d.embed, d.embed_norm, d.embed_output, false, d.s);
-      convert<<<Block * H / Threads, Threads, 0, d.s>>>(d.embed_output, d.embeddings, Block * H);
+      kernels::dense::embed(d.ids, d.Block, d.embed, d.embed_norm, d.embed_output, false, d.s);
+      convert<<<d.Block * H / Threads, Threads, 0, d.s>>>(d.embed_output, d.embeddings, d.Block * H);
     }
     d.profile.end();
     const auto* hidden = d.forward(d.fused_embed ? d.x : d.embeddings, position, splits, may_be_short, d.fused_embed);
@@ -2237,11 +2302,12 @@ bool DFlash2::supports_device_loop() const {
 const int* DFlash2::tokens_device() const { return impl_->tokens; }
 
 void DFlash2::bind_round(const draft::RoundInputs& round) {
-  if (!supports_device_loop() || round.nwidths < 1 || round.nwidths > Block ||
+  if (!supports_device_loop() || round.nwidths < 1 || round.nwidths > block_size() ||
       !round.m || !round.accepted || !round.next_greedy)
     throw std::invalid_argument("DFlash2 requires solo verify inputs to bind a device round");
   for (int i = 0; i < round.nwidths; ++i)
-    if (!round.taps[i]) throw std::invalid_argument("DFlash2 device round is missing verify taps");
+    if (!round.taps[i] || round.widths[i] < 1 || round.widths[i] > block_size())
+      throw std::invalid_argument("DFlash2 device round has invalid verify inputs");
   impl_->bind_round(round);
 }
 
@@ -2249,17 +2315,17 @@ bool DFlash2::advance(int position, bool propose_next, float temperature, std::u
   auto& d = *impl_;
   if (!d.commit_graph || d.length != position)
     throw std::logic_error("DFlash2 device round is unbound or out of sequence");
-  stage_commit<<<Block, Threads, 0, d.s>>>(d.round, d.commit_taps, position, d.device_position);
+  stage_commit<<<d.Block, Threads, 0, d.s>>>(d.round, d.commit_taps, position, d.device_position);
   CUDA_CHECK(cudaGetLastError());
   CUDA_CHECK(cudaGraphLaunch(d.commit_graph, d.s));
   if (!propose_next) return false;
 
-  const int earliest = position + 1, latest = position + Block;
+  const int earliest = position + 1, latest = position + d.Block;
   // A proposal crossing the short attention cutoff captures both paths.
   // Their device guards select the attention path at the actual position.
-  const bool may_be_short = !Impl::attention_splits(earliest) && Impl::attention_splits(latest);
+  const bool may_be_short = !d.attention_splits(earliest) && d.attention_splits(latest);
   const float draft_temp = d.draft_temperature(temperature);
-  input_ids<<<1, Block, 0, d.s>>>(d.ids, d.anchor_dev, 0, d.device_position, position,
+  input_ids<<<1, d.Block, 0, d.s>>>(d.ids, d.anchor_dev, 0, d.device_position, position,
                                  d.temperature, draft_temp, d.seed, seed, d.round.next_greedy, d.round.accepted);
   launch_proposal(latest, may_be_short);
   return true;
@@ -2404,6 +2470,12 @@ void DFlash2::restore_checkpoint(const void* src, int len) {
 }
 
 void DFlash2::commit(const Bf* taps, int n, int start, bool decode) {
+  if (decode && n > block_size()) {
+    // Keep lookup-only wide commits on the same projection path as neural rounds.
+    for (int row = 0; row < n; row += block_size())
+      impl_->commit(taps + std::size_t(row) * 4 * H, std::min(block_size(), n - row), start + row, true);
+    return;
+  }
   impl_->commit(taps, n, start, decode);
 }
 
@@ -2419,35 +2491,35 @@ const Bf* DFlash2::forward_pair(DFlash2& rank0, DFlash2& rank1, const Bf* embedd
   auto& d1 = *rank1.impl_;
   if (d0.tp_size != 2 || d0.tp_rank != 0 || d1.tp_size != 2 || d1.tp_rank != 1)
     throw std::invalid_argument("forward_pair requires rank0 (tp_size=2, rank=0) and rank1 (tp_size=2, rank=1)");
-  if (d0.s != d1.s || d0.length != d1.length)
+  if (d0.s != d1.s || d0.length != d1.length || d0.Block != d1.Block)
     throw std::invalid_argument("forward_pair requires matching stream and committed length");
   const cudaStream_t s = d0.s;
-  const int splits = Impl::attention_splits(d0.length);
-  CUDA_CHECK(cudaMemcpyAsync(d0.x, embeddings, Block * H * sizeof(Bf), cudaMemcpyDeviceToDevice, s));
-  CUDA_CHECK(cudaMemcpyAsync(d1.x, embeddings, Block * H * sizeof(Bf), cudaMemcpyDeviceToDevice, s));
+  const int splits = d0.attention_splits(d0.length);
+  CUDA_CHECK(cudaMemcpyAsync(d0.x, embeddings, d0.Block * H * sizeof(Bf), cudaMemcpyDeviceToDevice, s));
+  CUDA_CHECK(cudaMemcpyAsync(d1.x, embeddings, d0.Block * H * sizeof(Bf), cudaMemcpyDeviceToDevice, s));
   for (int i = 0; i < int(d0.layers.size()); ++i) {
     d0.layer_attn_partial(i, splits, nullptr, fp32_reduce);
     d1.layer_attn_partial(i, splits, nullptr, fp32_reduce);
     if (fp32_reduce)
-      sum_f32_pair_to_bf16<<<(Block * H + Threads - 1) / Threads, Threads, 0, s>>>(
-          d0.partial_f32, d1.partial_f32, d0.projection, d1.projection, Block * H);
+      sum_f32_pair_to_bf16<<<(d0.Block * H + Threads - 1) / Threads, Threads, 0, s>>>(
+          d0.partial_f32, d1.partial_f32, d0.projection, d1.projection, d0.Block * H);
     else
-      sum_bf16_pair<<<(Block * H + Threads - 1) / Threads, Threads, 0, s>>>(
-          d0.projection, d1.projection, d0.projection, d1.projection, Block * H);
+      sum_bf16_pair<<<(d0.Block * H + Threads - 1) / Threads, Threads, 0, s>>>(
+          d0.projection, d1.projection, d0.projection, d1.projection, d0.Block * H);
     d0.layer_mlp_partial(i, fp32_reduce);
     d1.layer_mlp_partial(i, fp32_reduce);
     if (fp32_reduce)
-      sum_f32_pair_to_bf16<<<(Block * H + Threads - 1) / Threads, Threads, 0, s>>>(
-          d0.partial_f32, d1.partial_f32, d0.projection, d1.projection, Block * H);
+      sum_f32_pair_to_bf16<<<(d0.Block * H + Threads - 1) / Threads, Threads, 0, s>>>(
+          d0.partial_f32, d1.partial_f32, d0.projection, d1.projection, d0.Block * H);
     else
-      sum_bf16_pair<<<(Block * H + Threads - 1) / Threads, Threads, 0, s>>>(
-          d0.projection, d1.projection, d0.projection, d1.projection, Block * H);
+      sum_bf16_pair<<<(d0.Block * H + Threads - 1) / Threads, Threads, 0, s>>>(
+          d0.projection, d1.projection, d0.projection, d1.projection, d0.Block * H);
     d0.layer_mlp_epilogue(i);
     d1.layer_mlp_epilogue(i);
 
   }
-  d0.hidden_norm_rows(d0.x, d0.final_norm, Block, d0.normed);
-  d1.hidden_norm_rows(d1.x, d1.final_norm, Block, d1.normed);
+  d0.hidden_norm_rows(d0.x, d0.final_norm, d0.Block, d0.normed);
+  d1.hidden_norm_rows(d1.x, d1.final_norm, d0.Block, d1.normed);
   CUDA_CHECK(cudaGetLastError());
   return d0.normed + H;
 }
@@ -2456,9 +2528,9 @@ const int* DFlash2::propose_pair(DFlash2& rank0, DFlash2& rank1, int anchor, boo
   auto& d0 = *rank0.impl_;
   if (d0.tp_size != 2 || !d0.embed || !d0.target_head.codes || anchor < 0 || anchor >= d0.target_head.rows)
     throw std::invalid_argument("propose_pair requires rank0 with full bound head and valid anchor");
-  input_ids<<<1, Block, 0, d0.s>>>(d0.ids, d0.anchor_dev, anchor, nullptr, d0.length, nullptr, 0.f, nullptr, 0);
-  kernels::dense::embed(d0.ids, Block, d0.embed, d0.embed_norm, d0.embed_output, false, d0.s);
-  convert<<<Block * H / Threads, Threads, 0, d0.s>>>(d0.embed_output, d0.embeddings, Block * H);
+  input_ids<<<1, d0.Block, 0, d0.s>>>(d0.ids, d0.anchor_dev, anchor, nullptr, d0.length, nullptr, 0.f, nullptr, 0);
+  kernels::dense::embed(d0.ids, d0.Block, d0.embed, d0.embed_norm, d0.embed_output, false, d0.s);
+  convert<<<d0.Block * H / Threads, Threads, 0, d0.s>>>(d0.embed_output, d0.embeddings, d0.Block * H);
   const auto* hidden = forward_pair(rank0, rank1, d0.embeddings, fp32_reduce);
   d0.project_head(hidden);
   return rank0.select(d0.top_ids, d0.top_values, d0.anchor_dev);

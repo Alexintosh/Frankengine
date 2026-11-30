@@ -1,9 +1,9 @@
 // The model runtime shared by the Generator, the Prefiller and the speculative loop: one CUDA stream, the
 // weights and ablation, the request state, and the fused decode step (fast.FastDecoder.decode) per call
-// width M in {1, 2, 4, 8} replayed as CUDA graphs (engine.Engine.steps / graphs), with the state
+// configured width M up to 16 replayed as CUDA graphs (engine.Engine.steps / graphs), with the state
 // accessors engine.Engine._snapshot/_restore/_rollback need.
 //
-// Decode inputs live in device buffers the graphs read: buffers(m).token (int64 [m], one int64 [8] buffer
+// Decode inputs live in device buffers the graphs read: buffers(m).token (int64 [m], one buffer sized to the widest configured call
 // shared by every width) and pos() (int64 [1], the first row's position; row i is at pos + i). Outputs:
 // buffers(m).logits (fp32 [m, UNPADDED_VOCAB], softcapped), buffers(m).taps (bf16 [m, 4, H]) and, for widths
 // captured with history, buffers(m).hist_*. Width 1 runs without history; widths 2, 4 and 8 (created when
@@ -80,7 +80,7 @@ struct BatchRefSlotTable {
 class Decoder {
  public:
   Decoder(const Weights& w, const Ablation& abl, State& st, bool pdl = true, TpSimulation* simulation = nullptr,
-          TpRuntime* tp = nullptr, const float* loopcd_omega = nullptr);
+          TpRuntime* tp = nullptr, const float* loopcd_omega = nullptr, int max_decode_width = 8);
   ~Decoder();
   Decoder(const Decoder&) = delete;
   Decoder& operator=(const Decoder&) = delete;
@@ -106,12 +106,13 @@ class Decoder {
   State& st_;
   bool pdl_;
   TpSimulation* simulation_;
+  int max_decode_width_;
   TpRuntime* tp_;
   const float* loopcd_omega_;
   DeviceBuffer down_workspace_;  // sharded GB10 speculative W2 expert dots
   DeviceBuffer cert_head_ws_;
   DeviceBuffer batch_attn_ws_;
-  DeviceBuffer attn_ws_;  // attn workspace for up to 8 rows (zeroed once)
+  DeviceBuffer attn_ws_;  // solo attention workspace (zeroed once)
   std::map<std::vector<const float*>, DeviceBuffer> tables_;  // device pointer tables for mix
   std::array<DeviceBuffer, 2> segments_;  // proj segment tables: [single-input sliding, three-input]
   DeviceBuffer full_segments_;
@@ -166,7 +167,8 @@ class Runtime {
 
   // Call widths available: width 1 and the configured speculative widths.
   bool has_width(int m) const;
-  std::span<const int> verify_widths() const;  // coarse or fine with spec, else empty
+  std::span<const int> verify_widths() const;
+  int max_verify_width() const { return max_verify_width_; }
   Buffers& buffers(int m);
   std::int64_t* pos() { return static_cast<std::int64_t*>(pos_.p); }
 
@@ -235,7 +237,7 @@ class Runtime {
   void record_step(int m, cudaStream_t stream, bool greedy_only = false);
   void record_save_verify(int m, cudaStream_t stream);
   void record_rollback(int m, const std::int32_t* accepted, cudaStream_t stream);
-  std::int64_t* tokens() { return static_cast<std::int64_t*>(token_.p); }  // the shared int64 [8] input tokens
+  std::int64_t* tokens() { return static_cast<std::int64_t*>(token_.p); }  // shared input tokens
 
  private:
   void init();
@@ -269,6 +271,7 @@ class Runtime {
   std::map<int, bool> history_;
   std::map<int, cudaGraphExec_t> graphs_, sampled_graphs_, certified_graphs_;
   std::vector<int> verify_widths_;
+  int max_verify_width_ = 1;
   // rollback scratch (VerifyBackup) and the width-1 undo records (StepUndo by position parity)
   DeviceBuffer backup_storage_;
   VerifyBackup backup_{};

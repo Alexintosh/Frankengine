@@ -70,7 +70,7 @@ inline const char* to_string(Reuse reuse) {
 }
 
 // One speculative round of a forced replay: verify width, accepted drafts, the drafts that would have been
-// accepted had all 7 been verified, and GPU time of the round's verify (+ acceptance) and of its draft.
+// accepted had all drafts been verified, and GPU time of the round's verify (+ acceptance) and of its draft.
 struct SpecRoundRecord {
   int width = 0, accepted = 0, accepted_all = 0;
   float verify_ms = 0, draft_ms = 0, control_ms = 0;
@@ -81,10 +81,11 @@ struct SpecAuditRound {
   int round_index, position, width, eligible, accepted, emitted;
   bool trimmed, probed_m8, sampled, teacher_forced, cumulative_confidence;
   float temperature;
-  std::array<float, 7> conf;
+  int draft_slots = 7;
+  std::array<float, 15> conf{};
   // Unavailable or unverified entries are -1. Sampled metrics use the filtered target.
-  std::array<int, 7> in_support;
-  std::array<float, 7> target_mass, overlap, picked_p, picked_q;
+  std::array<int, 15> in_support{};
+  std::array<float, 15> target_mass{}, overlap{}, picked_p{}, picked_q{};
 };
 
 struct DecodeTiming {
@@ -108,18 +109,21 @@ struct GenerateStats {
   std::vector<SpecAuditRound> spec_audit;
 };
 
-enum class SpecWidths { Coarse, Fine, Fine2 };
+enum class SpecWidths { Coarse, Fine, Fine2, Wide16 };
 
 inline SpecWidths parse_spec_widths(std::string_view value) {
   if (value == "coarse") return SpecWidths::Coarse;
   if (value == "fine") return SpecWidths::Fine;
   if (value == "fine2") return SpecWidths::Fine2;
-  throw std::invalid_argument("--spec-widths must be coarse, fine or fine2");
+  if (value == "wide16") return SpecWidths::Wide16;
+  throw std::invalid_argument("--spec-widths must be coarse, fine, fine2 or wide16");
 }
 
 inline std::span<const int> verify_width_grid(SpecWidths policy) {
   static constexpr int coarse[] = {2, 4, 8};
   static constexpr int fine[] = {1, 2, 3, 4, 5, 6, 7, 8};
+  static constexpr int wide16[] = {2, 4, 6, 8, 12, 16};
+  if (policy == SpecWidths::Wide16) return wide16;
   if (policy == SpecWidths::Coarse) return coarse;
   return std::span(fine).subspan(policy == SpecWidths::Fine2 ? 1 : 0);
 }
@@ -168,6 +172,8 @@ struct RuntimeOptions {
   bool kv_12 = false;  // Bit-exact BF16 full-attention caches
   float spec_threshold = 0.8f;
   SpecWidths spec_widths = SpecWidths::Coarse;
+  bool prompt_lookup = false;
+  int prompt_lookup_min_match = 16;
   std::string draft_type = "dspark";
   std::filesystem::path dflash2_dir;
   float hybrid_dflash2_threshold = 0.50f;

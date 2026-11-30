@@ -1,3 +1,5 @@
+ingine_add_test(NAME model_prompt_lookup SOURCES test_prompt_lookup.cpp)
+ingine_add_test(NAME model_block16_kernels SOURCES test_block16_kernels.cpp LIBS ingine_model GPU TIMEOUT 300)
 ingine_add_test(NAME model_data SOURCES test_model_data.cpp LIBS ingine_core)
 # one real layer at a time (~1.1 GB of GPU memory)
 ingine_add_test(NAME model_layer SOURCES test_layer.cpp LIBS ingine_model GPU MODEL TIMEOUT 600)

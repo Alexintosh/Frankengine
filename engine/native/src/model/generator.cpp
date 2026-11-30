@@ -88,9 +88,8 @@ class EngineGenerator final : public Generator {
       throw std::invalid_argument("dflash2-threshold must be in [0, 1]");
     if (use_dflash2 && !options.spec)
       throw std::invalid_argument("DFlash2 requires speculative decoding");
-    if (use_dflash2 && options.head_nvfp4 && rt_.tp() && !dflash2_full_head())
-      dflash2_head_ = std::make_unique<DFlash2Head>(*rt_.tp(), rt_.weights().unembed_nvfp4, rt_.stream());
     const bool shard_dflash2 = use_dflash2 && rt_.tp() && dflash2_shard_backbone();
+    int dflash2_block = DFlash2::block;
     if (use_dflash2 && (options.tp.rank == 0 || shard_dflash2)) {
       auto dir = options.dflash2_dir;
       if (dir.empty())
@@ -98,6 +97,27 @@ class EngineGenerator final : public Generator {
       if (dir.empty()) throw std::invalid_argument("DFlash2 requires a checkpoint directory");
       dflash2_ = std::make_unique<DFlash2>(dir, rt_.stream(), options.draft_type == "dflash2" && options.draft_nvfp4,
                                            shard_dflash2 ? rt_.tp() : nullptr);
+      dflash2_block = dflash2_->block_size();
+    }
+    if (use_dflash2 && rt_.tp()) {
+      if (shard_dflash2) {
+        if (!rt_.tp()->agree(dflash2_block, rt_.stream()))
+          throw std::invalid_argument("TP ranks loaded different DFlash2 block sizes");
+      } else {
+        DeviceBuffer device(sizeof(dflash2_block));
+        const auto stream = rt_.stream();
+        if (options.tp.rank == 0)
+          CUDA_CHECK(cudaMemcpyAsync(device.p, &dflash2_block, sizeof(dflash2_block), cudaMemcpyHostToDevice, stream));
+        rt_.tp()->broadcast_proposal(device.p, sizeof(dflash2_block), stream);
+        CUDA_CHECK(cudaMemcpyAsync(&dflash2_block, device.p, sizeof(dflash2_block), cudaMemcpyDeviceToHost, stream));
+        rt_.tp()->wait(stream);
+      }
+    }
+    if (use_dflash2 && dflash2_block > rt_.max_verify_width())
+      throw std::invalid_argument("DFlash2 block_size=16 requires --spec-widths wide16");
+    if (use_dflash2 && options.head_nvfp4 && rt_.tp() && !dflash2_full_head())
+      dflash2_head_ = std::make_unique<DFlash2Head>(*rt_.tp(), rt_.weights().unembed_nvfp4, rt_.stream(), dflash2_block);
+    if (dflash2_) {
       const auto* embed = ptr<const __nv_bfloat16>(rt_.weights().embed);
       const auto* embed_norm = ptr<const float>(rt_.weights().embed_norm);
       if (dflash2_head_) {
@@ -219,7 +239,7 @@ class EngineGenerator final : public Generator {
     if (options.spec && options.draft_type != "dflash2")
       spec_ = std::make_unique<SpecLoop>(rt_, drafter_.get());
     if (use_dflash2)
-      dflash2_spec_ = std::make_unique<SpecLoop>(rt_, nullptr, dflash2_.get(), dflash2_head_.get());
+      dflash2_spec_ = std::make_unique<SpecLoop>(rt_, nullptr, dflash2_.get(), dflash2_head_.get(), dflash2_block);
     // checkpoint layout: target state | drafter context | last prompt logits
     checkpoint_drafter_ = carved(rt_.checkpoint_bytes());
     checkpoint_logits_ = checkpoint_drafter_ + (drafter_ ? carved(drafter_->checkpoint_bytes()) : 0);
@@ -298,7 +318,7 @@ class EngineGenerator final : public Generator {
     }
     auto* spec = flash ? dflash2_spec_.get() : spec_.get();
     // a verify call writes up to max(verify widths) positions
-    const int reserve = spec ? *std::max_element(rt_.verify_widths().begin(), rt_.verify_widths().end()) : 0;
+    const int reserve = spec ? rt_.max_verify_width() : 0;
     if (n + std::int64_t(max_new_tokens) + reserve > options_.max_ctx) {
       max_new_tokens = options_.max_ctx - n - reserve;
       if (max_new_tokens <= 0)

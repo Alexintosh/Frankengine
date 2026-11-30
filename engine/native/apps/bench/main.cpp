@@ -145,6 +145,8 @@ int main(int argc, char** argv) {
   bool dense_fp8 = false, dense_pico12 = false, head_nvfp4 = false, cert_head = false;
   bool kv_fp8 = false, kv_ring_fp8 = false, kv_q4 = false, kv_12 = false, spec = false;
   bool draft_nvfp4 = false;
+  bool prompt_lookup = false;
+  int prompt_lookup_min_match = 16;
   std::string spec_widths = "coarse", loopcd = "off";
   double loopcd_omega = 0.0;
   int loopcd_ref = 1;
@@ -187,7 +189,10 @@ int main(int argc, char** argv) {
             {"off", "hidden", "logits", "adaptive"});
   ap.option("--loopcd-omega", "<float>", "LoopCD weight (default 0.3 for hidden/logits/auto, 0.5 for adaptive)", &loopcd_omega);
   ap.option("--loopcd-ref", "<int>", "Reference loop pass (1 or 2, default 1)", &loopcd_ref);
-  ap.option("--spec-widths", "{coarse,fine,fine2}", "verify widths: 2/4/8, 1..8 or 2..8", &spec_widths, {"coarse", "fine", "fine2"});
+  ap.option("--spec-widths", "{coarse,fine,fine2,wide16}", "verify widths: 2/4/8, 1..8, 2..8 or 2/4/6/8/12/16",
+            &spec_widths, {"coarse", "fine", "fine2", "wide16"});
+  ap.flag("--prompt-lookup", "reuse repeated prompt tokens during greedy --spec decoding", &prompt_lookup);
+  ap.option("--prompt-lookup-min-match", "", "minimum exact prompt lookup match length", &prompt_lookup_min_match);
   ap.option("--draft-type", "", "Drafter implementation", &draft_type, {"dspark", "dflash2", "hybrid"});
   ap.flag("--dflash2-adaptive", "Choose verify width using DFlash2 selector confidence", &dflash2_adaptive);
   ap.option("--dflash2-threshold", "", "Adaptive DFlash2 confidence threshold in hybrid mode", &hybrid_dflash2_threshold);
@@ -255,6 +260,8 @@ int main(int argc, char** argv) {
     options.kv_12 = kv_12;
     options.spec = spec;
     options.spec_threshold = float(spec_threshold);
+    options.prompt_lookup = prompt_lookup;
+    options.prompt_lookup_min_match = prompt_lookup_min_match;
     options.spec_widths = ingine::model::parse_spec_widths(
         draft_type == "hybrid" && !ap.given("--spec-widths") ? "fine2" : spec_widths);
     options.draft_nvfp4 = draft_nvfp4;

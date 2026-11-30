@@ -14,7 +14,7 @@ namespace {
 namespace attn = kernels::attn;
 namespace dense = kernels::dense;
 namespace moe = kernels::moe;
-constexpr int H = HIDDEN, MaxM = 8;
+constexpr int H = HIDDEN;
 constexpr TpLayout Local(2);
 constexpr int LocalV = UNPADDED_VOCAB / 2;
 
@@ -70,15 +70,15 @@ struct TpSimulation::Rank {
   DeviceBuffer workspace, proj, attn_out, act, partial_f32, partial_bf16, experts, logits;
 
   Rank(int rank, const std::filesystem::path& dir, int max_ctx, bool dense_fp8, bool kv_fp8,
-       bool head_nvfp4, cudaStream_t s)
+       bool head_nvfp4, cudaStream_t s, int width)
       : tp(2, rank), state(make_state(max_ctx, kv_fp8, tp)),
         seg{segments(tp, false, true), segments(tp, false, false), segments(tp, true, false)},
-        workspace(attn::workspace_bytes(MaxM, tp.hkv_local)),
-        proj(MaxM * tp.projection_stride(true) * sizeof(float)),
-        attn_out(MaxM * tp.q_dim_local * sizeof(__nv_bfloat16)),
-        act(MaxM * TOP_K * tp.I_local * sizeof(__nv_bfloat16)),
-        partial_f32(MaxM * H * sizeof(float)), partial_bf16(MaxM * H * sizeof(__nv_bfloat16)),
-        experts(MaxM * TOP_K * H * sizeof(float)), logits(MaxM * LocalV * sizeof(float)) {
+        workspace(attn::workspace_bytes(width, tp.hkv_local)),
+        proj(width * tp.projection_stride(true) * sizeof(float)),
+        attn_out(width * tp.q_dim_local * sizeof(__nv_bfloat16)),
+        act(width * TOP_K * tp.I_local * sizeof(__nv_bfloat16)),
+        partial_f32(width * H * sizeof(float)), partial_bf16(width * H * sizeof(__nv_bfloat16)),
+        experts(width * TOP_K * H * sizeof(float)), logits(width * LocalV * sizeof(float)) {
     workspace.fill(0);
     for (int l = 0; l < LAYERS; ++l) layers.push_back(load_layer(dir, l, dense_fp8, s, weights, tp));
     head = load_head(dir, dense_fp8, head_nvfp4, s, weights, tp);
@@ -86,11 +86,13 @@ struct TpSimulation::Rank {
 };
 
 TpSimulation::TpSimulation(const std::filesystem::path& dir, int max_ctx, bool dense_fp8, bool kv_fp8,
-                           bool head_nvfp4, cudaStream_t s)
-    : sum_(MaxM * H * sizeof(float)), replica_(MaxM * H * sizeof(float)),
-      replica_history_(MaxM * H * sizeof(float)) {
+                           bool head_nvfp4, cudaStream_t s, int width)
+    : max_decode_width_(width >= 1 && width <= kMaxDecodeWidth
+          ? width : throw std::invalid_argument("TP simulation width must be in 1..16")),
+      sum_(width * H * sizeof(float)), replica_(width * H * sizeof(float)),
+      replica_history_(width * H * sizeof(float)) {
   for (int r = 0; r < 2; ++r)
-    ranks_[r] = std::make_unique<Rank>(r, dir, max_ctx, dense_fp8, kv_fp8, head_nvfp4, s);
+    ranks_[r] = std::make_unique<Rank>(r, dir, max_ctx, dense_fp8, kv_fp8, head_nvfp4, s, width);
 }
 
 TpSimulation::~TpSimulation() = default;

@@ -41,7 +41,7 @@ inline void check_packed_cache(const DecodeArgs& a, bool slot_table = false) {
     require(!a.cache_q4 || slot_table || (a.k_scale && a.v_scale), "Q4 requires K/V scales");
 }
 
-// The DecodeArgs contract both launchers share (the workspace size is checked by each).
+// BatchDecoder keeps this independent-sequence contract at 1..8 rows.
 inline void check_args(const DecodeArgs& a) {
     require(a.window == 0 || a.window == WIN, "window must be 0 (full layer) or 1024 (sliding layer)");
     const bool full = a.window == 0;

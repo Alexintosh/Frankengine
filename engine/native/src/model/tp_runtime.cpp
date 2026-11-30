@@ -60,7 +60,7 @@ constexpr unsigned kEventCount = kStepEnd + 1 + kStageCount * kStageSlots * 2;
 constexpr std::size_t kVocabularyShard = UNPADDED_VOCAB / 2;
 
 int head_width(const RuntimeOptions& options) {
-  return std::max(options.max_batch, options.spec ? 8 : 1);
+  return std::max(options.max_batch, options.spec ? verify_width_grid(options.spec_widths).back() : 1);
 }
 static_assert(sizeof(head::Candidate) == 8);
 
@@ -94,11 +94,14 @@ comm::CommPlan make_plan(const RuntimeOptions& options) {
   const bool bf16 = options.tp.wire == TpWire::Bf16;
   const auto bytes = std::size_t(options.prefill_chunk) * HIDDEN * (bf16 ? 2 : 4);
   // Reserve twelve low bits (5..16) plus high bits (40..42) for chunk length up to 8192.
-  const std::uint64_t schedule = 0x4d34000000000000ull |
+  // The proposal record is 64 bytes. Reserve a distinct wire version above the option bits.
+  const std::uint64_t schedule = 0x4d38000000000000ull |
       (std::uint64_t(options.max_ctx) << 17) | (std::uint64_t(options.prefill_chunk & 0xfff) << 5) |
       (std::uint64_t(options.prefill_chunk >> 12) << 40) |
       (options.spec << 4) | (options.head_nvfp4 << 3) | (options.dense_fp8 << 2) | (options.kv_fp8 << 1) | options.tp.full_logits;
-  const auto gather_bytes = kVocabularyShard * sizeof(float) * options.max_batch;
+  const int gather_width = options.spec && options.spec_widths == SpecWidths::Wide16
+      ? head_width(options) : options.max_batch;
+  const auto gather_bytes = kVocabularyShard * sizeof(float) * gather_width;
   const bool dflash2_active = options.draft_type != "dspark";
   const bool shard_dflash2 = dflash2_active && dflash2_shard_backbone();
   return {std::max(bytes, gather_bytes), tp_layout_hash(options), checkpoint_fingerprint(options),
@@ -126,7 +129,9 @@ std::uint64_t tp_layout_hash(const RuntimeOptions& options) {
          (std::uint64_t(options.max_batch - 1) << 16) |
          (std::uint64_t(options.dense_pico12) << 32) |
          (std::uint64_t(options.kv_12) << 33) |
-         (std::uint64_t(options.kv_ring_fp8) << 34);
+         (std::uint64_t(options.kv_ring_fp8) << 34) |
+         (std::uint64_t(options.prompt_lookup) << 35) |
+         (options.prompt_lookup ? std::uint64_t(options.prompt_lookup_min_match) << 36 : 0);
 }
 
 TpOptions tp_options(std::optional<int> size, std::optional<int> rank, std::string wire) {
