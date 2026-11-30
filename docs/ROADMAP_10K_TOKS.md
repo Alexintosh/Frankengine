@@ -6,7 +6,7 @@
 
 > **Central North Star (Goal B):** **`10,000 tok/s` single-stream (`c = 1`, `<= 100 us/token`)** on `thinkingmachines/Inkling-2-Mini` (`30B-A3.6B` Looped MoE, 48 layer visits/token) running on **`8x B200 NVLink 5`** (or higher-bandwidth fabric), grounded in real measurements from **`1x DGX Spark (GB10)`**, **`2x DGX Spark (TP=2 RoCEv2)`**, and **`1x RTX PRO 6000 Blackwell (96 GB)`**.
 >
-> **Last updated:** 2026-11-30 (`main@6536cdd`)
+> **Last updated:** 2026-11-30 (`main@efddfd9` - Step 1 merged: `S3.2` `BLOCK=16`, `S0.3b` PDL hoisting, `S0.3c` `PromptLookupIndex`)
 
 ---
 
@@ -28,11 +28,11 @@ Always separate **single-stream latency throughput (Central North Star)** from *
 
 | Stage / Track | Status (`2026-11-30`) | Key Verified Progress | Next Concrete Action |
 |---|---|---|---|
-| **Stage 0 (`T_fixed` & `sm_120a` `c=1`)** | **`[CORE DONE - Polish Optional]`** | `S0.1/0.2/0.3` R1-R3 + `DRAFT-01..04` merged. `1x PRO 6000`: `ALL 73` `398.4 -> 438.3` geo, `Thinking c=1` `412.2 -> 455.0` (`487` med), Code `c=1` **`732.5 tok/s`**. `1x GB10`: `ALL 73` `89.0` geo (#1 public). | Optional `$0` polish: `S0.3b` pre-`pdl_wait` hoisting + post-loop `pdl_trigger()` (`squid5090`), `S0.3c` opt-in greedy `PromptLookupIndex` (`B=16`), `S0.4` solo `M=7/15` warp-GEMV top-16. |
+| **Stage 0 (`T_fixed` & `sm_120a` `c=1`)** | **`[DONE - Merged @ efddfd9]`** | `S0.1/0.2/0.3` R1-R3 + `DRAFT-01..04` + `S0.3b` PDL hoisting (`-35..-36 us/verify`, `0` variance) + `S0.3c` `PromptLookupIndex` (`+1.9%` copy, `0` regr.) merged. `1x PRO 6000`: `ALL 73` `438.3` geo, `Thinking c=1` `455.0`, Code `c=1` **`732.5 tok/s`**. | Optional: single-weight-read `M=16` `gemv`/`gates` + `S0.4` solo `M=15` warp-GEMV top-16. |
 | **Prefill & Batch (`Wave 3 + 4 + 4.5`)** | **`[DONE - Merged @ 6536cdd]`** | Lossless prefill **`37,524 tok/s`** (`1x PRO 6000`) & **`6,667 tok/s`** (`1x GB10`, beats TensorFold v3 across `8K..128K`); Wave 3B/3C `BatchDFlash2` `58%` graph hit, **`4,106 tok/s`** (`c=64`). Accelerates `S3.1` rollout collection `~2x`. | Follow-up batch item: bucketize `BatchDecoder` graphs (`81/115` bypasses at `c=64`). |
 | **Stage 1 (`1x B200` `sm_100a` `tcgen05`)** | **`[PARTIAL: S1.2 DONE, S1.1 TODO]`** | `S1.2` `BatchDFlash2` graph bucketing merged (`6536cdd`). | **`S1.1` (`$0` prep -> `1x B200`):** Port `wgemm`, `batch/moe`, `fp8_gemm`, `head_sample` to `sm_100a` `tcgen05.mma`. |
-| **Stage 2 (`8x B200` `TP=8` + `NvlsBackend`)** | **`[TODO - #1 $0 PRE-FLIGHT]`** | `tp_comm::CommBackend` abstraction live; `TP=2` `80 B/row` `RejectShardPartial` proven (`EXP-043`). | **`S2.1` (`TP=4/8` layout + `N`-way merge + L20-23 MXFP8 `I=144` or `TP=8/EP=8`) & `S2.2` (`NvlsBackend` `multimem`)** - can be built & unit-tested at `$0` before renting `8x B200`! |
-| **Stage 3 (`DFlash2-G15`, `BLOCK=16`)** | **`[PILOT MERGED @ 30a662f]`** | `Looped2LDFlash2` (`BLOCK=16`, `K=3`, zero-cost KV aliasing) merged (`59` pytests PASS, 1K-step pilot verified on `2.33M` tokens). | **`S3.2` (`$0` pre-flight):** Engine `BLOCK=16` (`verify_widths` up to `16`, `240`-edge fused selector). **`S3.1` (B200 sprint):** Full `10M-50M` token `tv_accept` distillation (`lr=2e-4..5e-4`, `10K-30K` steps). |
+| **Stage 2 (`8x B200` `TP=8` + `NvlsBackend`)** | **`[TODO - #1 $0 PRE-FLIGHT]`** | `tp_comm::CommBackend` abstraction live; `TP=2` `80 B/row` `RejectShardPartial` & `64 B VerifyProposal` verified (`EXP-043`, `efddfd9`). | **`S2.1` (`TP=4/8` layout + `N`-way merge + L20-23 MXFP8 `I=144` or `TP=8/EP=8`) & `S2.2` (`NvlsBackend` `multimem`)** - next `$0` pre-flight sprint! |
+| **Stage 3 (`DFlash2-G15`, `BLOCK=16`)** | **`[ENGINE S3.2 DONE @ efddfd9; S3.1 PILOT MERGED]`** | **`S3.2` engine `BLOCK=16` (`--spec-widths wide16`, `240`-edge selector, `M=16` `attn`/`moe`/`dense`/`head` live on `Inkling-2-Mini`, `+40 MB` VRAM, `0` spills) MERGED!** `Looped2LDFlash2` pilot merged (`30a662f`). | **`S3.1` (`1x B200`, ~6-10h):** Full `15M-30M` token `tv_accept` distillation (`lr=2e-4..5e-4`, `15K-30K` steps) to prove `alpha+1 >= 8.5`. |
 | **Stage 4 (`Persistent Loop-Core Megakernel`)** | **`[TODO - 8x B200 Sprint]`** | Roofline & microsecond budget locked (`120 us -> < 40 us` visit overhead). | **`S4.1`:** Persistent `sm_100a` megakernel for `layers 6..17 x 3` with inline `multimem` NVLS reductions. |
 
 ---
@@ -123,10 +123,10 @@ Every stage has an objective **Go/No-Go gate** on cheaper hardware before spendi
 - **`S0.3` (`[DONE]` - `EXP-046/047/048/053`) - Per-Visit Micro-Kernel Fusion & Fast Draft (`R1/R2/R3` + `DRAFT-01..04`):**
   - Landed `CL=16` `router_mma` (`-51%`, `-237 us`), `gates_mma` (`-16%`, `-273 us`), `mix_router` prologue fusion (`-24` launches/step, `-87 us`), `R2-A` fast `DFlash2` kernels + high-SM GQA (`-20.8%` draft), `DRAFT-01..04` fused FP8 commit (`15 -> 2` launches, `-14.8%` GB10 draft), and `DpWidthPolicy` (`EXP-049`).
   - *Result on `1x RTX PRO 6000`:* `ALL 73` geomean **`398.4 -> 438.3 tok/s`**, `Thinking c=1` **`412.2 -> 455.0 tok/s`** (`487` med), Live API Code `c=1` **`732.5 tok/s`** (`535.8` thinking on), `quality guard 30/30 PASS` (`450.6` geo).
-- **`S0.3b` (`[TODO]` - `squid5090` 10K Audit) - Pre-`pdl_wait` Hoisting & Post-Loop `lm_head` `pdl_trigger()`:**
-  - Hoist predecessor-independent loads and depth-attention dot products *before* `pdl_wait` inside post-attn / post-MLP kernels (`squid5090` measured `-1.6..-1.7 us/visit` -> `~80-150 us/step` across 48 visits on high-BW GPUs) and defer `pdl_trigger()` post-loop on `lm_head` stage-1 (eliminating stage-2 wait stalls). Direct `T_fixed` cut that transfers 1:1 to `8x B200`!
-- **`S0.3c` (`[TODO]` - `squid5090` 10K Audit) - Opt-In O(1) `PromptLookupIndex` (`min_match_len=16`, Greedy `B=16`):**
-  - Zero-malloc 2-entry hash index (`8,192` ring, `~5 ns` CPU lookup, strictly `T=0` greedy and `min_match_len >= 16` so it avoids `DEAD-08`'s `min_match=4` regression). On verbatim code/RAG/edit copy spans, bypasses neural draft completely (`0 us` draft!) and feeds `B=16` straight into verify, unlocking `10K+ tok/s` bursts even before `S3.1` completes.
+- **`S0.3b` (`[DONE]` - Merged @ `efddfd9`, `EXP-058`) - Pre-`pdl_wait` Hoisting & Post-Loop `lm_head` `pdl_trigger()`:**
+  - Implemented `INGINE_PDL_HOIST=auto|0|1` (default ON): hoisted first weight/scale loads ahead of `pdl_wait_fenced(zero)` in `nvfp4_head`, `gates`, `gemv`, `mix`, and deferred `pdl_trigger()` post-loop in `nvfp4_head.cu` (confirmed in `sm_120a` SASS, `44` regs / `0` spills). Verified A-B-B-A on `1x RTX PRO 6000`: **`-35.3 to -36.0 us/verify`** (`0` variance; chat `553.0->555.8`, code `540.1->542.7 tok/s`), `100%` identical on FP8 greedy, `exact` (`PICO12+CERT`), and `T=0.8` sampled.
+- **`S0.3c` (`[DONE]` - Merged @ `efddfd9`, `EXP-058`) - Opt-In O(1) `PromptLookupIndex` (`min_match_len=16`, Greedy `B=8/16`):**
+  - Zero-malloc 2-way hash ring (`8,192` tokens, `min_match_len=16`, strictly `T=0` greedy, guards negative multimodal image tiles & `>= UNPADDED_VOCAB`). Verified on `1x RTX PRO 6000`: `+1.9%` on verbatim C++ copy (`679.6 -> 692.7 tok/s` `B=8`, `0` regression on normal coding `556.6 vs 556.5`) and drives live `M=16` bursts (`5.45 -> 6.50 tok/verify` with `--spec-widths wide16`).
 - **`S0.4` (`[PARTIAL - Opt-In Only]`) - Solo `M=7..15` Native Fused NVFP4 Top-16 Draft Head:**
   - `project_topk16_small` (`EXP-045`) passed bit-exact (`0` spills) but regressed on 48-SM GB10 (`REG:62` vs `44`) -> kept opt-in (`INGINE_DFLASH2_GEMV_TOPK=1`). Revisit for `M=15` (`BLOCK=16`) on high-SM `sm_100a` / `sm_120a`.
 
@@ -169,8 +169,8 @@ Every stage has an objective **Go/No-Go gate** on cheaper hardware before spendi
   - `Looped2LDFlash2` (`BLOCK=16`, `K=3`, `W=4K-8K`, zero-cost context-KV aliasing, `59` pytests PASS) and `tv_accept` pipeline are merged (`30a662f`, `EXP-053`).
   - Full run: scale on-policy rollouts (`10M-50M` tokens, now `2x` faster via Wave 4.5 prefill) at pretraining-scale LR (`2e-4..5e-4`, `10K-30K` steps), isolating `5L BLOCK=16` vs `Looped 2L BLOCK=16 (K=3)`.
   - *Note (`DEAD-07`):* Never widen pretrained `Gamma = 7` weights without retraining (proven `-4% to -11%` regression).
-- **`S3.2` (`[TODO]` - `$0` Pre-Flight) - Engine `BLOCK = 16` Support (`Decoder`, `SpecLoop`, `DFlash2`):**
-  - Extend `verify_widths` to `{2, 4, 6, 8, 12, 16}` and update `dflash2_fused_selector` (`15 x 16 = 240` edges in 1 block!). Also wire `B=16` verify graph for `S0.3c` `PromptLookupIndex`.
+- **`S3.2` (`[DONE]` - Merged @ `efddfd9`, `EXP-058`) - Engine `BLOCK = 16` Support (`Decoder`, `SpecLoop`, `DFlash2`):**
+  - Extended solo verify widths with `--spec-widths wide16` (`{2, 4, 6, 8, 12, 16}`, opt-in, `+40 MB` VRAM), `M <= 16` across `attn` (`92.8/95.0 KB <= 101 KB` SMEM), `moe` (128-bit `Mask128`, `10.2/9.7 KB` SMEM), `dense`, `nvfp4_head` (single weight-read 2x8 tiles, `58` regs, `0` spills), `cert_head`, `dflash2_selector` (`240` edges in 1 CTA), dynamic `DFlash2` `block_size=8|16`, and `64 B VerifyProposal` (`TP=2` verified). *(Follow-up polish: fuse `gemv`/`gates` `M=16` to single weight-read pass.)*
 - **Stage 3 Gate (offline + live `8x B200`):**
   - Measured `alpha + 1 >= 8.5` on code/math/thinking (vs `4.5-5.5` for `Gamma = 7`).
   - `M = 16` verify overhead on `8x B200` `<= +100 us` vs `M = 8`.

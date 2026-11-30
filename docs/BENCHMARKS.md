@@ -2,7 +2,7 @@
 
 All benchmarks below were measured end-to-end on live hardware running `thinkingmachines/Inkling-2-Mini` (`30B-A3.6B` Looped MoE) with `incoai/Inkling-2-Mini-DFlash2` (`GAMMA=7`, `PREFILL_CHUNK=8192`, Vision ON unless noted).
 
-> **Last updated:** 2026-11-30 (`main@6536cdd`: includes Wave 3 batch `sm_120a` + Wave 4 & Wave 4.5 100% lossless prefill on `1x DGX Spark GB10` and `1x RTX PRO 6000 96 GB`)
+> **Last updated:** 2026-11-30 (`main@efddfd9`: includes Step 1 `BLOCK=16` + PDL hoisting + `PromptLookupIndex`, Wave 3 batch `sm_120a`, and Wave 4 + Wave 4.5 lossless prefill)
 
 ---
 
@@ -86,6 +86,17 @@ Measured via `ingine-batch-bench --dense-fp8 --kv-fp8 --head-nvfp4` (`10/10` CTe
 | **`c = 24`** | `19.3 -> 18.5 ms/step` (**`+4.3%`**) | `30.7 -> 30.3 ms/step` | - |
 | **`c = 32`** | `20.9 -> 19.9 ms/step` (**`+4.8%`**, `1,619 tok/s`) | `32.5 -> 32.2 ms/step` | **`2,477 tok/s`** (`dflash2` graph hits `61/105 = 58%`, `1.8 ms/step` = `5.6%`) |
 | **`c = 64`** | `25.3 -> 24.8 ms/step` (**`+2.0%`**, `2,601 tok/s`) | `40.0 -> 39.2 ms/step` | **`4,106 tok/s`** (`decoder` bypassed graphs `81/115` steps -> next batch target) |
+
+### F. Step 1 (`S3.2` `BLOCK=16` + `S0.3b` PDL Hoisting + `S0.3c` `PromptLookupIndex`, `main@efddfd9`)
+
+Verified on `1x RTX PRO 6000 Blackwell Server Edition` (`600W` cap, `97,887 MiB`, `sm_120a`) and `1x DGX Spark GB10` (`sm_121a`, `0` `memcheck`/`racecheck` errors on all Step-1 kernels):
+
+| Benchmark (`1x RTX PRO 6000 600W`, FP8 + NVFP4 head/draft) | Baseline | **Step 1 (`efddfd9`)** | Delta / Notes |
+|---|---:|---:|---|
+| **`INGINE_PDL_HOIST=0 vs 1` Chat (`512` tok, `fine2` A-B-B-A)** | `553.0 tok/s` (`6.879 ms`) | **`555.8 tok/s`** (`6.844 ms`) | **`-35.3 us/verify`** (`0` variance, `392/392` acc) |
+| **`INGINE_PDL_HOIST=0 vs 1` Code (`512` tok, `fine2` A-B-B-A)** | `540.1 tok/s` (`6.638 ms`) | **`542.7 tok/s`** (`6.602 ms`) | **`-36.0 us/verify`** (`0` variance, `386/386` acc) |
+| **`PromptLookupIndex` Verbatim C++ Copy (`fine2`, `B=8`)** | `679.6 tok/s` (`5.45 tok/v`) | **`692.7 tok/s`** (`5.45 tok/v`) | **`+1.9%`** (`0` regr. on normal code `556.6 vs 556.5`) |
+| **`PromptLookupIndex` + `wide16` (`M=16` Live on `Inkling-2-Mini`)** | `5.45 tok/verify` (`B=8`) | **`6.50 tok/verify`** (`654.2 tok/s`) | **`+19.3%` `tok/v`**, `+40 MB` VRAM (`20.84 GB`, `0` spills) |
 
 ---
 
