@@ -4,6 +4,8 @@
 // empirical distribution of many draws, sample_from_probs and uniform.
 #include "kernels/oracle.h"
 
+#include "kernels/common/pico12.cuh"
+#include "kernels/head/cert_head.h"
 #include "kernels/head/head.h"
 #include "kernels/head/nvfp4_head.h"
 
@@ -12,6 +14,11 @@
 #include <algorithm>
 #include <bit>
 #include <numeric>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+extern char** environ;
 
 using namespace ingine::test;
 namespace head = ingine::kernels::head;
@@ -64,7 +71,7 @@ std::vector<double> probs_oracle(const std::vector<float>& logits, int n, const 
 }
 
 void test_nvfp4_topk16_small(Rng& rng) {
-  constexpr int H = 2304, K = 16, MMax = 8;
+  constexpr int H = 2304, K = 16, MMax = 16;
   using Bf = __nv_bfloat16;
   std::vector<Bf> inputs(MMax * H);
   for (auto& value : inputs) value = float_to_bf16(float(rng.uniform(-0.1, 0.1)));
@@ -91,13 +98,14 @@ void test_nvfp4_topk16_small(Rng& rng) {
       global_ids[row] = shape.mapped ? 2 * (shape.rows - row) + 101 : shape.offset + row;
     DeviceArray<int> map(global_ids);
     std::vector<int> order(shape.rows);
-    for (int m : {1, 4, 7, 8}) {
+    for (int m : {1, 4, 7, 8, 12, 16}) {
+      if (m > 8 && shape.rows > 1031) continue;
       head::project_nvfp4(x.get(), m, H, w, logits.get(), g_stream);
       const auto launch = [&] {
         head::project_nvfp4_topk16_small(x.get(), m, H, w, shape.mapped ? map.get() : nullptr,
                                        values.get(), ids.get(), scratch.get(), g_stream);
       };
-      if (shape.mapped && m == 7) {
+      if (shape.mapped && (m == 7 || m == 16)) {
         cudaGraph_t graph = nullptr;
         cudaGraphExec_t exec = nullptr;
         INGINE_TEST_CUDA(cudaStreamBeginCapture(g_stream, cudaStreamCaptureModeThreadLocal));
@@ -131,6 +139,119 @@ void test_nvfp4_topk16_small(Rng& rng) {
     }
   }
   std::puts("PASS small NVFP4 top-16 scores, IDs, ties and graph replay");
+}
+
+// Emit actual output bytes in a fresh process for each process-cached PDL mode.
+// mix produces the head input on the same nonblocking stream. The split reference
+// uses ordinary launches and independent scratch, including on the final partial tile.
+void wide_head_fixture() {
+  namespace dense = ingine::kernels::dense;
+  constexpr int H = 2304, Rows = 79, Tiles = (Rows + 15) / 16;
+  Rng rng(9251);
+  const auto host_weights = to_bf16(randn(rng, Rows * H, 0.1));
+  DeviceArray<__nv_bfloat16> weights(host_weights);
+  const auto packed = ingine::kernels::pico12::pack_pico12_host(host_weights.data(), Rows, H);
+  DeviceArray<uint8_t> pico(packed.bytes);
+  INGINE_TEST_CUDA(cudaMemcpyAsync(pico.get(), packed.data.get(), packed.bytes, cudaMemcpyHostToDevice, g_stream));
+  DeviceArray<uint8_t> codes(Rows * H / 2), scales(Rows * H / 16);
+  const auto g = head::nvfp4_outer_scale(weights.get(), Rows * H, g_stream);
+  head::nvfp4_pack_rows(weights.get(), Rows, g, codes.get(), scales.get(), g_stream);
+  const head::Nvfp4Matrix w{codes.get(), scales.get(), g, Rows, 0};
+  DeviceArray<float> norm(std::vector<float>(H, 1.f)), bounds(Rows);
+  head::cert_head_bounds(weights.get(), w, bounds.get(), g_stream);
+  DeviceArray<uint8_t> fp8_codes(Rows * H);
+  DeviceArray<float> row_scales(Rows);
+  dense::fp8_rows(weights.get(), Rows, H, fp8_codes.get(), row_scales.get(), g_stream);
+  for (int m : {1, 8, 9, 12, 16}) {
+    DeviceArray<float> base(randn(rng, m * H, 0.5)), logits(m * Rows), ref(m * Rows);
+    DeviceArray<__nv_bfloat16> x(m * H);
+    DeviceArray<head::Candidate> candidates(m), best(m), scratch(m * Tiles), partial(m * Tiles);
+    dense::MixParams mix;
+    mix.base = base.get();
+    mix.M = m;
+    mix.norm_w = norm.get();
+    mix.out_bf16 = x.get();
+    auto chain = [&] {
+      dense::mix(mix, true, g_stream);
+      head::head_nvfp4(x.get(), m, w, logits.get(), candidates.get(), scratch.get(), true, g_stream);
+    };
+    if (m == 12 || m == 16) {
+      cudaGraph_t graph;
+      cudaGraphExec_t exec;
+      INGINE_TEST_CUDA(cudaStreamBeginCapture(g_stream, cudaStreamCaptureModeThreadLocal));
+      chain();
+      INGINE_TEST_CUDA(cudaStreamEndCapture(g_stream, &graph));
+      INGINE_TEST_CUDA(cudaGraphInstantiate(&exec, graph, 0));
+      INGINE_TEST_CUDA(cudaGraphLaunch(exec, g_stream));
+      sync();
+      base.upload(randn(rng, m * H, 0.5));
+      INGINE_TEST_CUDA(cudaGraphLaunch(exec, g_stream));
+      sync();
+      INGINE_TEST_CUDA(cudaGraphExecDestroy(exec));
+      INGINE_TEST_CUDA(cudaGraphDestroy(graph));
+    } else {
+      chain();
+    }
+    for (int first = 0; first < m; first += 8) {
+      head::head_nvfp4(x.get() + first * H, std::min(8, m - first), w, ref.get() + first * Rows,
+                       best.get() + first, partial.get() + first * Tiles, false, g_stream);
+    }
+    sync();
+    const auto actual = logits.download(), expected = ref.download();
+    const auto ids = candidates.download(), want = best.download();
+    INGINE_CHECK(std::memcmp(actual.data(), expected.data(), actual.size() * sizeof(float)) == 0);
+    INGINE_CHECK(std::memcmp(ids.data(), want.data(), ids.size() * sizeof(head::Candidate)) == 0);
+    INGINE_CHECK(std::fwrite(actual.data(), sizeof(float), actual.size(), stdout) == actual.size());
+    INGINE_CHECK(std::fwrite(ids.data(), sizeof(head::Candidate), ids.size(), stdout) == ids.size());
+
+    dense::Matrix fp8{fp8_codes.get(), row_scales.get(), Rows};
+    dense::head(x.get(), m, fp8, logits.get(), true, g_stream);
+    sync();
+    const auto scaled = logits.download();
+    INGINE_CHECK(std::fwrite(scaled.data(), sizeof(float), scaled.size(), stdout) == scaled.size());
+    if (m <= 8) continue;
+    DeviceArray<int> exact_ids(m), cert_ids(m), sampled(m);
+    DeviceArray<std::byte> workspace(head::cert_head_workspace(Rows, m));
+    for (const dense::Matrix exact : {dense::Matrix{weights.get(), nullptr, Rows},
+                                     dense::Matrix{pico.get(), nullptr, Rows, H, &packed.layout}}) {
+      dense::head(x.get(), m, exact, logits.get(), true, g_stream);
+      head::argmax(logits.get(), m, Rows, Rows, exact_ids.get(), g_stream);
+      head::SamplerRng seed{42, 0};
+      head::sample(logits.get(), m, Rows, Rows, {0.f, 0, 1.f}, seed, sampled.get(), g_stream);
+      for (unsigned limit : {0u, unsigned(Rows)}) {
+        head::cert_head(x.get(), m, exact, {w, bounds.get()}, ref.get(), workspace.get(),
+                        cert_ids.get(), g_stream, nullptr, limit);
+        sync();
+        INGINE_CHECK(exact_ids.download() == cert_ids.download());
+      }
+      INGINE_CHECK(exact_ids.download() == sampled.download());
+      const auto dense_logits = logits.download();
+      INGINE_CHECK(std::fwrite(dense_logits.data(), sizeof(float), dense_logits.size(), stdout) == dense_logits.size());
+    }
+  }
+}
+
+std::vector<unsigned char> run_hoist_mode(char* executable, char* mode) {
+  FILE* file = std::tmpfile();
+  INGINE_CHECK(file);
+  posix_spawn_file_actions_t actions;
+  INGINE_CHECK(posix_spawn_file_actions_init(&actions) == 0);
+  INGINE_CHECK(posix_spawn_file_actions_adddup2(&actions, fileno(file), STDOUT_FILENO) == 0);
+  char fixture[] = "--wide-head-fixture";
+  char* args[] = {executable, fixture, mode, nullptr};
+  pid_t pid;
+  INGINE_CHECK(posix_spawnp(&pid, executable, &actions, nullptr, args, environ) == 0);
+  INGINE_CHECK(posix_spawn_file_actions_destroy(&actions) == 0);
+  int status;
+  INGINE_CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  INGINE_CHECK(std::fseek(file, 0, SEEK_END) == 0);
+  const long size = std::ftell(file);
+  INGINE_CHECK(size > 0);
+  std::rewind(file);
+  std::vector<unsigned char> bits(static_cast<size_t>(size));
+  INGINE_CHECK(std::fread(bits.data(), 1, bits.size(), file) == bits.size());
+  INGINE_CHECK(std::fclose(file) == 0);
+  return bits;
 }
 
 bool test_argmax(Rng& rng) {
@@ -401,9 +522,19 @@ bool test_fast_distribution(Rng& rng) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   if (skip_without_gpu()) return kSkip;
   INGINE_TEST_CUDA(cudaStreamCreateWithFlags(&g_stream, cudaStreamNonBlocking));
+  if (argc == 3 && std::strcmp(argv[1], "--wide-head-fixture") == 0) {
+    INGINE_CHECK(setenv("INGINE_PDL_HOIST", argv[2], 1) == 0);
+    wide_head_fixture();
+    INGINE_TEST_CUDA(cudaStreamDestroy(g_stream));
+    return 0;
+  }
+  char off[] = "0", on[] = "1";
+  const auto baseline = run_hoist_mode(argv[0], off);
+  INGINE_CHECK(baseline == run_hoist_mode(argv[0], on));
+  std::puts("PASS wide head split reference and bit-exact PDL modes");
   Rng rng(31337);
   test_nvfp4_topk16_small(rng);
   bool ok = test_argmax(rng);

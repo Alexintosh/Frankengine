@@ -48,6 +48,17 @@ struct GateArgs {
   uint32_t zero;            // 0 (opaque to the compiler: pdl_wait_fenced)
 };
 
+// Only the 9..16 dispatch needs a runtime distance between gate planes.
+struct GateTileArgs : GateArgs {
+  int tokens;
+};
+
+template <int M, class Args>
+__device__ __forceinline__ size_t gate_row(const Args& a, int gate) {
+  if constexpr (std::is_same_v<Args, GateTileArgs>) return size_t(gate) * a.tokens;
+  else return size_t(gate) * M;
+}
+
 template <int CL, bool FG32>
 struct GateCfg {
   static constexpr int RPC = RANK / CL;           // down rows per CTA
@@ -97,8 +108,8 @@ __device__ __forceinline__ void exchange_squares(float (&sq)[M], float* red, flo
   mb_wait(mb);
 }
 
-template <int CL, bool FG32, int M>
-__global__ void __launch_bounds__(GateCfg<CL, FG32>::NT) gates_kernel(GateArgs a) {
+template <int CL, bool FG32, int M, bool Hoist = false, class Args = GateArgs>
+__global__ void __launch_bounds__(GateCfg<CL, FG32>::NT) gates_kernel(Args a) {
   using C = GateCfg<CL, FG32>;
   constexpr int DCH = H / (8 * 32);  // 9 chunks of 8 down weights per lane
   constexpr int XPT = H / C::NT;     // inputs per thread per half when staging x
@@ -124,8 +135,9 @@ __global__ void __launch_bounds__(GateCfg<CL, FG32>::NT) gates_kernel(GateArgs a
   const int g = blockIdx.x / CL;
   const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
   const int rl = warp >> 1, half = warp & 1;  // down projection: warp = (row_local, half)
-  const float* hg = a.h + (a.h_shared ? size_t(0) : size_t(g) * M * H);
-  const float* mg = a.msg + size_t(g) * M * H;
+  const size_t first_row = gate_row<M>(a, g);
+  const float* hg = a.h + (a.h_shared ? size_t(0) : first_row * H);
+  const float* mg = a.msg + first_row * H;
   const uint32_t mb_g = smem_u32(&mbar[0]), mb_s = smem_u32(&mbar[1]);
   if (t == 0) {
     mb_init(mb_g);
@@ -151,6 +163,12 @@ __global__ void __launch_bounds__(GateCfg<CL, FG32>::NT) gates_kernel(GateArgs a
     for (int i = 0; i < DCH; ++i) wv[r][i] = l2::ld_stream<WEIGHT_L2>(wr + (i * 32 + lane) * 8, wpol);
   }
 
+  float nw[C::PASSES];
+  if constexpr (Hoist) {
+#pragma unroll
+    for (int pass = 0; pass < C::PASSES; ++pass)
+      if (t < C::TILE_C) nw[pass] = __ldg(a.norm_w + gate_channel + pass * C::TILE_C + t);
+  }
   pdl_wait_fenced(a.zero);
   pdl_trigger();
 
@@ -226,7 +244,7 @@ __global__ void __launch_bounds__(GateCfg<CL, FG32>::NT) gates_kernel(GateArgs a
   }
 
   const bool own = t < C::TILE_C;
-  float gated[C::PASSES][M], nw[C::PASSES], sq[M] = {};
+  float gated[C::PASSES][M], sq[M] = {};
 #pragma unroll
   for (int pass = 0; pass < C::PASSES; ++pass) {
     if (pass > 0) {
@@ -241,7 +259,7 @@ __global__ void __launch_bounds__(GateCfg<CL, FG32>::NT) gates_kernel(GateArgs a
         hv[m] = hg[size_t(m) * H + c];
         mv[m] = mg[size_t(m) * H + c];
       }
-      nw[pass] = a.norm_w[size_t(g) * H + c];
+      if constexpr (!Hoist) nw[pass] = a.norm_w[size_t(g) * H + c];
     }
     asm volatile("cp.async.wait_all;" ::: "memory");
     __syncthreads();  // forget/gain weights from all threads' copies are visible
@@ -281,7 +299,7 @@ __global__ void __launch_bounds__(GateCfg<CL, FG32>::NT) gates_kernel(GateArgs a
         const float v = (1.f - tanhf(df[m])) * hv[m] + tanhf(dg[m]) * mv[m];
         gated[pass][m] = v;
         sq[m] = pass == 0 ? v * v : fmaf(v, v, sq[m]);
-        if (a.out_f32) a.out_f32[(size_t(g) * M + m) * H + c] = v;
+        if (a.out_f32) a.out_f32[(first_row + m) * H + c] = v;
       }
     }
   }
@@ -299,7 +317,7 @@ __global__ void __launch_bounds__(GateCfg<CL, FG32>::NT) gates_kernel(GateArgs a
 #pragma unroll
       for (int pass = 0; pass < C::PASSES; ++pass) {
         const int c = c0 + pass * C::TILE_C + t;
-        a.out_bf16[(size_t(g) * M + m) * H + c] = __float2bfloat16_rn(gated[pass][m] * rinv * nw[pass]);
+        a.out_bf16[(first_row + m) * H + c] = __float2bfloat16_rn(gated[pass][m] * rinv * nw[pass]);
       }
     }
   }
@@ -307,8 +325,8 @@ __global__ void __launch_bounds__(GateCfg<CL, FG32>::NT) gates_kernel(GateArgs a
 
 constexpr int GATE_MMA_WARPS = 9, GATE_MMA_THREADS = 32 * GATE_MMA_WARPS;
 
-template <int CL, int M>
-__global__ void __launch_bounds__(GATE_MMA_THREADS) gates_mma_kernel(GateArgs a) {
+template <int CL, int M, bool Hoist = false, class Args = GateArgs>
+__global__ void __launch_bounds__(GATE_MMA_THREADS) gates_mma_kernel(Args a) {
   using C = GateCfg<CL, false>;
   constexpr int NW = GATE_MMA_WARPS, NT = GATE_MMA_THREADS;
   constexpr int KPARTS = CL / (RANK / 16), KCTA = 2 * H / KPARTS, KW = KCTA / NW;
@@ -336,8 +354,9 @@ __global__ void __launch_bounds__(GATE_MMA_THREADS) gates_mma_kernel(GateArgs a)
   const int tile = rank / KPARTS, part = rank % KPARTS;
   const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
   const int row = lane >> 2, pair = lane & 3;
-  const float* hg = a.h + (a.h_shared ? size_t(0) : size_t(g) * M * H);
-  const float* mg = a.msg + size_t(g) * M * H;
+  const size_t first_row = gate_row<M>(a, g);
+  const float* hg = a.h + (a.h_shared ? size_t(0) : first_row * H);
+  const float* mg = a.msg + first_row * H;
   const int c0 = rank * C::CPC;
   const uint32_t mb_d = smem_u32(&mbar[0]), mb_g = smem_u32(&mbar[1]), mb_s = smem_u32(&mbar[2]);
   if (t == 0) {
@@ -365,6 +384,12 @@ __global__ void __launch_bounds__(GATE_MMA_THREADS) gates_mma_kernel(GateArgs a)
     bw[i] = l2::ld_stream<WEIGHT_L2>(wb + k, wpol);
   }
 
+  float norm[C::PASSES];
+  if constexpr (Hoist) {
+#pragma unroll
+    for (int pass = 0; pass < C::PASSES; ++pass)
+      if (t < C::TILE_C) norm[pass] = __ldg(a.norm_w + gate_channel + pass * C::TILE_C + t);
+  }
   pdl_wait_fenced(a.zero);
   pdl_trigger();
 
@@ -500,18 +525,18 @@ __global__ void __launch_bounds__(GATE_MMA_THREADS) gates_mma_kernel(GateArgs a)
   // Transpose the warp fragments back to one thread per channel for the same RMS exchange as the scalar
   // kernel. The optional FP32 output is the gated mix before normalization.
   const bool own = t < C::TILE_C;
-  float values[C::PASSES][M], norm[C::PASSES], sq[M] = {};
+  float values[C::PASSES][M], sq[M] = {};
   if (own) {
 #pragma unroll
     for (int pass = 0; pass < C::PASSES; ++pass) {
       const int c = pass * C::TILE_C + t, channel = c0 + c;
-      norm[pass] = a.norm_w[size_t(g) * H + channel];
+      if constexpr (!Hoist) norm[pass] = a.norm_w[size_t(g) * H + channel];
 #pragma unroll
       for (int m = 0; m < M; ++m) {
         const float v = gated[m][c];
         values[pass][m] = v;
         sq[m] = pass == 0 ? v * v : fmaf(v, v, sq[m]);
-        if (a.out_f32) a.out_f32[(size_t(g) * M + m) * H + channel] = v;
+        if (a.out_f32) a.out_f32[(first_row + m) * H + channel] = v;
       }
     }
   }
@@ -526,23 +551,26 @@ __global__ void __launch_bounds__(GATE_MMA_THREADS) gates_mma_kernel(GateArgs a)
 #pragma unroll
       for (int pass = 0; pass < C::PASSES; ++pass) {
         const int c = c0 + pass * C::TILE_C + t;
-        a.out_bf16[(size_t(g) * M + m) * H + c] = __float2bfloat16_rn(values[pass][m] * rinv * norm[pass]);
+        a.out_bf16[(first_row + m) * H + c] = __float2bfloat16_rn(values[pass][m] * rinv * norm[pass]);
       }
     }
   }
 }
 
-template <int CL, bool FG32, bool MMA = false>
-void launch_gates(int G, int M, const GateArgs& a, bool pdl, cudaStream_t stream) {
+template <int CL, bool FG32, bool MMA = false, class Args>
+void launch_gates(int G, int M, const Args& a, bool pdl, cudaStream_t stream) {
   using C = GateCfg<CL, FG32>;
+  const bool hoist = pdl && pdl_hoist_enabled();
   auto go = [&](auto mc) {
     constexpr int MM = decltype(mc)::value;
     if constexpr (MMA && MM >= 2) {
       static_assert(!MMA || !FG32);
       constexpr int SMEM = C::SMEM + sizeof(float[MM][C::CPC]);
-      launch_ex(gates_mma_kernel<CL, MM>, dim3(G * CL), GATE_MMA_THREADS, SMEM, CL, pdl, stream, a);
+      auto kernel = hoist ? gates_mma_kernel<CL, MM, true, Args> : gates_mma_kernel<CL, MM, false, Args>;
+      launch_ex(kernel, dim3(G * CL), GATE_MMA_THREADS, SMEM, CL, pdl, stream, a);
     } else {
-      launch_ex(gates_kernel<CL, FG32, MM>, dim3(G * CL), C::NT, C::SMEM, CL, pdl, stream, a);
+      auto kernel = hoist ? gates_kernel<CL, FG32, MM, true, Args> : gates_kernel<CL, FG32, MM, false, Args>;
+      launch_ex(kernel, dim3(G * CL), C::NT, C::SMEM, CL, pdl, stream, a);
     }
   };
   switch (M) {
@@ -554,7 +582,7 @@ void launch_gates(int G, int M, const GateArgs& a, bool pdl, cudaStream_t stream
     case 6: go(std::integral_constant<int, 6>{}); break;
     case 7: go(std::integral_constant<int, 7>{}); break;
     case 8: go(std::integral_constant<int, 8>{}); break;
-    default: require(false, "message_gates: M must be in 1..8");
+    default: require(false, "message_gates: token tile must be in 1..8");
   }
 }
 
@@ -596,7 +624,7 @@ int gates_cluster_size() {
 void message_gates(const float* h, bool h_shared, const float* msg, int G, int M, const __nv_bfloat16* w_down,
                    const void* w_forget, const void* w_gain, bool fg_fp32, const float* norm_w,
                    __nv_bfloat16* out_bf16, float* out_f32, bool pdl, cudaStream_t stream) {
-  require(G >= 1 && G <= 3 && M >= 1 && M <= 8, "message_gates: G in 1..3, M in 1..8");
+  require(G >= 1 && G <= 3 && M >= 1 && M <= 16, "message_gates: G in 1..3, M in 1..16");
   require(h && msg && w_down && w_forget && w_gain && norm_w && out_bf16, "message_gates: null argument");
   GateArgs a;
   a.h = h;
@@ -612,14 +640,27 @@ void message_gates(const float* h, bool h_shared, const float* msg, int G, int M
   const bool c16 = gates_cluster_size() == 16;
   const char* mma = (!fg_fp32 && M >= 2) ? std::getenv("INGINE_GATES_MMA") : nullptr;
   const bool use_mma = !fg_fp32 && M >= 2 && (mma ? mma[0] != '0' : c16);
-  if (c16) {
-    if (use_mma) launch_gates<16, false, true>(G, M, a, pdl, stream);
-    else if (fg_fp32) launch_gates<16, true>(G, M, a, pdl, stream);
-    else launch_gates<16, false>(G, M, a, pdl, stream);
+  auto launch = [&](int count, const auto& tile) {
+    if (c16) {
+      if (use_mma) launch_gates<16, false, true>(G, count, tile, pdl, stream);
+      else if (fg_fp32) launch_gates<16, true>(G, count, tile, pdl, stream);
+      else launch_gates<16, false>(G, count, tile, pdl, stream);
+    } else {
+      if (use_mma) launch_gates<8, false, true>(G, count, tile, pdl, stream);
+      else if (fg_fp32) launch_gates<8, true>(G, count, tile, pdl, stream);
+      else launch_gates<8, false>(G, count, tile, pdl, stream);
+    }
+  };
+  if (M <= 8) {
+    launch(M, a);
   } else {
-    if (use_mma) launch_gates<8, false, true>(G, M, a, pdl, stream);
-    else if (fg_fp32) launch_gates<8, true>(G, M, a, pdl, stream);
-    else launch_gates<8, false>(G, M, a, pdl, stream);
+    GateTileArgs tile{a, M};
+    launch(8, tile);
+    tile.h += 8 * H;
+    tile.msg += 8 * H;
+    tile.out_bf16 += 8 * H;
+    if (tile.out_f32) tile.out_f32 += 8 * H;
+    launch(M - 8, tile);
   }
 }
 

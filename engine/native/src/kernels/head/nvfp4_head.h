@@ -36,7 +36,7 @@ void project_nvfp4(const __nv_bfloat16* x, int M, int cols, Nvfp4Matrix w, float
 void project_nvfp4_bf16(const __nv_bfloat16* x, int M, int cols, Nvfp4Matrix w,
                         __nv_bfloat16* out, cudaStream_t stream);
 
-// BF16-rounded top-16 for 1..8 tokens, with ties ordered by ascending ID.
+// BF16-rounded top-16 for 1..16 tokens, with ties ordered by ascending ID.
 // Mapped IDs are global; otherwise the output ID is w.v_begin + row.
 std::size_t nvfp4_topk16_small_workspace(int M, int rows);
 void project_nvfp4_topk16_small(const __nv_bfloat16* x, int M, int cols, Nvfp4Matrix w, const int* token_ids,

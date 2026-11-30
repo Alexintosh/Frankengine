@@ -41,6 +41,7 @@ struct DeviceArray {
   }
 };
 
+template <int G>
 void selector_parity() {
   constexpr int V = 61, R = 256;
   Rng rng(527);
@@ -76,7 +77,7 @@ void selector_parity() {
     succ.upload(successors);
 
     kd::dflash2_greedy_selector(ids.data, unary.data, proj.data, pred.data, succ.data, anchor.data,
-                                lattice.data, legacy_tokens.data, nullptr, legacy_conf.data);
+                                lattice.data, legacy_tokens.data, nullptr, legacy_conf.data, G);
     INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
     const auto ref_tokens = legacy_tokens.download();
     const auto ref_conf = legacy_conf.download();
@@ -84,7 +85,7 @@ void selector_parity() {
       for (int i = 0; i < G; ++i) INGINE_CHECK(ref_tokens[i] == candidates[i * K]);
     for (bool cumulative : {false, true}) {
       kd::dflash2_fused_selector(ids.data, unary.data, proj.data, pred.data, succ.data, anchor.data,
-                                  fused_tokens.data, fused_conf.data, cumulative, nullptr, nullptr, {}, nullptr);
+                                  fused_tokens.data, fused_conf.data, cumulative, nullptr, nullptr, {}, nullptr, 1.f, G);
       INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
       INGINE_CHECK(fused_tokens.download() == ref_tokens);
       const auto conf = fused_conf.download();
@@ -105,9 +106,9 @@ void selector_parity() {
     seed.upload(std::span(&sample_seed, 1));
     kd::dflash2_lattice_selector(ids.data, unary.data, proj.data, pred.data, succ.data, anchor.data,
                                  lattice.data, legacy_tokens.data, legacy_conf.data, true,
-                                 temp.data, seed.data, old_support, nullptr);
+                                 temp.data, seed.data, old_support, nullptr, 1.f, G);
     kd::dflash2_fused_selector(ids.data, unary.data, proj.data, pred.data, succ.data, anchor.data,
-                               fused_tokens.data, fused_conf.data, true, temp.data, seed.data, support, nullptr);
+                               fused_tokens.data, fused_conf.data, true, temp.data, seed.data, support, nullptr, 1.f, G);
     INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
     const auto sampled_ids = support_ids.download();
     const auto sampled_probs = support_probs.download();
@@ -134,7 +135,19 @@ void selector_parity() {
         INGINE_CHECK(sampled_ids[edge * K + j] == candidates[edge * K + j]);
         INGINE_CHECK(std::abs(sampled_probs[edge * K + j] - weights[j] / total) < 2e-7);
       }
+      std::uint64_t bits = sample_seed + (edge + 1) * 0x9e3779b97f4a7c15ull;
+      bits = (bits ^ (bits >> 30)) * 0xbf58476d1ce4e5b9ull;
+      bits = (bits ^ (bits >> 27)) * 0x94d049bb133111ebull;
+      double draw = double((bits ^ (bits >> 31)) >> 11) * 0x1p-53 * total;
+      int expected = 0;
+      for (int j = 0; j < K; ++j) {
+        if (weights[j] == 0.0) continue;
+        expected = j;
+        draw -= weights[j];
+        if (draw < 0.0) break;
+      }
       previous = chosen[edge];
+      INGINE_CHECK(previous == expected);
       INGINE_CHECK(previous >= 0 && previous < K);
       INGINE_CHECK(tokens[edge] == candidates[edge * K + previous]);
       INGINE_CHECK(sampled_probs[edge * K + previous] > 0.f);
@@ -144,6 +157,7 @@ void selector_parity() {
   }
 }
 
+template <int G>
 void selector_edge_scale_parity() {
   constexpr int R = 256;
   std::array<int, G * K> candidates;
@@ -176,16 +190,16 @@ void selector_edge_scale_parity() {
 
   for (float temperature : {0.f, 0.8f}) {
     temp.upload(std::span(&temperature, 1));
-    auto run = [&](bool fused, auto... scale) {
+    auto run = [&](bool fused, float scale = 1.f) {
       for (auto* buffer : {&tokens.storage, &confidence.storage, &support_ids.storage, &probs.storage, &picked.storage})
         buffer->fill(0x5a);
       if (fused)
         kd::dflash2_fused_selector(ids.data, unary.data, proj.data, pred.data, succ.data, anchor.data,
-                                   tokens.data, confidence.data, false, temp.data, seed.data, support, nullptr, scale...);
+                                   tokens.data, confidence.data, false, temp.data, seed.data, support, nullptr, scale, G);
       else
         kd::dflash2_lattice_selector(ids.data, unary.data, proj.data, pred.data, succ.data, anchor.data,
                                      lattice.data, tokens.data, confidence.data, false,
-                                     temp.data, seed.data, support, nullptr, scale...);
+                                     temp.data, seed.data, support, nullptr, scale, G);
       INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
       // Compare the floating-point outputs as bit patterns (including unused greedy support).
       auto bits = [](const DeviceArray<float>& values) {
@@ -206,6 +220,23 @@ void selector_edge_scale_parity() {
       if (scale == 1.f) {
         INGINE_CHECK(materialized == defaults);
         INGINE_CHECK(std::memcmp(scores.data(), default_scores.data(), lattice.storage.bytes) == 0);
+      }
+      int previous = 0;
+      for (int edge = 0; edge < G; ++edge) {
+        int best = 0;
+        float best_score = -std::numeric_limits<float>::infinity();
+        for (int j = 0; j < K; ++j) {
+          const float corr = (edge ? 1 + previous % 3 : 1) * (0.5f * (j - 8));
+          const float score = 30.f * std::tanh((logits[edge * K + j] + scale * corr) / 30.f);
+          if (score > best_score) {
+            best_score = score;
+            best = j;
+          }
+        }
+        if (temperature == 0.f) {
+          INGINE_CHECK(std::get<0>(materialized)[edge] == best);
+          previous = best;
+        }
       }
       for (int edge = 0; edge < G; ++edge)
         for (int prev = 0; prev < K; ++prev)
@@ -425,7 +456,10 @@ void dp_width_policy_reference() {
   check({4, {-1, 2, 8, 9}}, dp, 0);
   check({2, {-1, 9}}, dp, 0);
   check({}, dp, 0);
-  verify_proposal(nullptr, ids.data, threshold, {9, {2}}, 0, proposal.data, stream, dp);
+  verify_proposal(nullptr, ids.data, threshold, {17, {2}}, 0, proposal.data, stream, dp);
+  INGINE_TEST_CUDA(cudaStreamSynchronize(stream));
+  INGINE_CHECK(proposal.download().front().width == 2);
+  verify_proposal(nullptr, ids.data, threshold, {1, {2}}, 0, proposal.data, stream, dp);
   INGINE_TEST_CUDA(cudaStreamSynchronize(stream));
   INGINE_CHECK(proposal.download().front().width == 2);
   // Cancellation must also work before any drafts or confidence are available.
@@ -793,8 +827,10 @@ int main(int argc, char** argv) {
     return 0;
   }
   if (skip_without_gpu()) return kSkip;
-  selector_parity();
-  selector_edge_scale_parity();
+  selector_parity<G>();
+  selector_parity<kd::DFLASH2_MAX_SLOTS>();
+  selector_edge_scale_parity<G>();
+  selector_edge_scale_parity<kd::DFLASH2_MAX_SLOTS>();
   dp_width_policy_reference();
   batch_selector_parity();
   acceptance_edges();

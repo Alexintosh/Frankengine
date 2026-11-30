@@ -38,6 +38,7 @@ class DFlash2 {
   void bind_sharded_head(DFlash2Head& head, const __nv_bfloat16* embed, const float* embed_norm);
   void bind_backbone_only(const __nv_bfloat16* embed, const float* embed_norm);
   bool is_sharded() const;
+  int block_size() const;
   int tp_size() const;
   int tp_rank() const;
   void warmup();
@@ -90,9 +91,11 @@ class DFlash2 {
 
 class DFlash2Head {
  public:
-  DFlash2Head(TpRuntime& tp, kernels::head::Nvfp4Matrix matrix, cudaStream_t stream);
+  DFlash2Head(TpRuntime& tp, kernels::head::Nvfp4Matrix matrix, cudaStream_t stream,
+              int block_size = DFlash2::block);
   ~DFlash2Head();
   void run(const __nv_bfloat16* hidden = nullptr, bool replicated = false, bool run_merge = true);
+  int block_size() const;
   const int* ids() const;
   const float* values() const;
 

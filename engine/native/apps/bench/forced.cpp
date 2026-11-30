@@ -1,6 +1,6 @@
 // Teacher-forced replay: the engine runs its real decode loop along a fixed output (Sampling::forced), so
 // builds and settings are compared on identical text. Speculative rounds are traced (verify width, accepted
-// drafts, the run all 7 drafts would have reached, GPU ms of the verify and of the draft) and summarised per
+// drafts, the run all drafts would have reached, GPU ms of the verify and of the draft) and summarised per
 // output kind; the oracle estimate re-prices every round at the width that verifies exactly its run + 1.
 // With a free seed the items' prompts are continued freely instead (run_free): sampled speed and tokens/verify.
 #include "forced.h"
@@ -37,7 +37,7 @@ std::vector<int> kinds_of(const std::vector<std::int32_t>& out) {
   return kinds;
 }
 
-constexpr int WIDTHS = 9;  // widths 0..8
+constexpr int WIDTHS = 17;  // widths 0..16
 
 struct Totals {
   long items = 0, tokens = 0, rounds = 0, round_tokens = 0, first_rejected = 0, oracle_tokens = 0;
@@ -62,40 +62,41 @@ struct Totals {
 // Oracle and verify-all estimates for rounds `tr` priced with the measured verify ms per width of `all`
 // (overall means) and this set's own draft ms and per-round host/other overhead.
 void estimates(const Totals& t, const Totals& all, const std::vector<model::SpecRoundRecord>& tr, double& oracle_tps,
-               double& all8_tps, model::SpecWidths widths) {
-  oracle_tps = all8_tps = 0;
+               double& verify_all_tps, model::SpecWidths widths) {
+  oracle_tps = verify_all_tps = 0;
   if (t.rounds == 0) return;
   const double overhead_ms = std::max(0.0, (t.seconds * 1e3 - t.draft_ms - t.verify_ms) / double(t.rounds));
   auto vms = [&](int w) { return all.width_rounds[w] ? all.width_verify_ms[w] / double(all.width_rounds[w]) : 0.0; };
   double o_ms = 0, a_ms = 0, o_tok = 0, a_tok = 0;
   bool has_oracle_timings = true;
   const auto grid = model::verify_width_grid(widths);
+  const int max_width = grid.back();
   for (const auto& r : tr) {
     const double base = overhead_ms + r.draft_ms;
     const int width = *std::lower_bound(grid.begin(), grid.end(), r.accepted_all + 1);
     has_oracle_timings &= all.width_rounds[width] > 0;
     o_ms += base + vms(width);
     o_tok += r.accepted_all + 1;
-    a_ms += base + vms(8);
+    a_ms += base + vms(max_width);
     a_tok += r.accepted_all + 1;
   }
   if (has_oracle_timings) oracle_tps = o_tok / (o_ms / 1e3);
-  if (all.width_rounds[8]) all8_tps = a_tok / (a_ms / 1e3);
+  if (all.width_rounds[max_width]) verify_all_tps = a_tok / (a_ms / 1e3);
 }
 
 void print_totals(const char* name, const Totals& t, const Totals& all, const std::vector<model::SpecRoundRecord>& tr, model::SpecWidths widths) {
   const double tps = t.seconds > 0 ? double(t.tokens) / t.seconds : 0;
   std::printf("%-28s %6ld tok  %7.1f tok/s", name, t.tokens, tps);
   if (t.rounds) {
-    double oracle = 0, all8 = 0;
-    estimates(t, all, tr, oracle, all8, widths);
+    double oracle = 0, verify_all = 0;
+    estimates(t, all, tr, oracle, verify_all, widths);
     std::printf("  %5.2f tok/verify  first-rejected %4.1f%%  draft %.3f ms  verify %.3f ms  widths", double(t.round_tokens) / t.rounds,
                 100.0 * t.first_rejected / t.rounds, t.draft_ms / t.rounds, t.verify_ms / t.rounds);
     for (int w : model::verify_width_grid(widths))
       std::printf(" %d:%4.1f%%/%.2ft", w, 100.0 * t.width_rounds[w] / t.rounds,
                   t.width_rounds[w] ? double(t.width_tokens[w]) / t.width_rounds[w] : 0.0);
     std::printf("  oracle-width %.1f tok/s (%.2f tok/verify), verify-all %.1f tok/s", oracle,
-                double(t.oracle_tokens) / t.rounds, all8);
+                double(t.oracle_tokens) / t.rounds, verify_all);
   }
   std::printf("\n");
 }
@@ -105,8 +106,8 @@ nlohmann::ordered_json to_json(const Totals& t, const Totals& all, const std::ve
   j["tokens"] = t.tokens;
   j["tok_s"] = t.seconds > 0 ? double(t.tokens) / t.seconds : 0;
   if (t.rounds) {
-    double oracle = 0, all8 = 0;
-    estimates(t, all, tr, oracle, all8, widths);
+    double oracle = 0, verify_all = 0;
+    estimates(t, all, tr, oracle, verify_all, widths);
     j["rounds"] = t.rounds;
     j["tokens_per_verify"] = double(t.round_tokens) / t.rounds;
     j["first_rejected"] = double(t.first_rejected) / t.rounds;
@@ -120,7 +121,7 @@ nlohmann::ordered_json to_json(const Totals& t, const Totals& all, const std::ve
     }
     j["oracle_tokens_per_verify"] = double(t.oracle_tokens) / t.rounds;
     j["oracle_tok_s"] = oracle;
-    j["verify_all_tok_s"] = all8;
+    j["verify_all_tok_s"] = verify_all;
   }
   return j;
 }
@@ -138,7 +139,7 @@ struct Item {
 // at the temperature, with the sampler seeded by `seed`.
 std::string run_free(model::Generator& gen, const std::string& path, const std::vector<Item>& list,
                      model::Sampling sampling, int seed, const std::string& trace_path, std::ostream* audit,
-                     std::span<const std::int32_t> stop_ids) {
+                     std::span<const std::int32_t> stop_ids, model::SpecWidths widths) {
   long items = 0, tokens = 0, rounds = 0, accepted = 0;
   double seconds = 0;
   sampling.seed = std::uint64_t(seed);
@@ -173,7 +174,7 @@ std::string run_free(model::Generator& gen, const std::string& path, const std::
       row["seconds"] = st.decode_seconds;
       row["spec_rounds"] = st.spec_rounds;
       row["spec_accepted"] = st.spec_accepted;
-      std::array<int, 8> histogram{};
+      std::vector<int> histogram(model::verify_width_grid(widths).back());
       double draft_ms = 0, verify_ms = 0;
       int verify_rows = 0, unused_rows = 0;
       for (const auto& round : st.spec_trace) {
@@ -221,13 +222,16 @@ std::string run_free(model::Generator& gen, const std::string& path, const std::
 void write_spec_audit(std::ostream& out, const std::string& prompt, const model::Sampling& sampling,
                       const model::GenerateStats& stats) {
   for (const auto& r : stats.spec_audit) {
+    const auto active_slots = [&](const auto& values) {
+      return std::vector(values.begin(), values.begin() + r.draft_slots);
+    };
     const nlohmann::ordered_json row = {
         {"prompt", prompt}, {"seed", sampling.seed.value_or(0)}, {"top_p", sampling.top_p}, {"top_k", sampling.top_k},
         {"round_index", r.round_index}, {"position", r.position}, {"width", r.width}, {"eligible", r.eligible},
         {"accepted", r.accepted}, {"emitted", r.emitted}, {"trimmed", r.trimmed}, {"probed_m8", r.probed_m8},
         {"sampled", r.sampled}, {"temperature", r.temperature}, {"teacher_forced", r.teacher_forced},
-        {"cumulative_confidence", r.cumulative_confidence}, {"conf", r.conf}, {"in_support", r.in_support},
-        {"target_mass", r.target_mass}, {"overlap", r.overlap}, {"picked_p", r.picked_p}, {"picked_q", r.picked_q}};
+        {"cumulative_confidence", r.cumulative_confidence}, {"conf", active_slots(r.conf)}, {"in_support", active_slots(r.in_support)},
+        {"target_mass", active_slots(r.target_mass)}, {"overlap", active_slots(r.overlap)}, {"picked_p", active_slots(r.picked_p)}, {"picked_q", active_slots(r.picked_q)}};
     out << row.dump() << '\n';
   }
   out.flush();
@@ -266,7 +270,7 @@ std::string run_forced(model::Generator& gen, const std::string& path, model::Sa
     list.push_back(std::move(item));
     if (items > 0 && int(list.size()) == items) break;
   }
-  if (free_seed >= 0) return run_free(gen, path, list, sampling, free_seed, trace_path, audit, suite.stop_ids);
+  if (free_seed >= 0) return run_free(gen, path, list, sampling, free_seed, trace_path, audit, suite.stop_ids, widths);
 
   Totals total, kinds[NKINDS];
   std::vector<model::SpecRoundRecord> trace_all, trace_kind[NKINDS];

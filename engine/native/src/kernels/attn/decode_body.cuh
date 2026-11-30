@@ -59,8 +59,8 @@
             const float* w = kv ? p.v_conv : p.k_conv;
             cp16(sm + L::W + 4 * i, FULL ? w + (q / (D / 4)) * CONV_C + g * D + 4 * (q % (D / 4)) : w + (g * D + q) * 4);
         }
-        for (int i = tid; i < DREL * 2; i += NT)  // rel_proj[:, 0..7]: the new keys' distances
-            cp16(sm + L::RELP0 + 4 * i, p.rel_proj + (i / 2) * EXT + 4 * (i % 2));
+        for (int i = tid; i < DREL * (L::NEAR / 4); i += NT)  // relative projections for the new keys
+            cp16(sm + L::RELP0 + 4 * i, p.rel_proj + (i / (L::NEAR / 4)) * EXT + 4 * (i % (L::NEAR / 4)));
     }
     if constexpr (!split) {
         p0 = int(ld_s64(p.pos));
@@ -170,7 +170,7 @@
             for (int i = tid; i < DREL * NE; i += NT) {
                 const int c2 = i / NE, e = i % NE, d = dbase + e;
                 const bool ok = d >= 0 && d < EXT;
-                cp4z(srp + (st * DREL + c2) * (KT + MAXM) + e, p.rel_proj + c2 * EXT + (ok ? d : 0), ok);
+                cp4z(srp + (st * DREL + c2) * (KT + L::NEAR) + e, p.rel_proj + c2 * EXT + (ok ? d : 0), ok);
             }
         }
         asm volatile("cp.async.commit_group;" ::: "memory");
@@ -243,7 +243,7 @@
         }
     }
 
-    if constexpr (M > 1 && RawTiles) {  // staged inputs as the oldest group, then the first NRAW tiles behind them
+    if constexpr (M > 1 && M <= MAXM && RawTiles) {  // staged inputs as the oldest group, then the first NRAW tiles behind them
         asm volatile("cp.async.commit_group;" ::: "memory");
 #pragma unroll 1
         for (int t = 0; t < NRAW; ++t) issue_raw(t);
@@ -252,7 +252,7 @@
     } else {
         asm volatile("cp.async.wait_all;" ::: "memory");
         __syncthreads();
-        if constexpr (M > 1) {
+        if constexpr (M > 1 && M <= MAXM) {
             if (rank * KT < L_old) issue(0, rank * KT);  // in flight during q / rel and the owner's work
         }
     }
@@ -403,6 +403,16 @@
         __syncthreads();
     }
 
+    if constexpr (M > MAXM) {
+        // K/V tiles alias input staging, which all threads have finished reading.
+        if constexpr (RawTiles) {
+#pragma unroll
+            for (int t = 0; t < NRAW; ++t) issue_raw(t);
+        } else {
+            if (rank * KT < L_old) issue(0, rank * KT);
+        }
+    }
+
     // ---- attention over this block's keys
     float mrun[GQA], lrun[GQA], acc[GQA][8];
 #pragma unroll
@@ -440,7 +450,7 @@
             for (int u = 0; u < U; ++u) {
                 float rp = b.rp[u];
                 if (need[u] && dist[u] != b.dp[u])
-                    rp = is_new ? sm[L::RELP0 + c * 8 + dist[u]] : __ldg(p.rel_proj + c * EXT + dist[u]);
+                    rp = is_new ? sm[L::RELP0 + c * L::NEAR + dist[u]] : __ldg(p.rel_proj + c * EXT + dist[u]);
 #pragma unroll
                 for (int i = 0; i < GQA; ++i) {
                     const float bias = hsum16(relv[i] * rp);
@@ -694,10 +704,10 @@
                         float b = 0.f;
                         if (is_new) {
 #pragma unroll
-                            for (int k = 0; k < DREL; ++k) b = fmaf(rl[k], sm[L::RELP0 + k * 8 + d], b);
+                            for (int k = 0; k < DREL; ++k) b = fmaf(rl[k], sm[L::RELP0 + k * L::NEAR + d], b);
                         } else if (staged && e >= 0 && e < NE) {
 #pragma unroll
-                            for (int k = 0; k < DREL; ++k) b = fmaf(rl[k], srp[(st * DREL + k) * (KT + MAXM) + e], b);
+                            for (int k = 0; k < DREL; ++k) b = fmaf(rl[k], srp[(st * DREL + k) * (KT + L::NEAR) + e], b);
                         } else {  // ring wrap point / out-of-order ring / E4M3 tile: read the column
 #pragma unroll
                             for (int k = 0; k < DREL; ++k) b = fmaf(rl[k], __ldg(p.rel_proj + k * EXT + d), b);

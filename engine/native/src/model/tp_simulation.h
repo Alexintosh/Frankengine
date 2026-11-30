@@ -14,11 +14,12 @@ enum class TpReduction { Reconstruct, Fp32, Bf16, ExpertOrdered };
 class TpSimulation {
  public:
   TpSimulation(const std::filesystem::path& model_dir, int max_ctx, bool dense_fp8, bool kv_fp8,
-               bool head_nvfp4, cudaStream_t stream);
+               bool head_nvfp4, cudaStream_t stream, int max_decode_width = 8);
   ~TpSimulation();
 
   void reset(cudaStream_t stream);
   const State& state(int rank) const;
+  int max_decode_width() const { return max_decode_width_; }
   void attention(const Layer& reference, Buffers& b, int visit, bool single, bool history,
                  const int64_t* pos, TpReduction reduction, cudaStream_t stream);
   void mlp(const Layer& reference, Buffers& b, int visit, bool history, TpReduction reduction,
@@ -27,6 +28,7 @@ class TpSimulation {
 
  private:
   struct Rank;
+  int max_decode_width_;
   std::array<std::unique_ptr<Rank>, 2> ranks_;
   DeviceBuffer sum_, replica_, replica_history_;
 };

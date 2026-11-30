@@ -19,6 +19,7 @@ namespace ingine::kernels::dense {
 namespace {
 
 constexpr int MIX_T = 192, REF_W = H / 4 / 32, STAGED_QUADS = 2;
+// decoder.cpp selects this fused cluster only for 2..8. Wider visits launch mix and router separately.
 constexpr int MAX_M = 8, EXPERTS = 128, TOPK = 8;
 constexpr l2::Evict WEIGHT_L2 = l2::Evict::none;
 
@@ -514,6 +515,7 @@ __global__ void __launch_bounds__(RouterCfg<CL>::NT) mix_router_kernel(MixParams
   }
   cluster_arrive();
   cluster_wait();
+  // EXP-048: release moe_up at the start of routing, after every mix row is visible.
   pdl_trigger();
   for (int i = t; i < a.M * (R::KCTA / 8); i += R::NT) {
     const int m = i / (R::KCTA / 8), k = i % (R::KCTA / 8) * 8;

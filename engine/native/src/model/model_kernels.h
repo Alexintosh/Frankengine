@@ -4,6 +4,7 @@
 #pragma once
 
 #include "model/model_data.h"
+#include "kernels/draft/draft.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -11,6 +12,8 @@
 #include <cstdint>
 
 namespace ingine::model {
+
+inline constexpr int kMaxDecodeWidth = 16;
 
 // dst[r * dst_stride + c] = bf16(src[r * cols + c]) (round to nearest even, torch copy_ to BF16).
 void f32_to_bf16_rows(const float* src, int rows, int cols, __nv_bfloat16* dst, std::int64_t dst_stride,
@@ -40,16 +43,17 @@ struct StepUndo {
   std::int64_t* pos;     // int64 [40]
 };
 
-// What a verify call of up to 8 rows at P overwrites: conv state rows 1 and 2 (row 0 is never restored:
+// What a verify call of up to 16 rows at P overwrites: conv state rows 1 and 2 (row 0 is never restored:
 // a rollback keeps at least one row) and ring slots (P + r) % WINDOW, r < m.
 struct VerifyBackup {
   float* conv[4];        // fp32 [48, 3, C] like the conv states (rows 1, 2 written)
-  void* k;               // ring bytes [40, 8, KV_DIM]
-  void* v;               // ring bytes [40, 8, KV_DIM]
-  std::int64_t* pos;     // int64 [40, 8]
+  void* k;               // ring bytes [40, stride, KV_DIM]
+  void* v;               // ring bytes [40, stride, KV_DIM]
+  std::int64_t* pos;     // int64 [40, stride]
+  int stride = kernels::draft::BLOCK;
 };
 
-// token[i] = tokens[i] (i < m), *pos = position: the inputs of a decode call (m <= 8).
+// token[i] = tokens[i] (i < m), *pos = position: the inputs of a decode call (m <= 16).
 void set_step_inputs(const std::int32_t* tokens, int m, int position, std::int64_t* token, std::int64_t* pos,
                      cudaStream_t stream);
 
@@ -75,10 +79,10 @@ void verify_rollback(const StatePtrs& st, const VerifyBackup& bk, const float* c
                      const std::int64_t* pos_dev, int pos_host, const std::int32_t* accepted_dev, int commit_host,
                      int m, cudaStream_t stream);
 
-// Up to 8 verify widths, ascending (Runtime::verify_widths()).
+// Up to 16 verify widths, ascending (Runtime::verify_widths()).
 struct Widths {
   int n = 0;
-  int w[8] = {};
+  int w[kMaxDecodeWidth] = {};
 };
 
 struct DpWidthPolicy {
@@ -86,11 +90,11 @@ struct DpWidthPolicy {
   bool cumulative = false;
   float gamma = 1.0f;
   float rate = 0.f;
-  float cost_ms[9] = {};  // Indexed by verify width (1..8).
+  float cost_ms[kMaxDecodeWidth + 1] = {};  // Indexed by verify width (1..16).
 };
 
-// Verify width selection on the device (engine._generate_spec): lead = leading conf[i] > threshold (i < 7),
-// m = the smallest width >= lead + 1; token[1 + i] = drafts[i] (i < 7), *m_out = m, and the switch
+// Verify width selection on the device (engine._generate_spec): lead = leading conf[i] > threshold (i < slots),
+// m = the smallest width >= lead + 1; token[1 + i] = drafts[i] (i < slots), *m_out = m, and the switch
 // condition `handle` = index of m in `widths`. Captured into the graph that owns `handle`.
 void verify_select(const float* conf, const std::int32_t* drafts, float threshold, const Widths& widths,
                    std::int64_t* token, std::int32_t* m_out, cudaGraphConditionalHandle handle, cudaStream_t stream);
@@ -98,22 +102,24 @@ void verify_select(const float* conf, const std::int32_t* drafts, float threshol
 // Select a fixed width when supplied; otherwise apply the same confidence test as verify_proposal.
 void verify_select_dflash2(const float* conf, const std::int32_t* drafts, float threshold, const Widths& widths,
                            int fixed_width, std::int64_t* tokens, std::int32_t* width,
-                           cudaGraphConditionalHandle handle, cudaStream_t stream, DpWidthPolicy dp = {});
+                           cudaGraphConditionalHandle handle, cudaStream_t stream, DpWidthPolicy dp = {},
+                           int slots = kernels::draft::GAMMA);
 
 // The fixed-size proposal broadcast before a TP verify graph. Width zero signals cancellation.
 struct VerifyProposal {
-  std::int32_t drafts[7];
+  std::int32_t drafts[kMaxDecodeWidth - 1];
   std::int32_t width;
 };
-static_assert(sizeof(VerifyProposal) == 32);
+static_assert(sizeof(VerifyProposal) == 64);
 
 void verify_proposal(const float* conf, const std::int32_t* drafts, float threshold, const Widths& widths,
-                     int fixed_width, VerifyProposal* proposal, cudaStream_t stream, DpWidthPolicy dp = {});
+                     int fixed_width, VerifyProposal* proposal, cudaStream_t stream, DpWidthPolicy dp = {},
+                     int slots = kernels::draft::GAMMA);
 
 // Set the sampled verify inputs from the proposal without copying the draft tokens to the host.
 void set_verify_inputs_from_device(std::int32_t anchor, int position, int width, const std::int32_t* drafts,
                                    std::int64_t* tokens, std::int64_t* pos, VerifyProposal* proposal,
-                                   cudaStream_t stream);
+                                   cudaStream_t stream, int slots = kernels::draft::GAMMA);
 
 // The switch condition `handle` = index of *m in `widths`. Captured into the graph that owns `handle`.
 void width_select(const std::int32_t* m, const Widths& widths, cudaGraphConditionalHandle handle,
@@ -124,12 +130,16 @@ struct VerifyRecord {
   std::int32_t m;          // verify width
   std::int32_t accepted;   // accepted drafts
   std::int32_t next;       // the token after them (greedy; sampled decoding writes it separately)
-  std::int32_t drafts[7];  // the drafted tokens (the verify rows 1..7)
+  std::int32_t drafts[kMaxDecodeWidth - 1];  // the drafted tokens, including those outside the selected verify width
 };
 
-// rec->m = *m, rec->accepted = *accepted, rec->next = *next (if next != nullptr), rec->drafts = token[1..7]
+// rec->m = *m, rec->accepted = *accepted, rec->next = *next (if next != nullptr), rec->drafts = token[1..slots]
 // (rec: mapped host memory).
 void verify_publish(const std::int32_t* m, const std::int32_t* accepted, const std::int32_t* next,
-                    const std::int64_t* token, VerifyRecord* rec, cudaStream_t stream);
+                    const std::int64_t* token, VerifyRecord* rec, cudaStream_t stream,
+                    int slots = kernels::draft::GAMMA);
+
+void verify_greedy_accept(const std::int32_t* target, const std::int32_t* drafts, int eligible,
+                          kernels::draft::AcceptResult* out, cudaStream_t stream);
 
 }  // namespace ingine::model

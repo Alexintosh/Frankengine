@@ -6,11 +6,22 @@
 
 #include <cuda_runtime.h>
 
+#include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <utility>
 
 namespace ingine::kernels::dense {
+
+// Read once before launch/graph capture. A fresh process selects the other benchmark arm.
+inline bool pdl_hoist_enabled() {
+  static const bool enabled = [] {
+    const char* value = std::getenv("INGINE_PDL_HOIST");
+    return !value || std::strcmp(value, "0") != 0;
+  }();
+  return enabled;
+}
 
 // Host-side argument check (replaces TORCH_CHECK).
 inline void require(bool ok, const char* what) {

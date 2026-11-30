@@ -1,6 +1,6 @@
-// proj, proj_conv, head, fp8_rows: weight-streaming GEMVs for M = 1..8 tokens.
+// proj, proj_conv, head, fp8_rows: weight-streaming GEMVs for M = 1..16 tokens.
 //
-// Design. Decode GEMVs are pure weight streams (M <= 8 activations, K = 2304 or 3072): the goal is to keep
+// Design. Decode GEMVs are pure weight streams (up to 8 activations per tile, K = 2304 or 3072): the goal is to keep
 // DRAM busy with the fewest instructions per weight byte. Two kernels share the epilogues:
 //
 // M = 1, `gemv_kernel` (CUDA cores):
@@ -52,6 +52,7 @@
 #include "kernels/common/l2.cuh"
 #include "kernels/common/pico12.cuh"
 #include "kernels/common/residual_conv.cuh"
+#include "kernels/common/pdl.cuh"
 #include "kernels/dense/cluster.cuh"
 #include "kernels/dense/dense.cuh"
 #include "kernels/dense/dense.h"
@@ -152,12 +153,20 @@ struct ProjEpi {
   }
 };
 
+// A subrange of [3, tokens, H] still uses the original distance between inputs.
+template <int M>
+struct StridedProjEpi : ProjEpi<M> {
+  int tokens;
+  __device__ const __nv_bfloat16* x_of(int i) const { return this->xin + size_t(i) * tokens * H; }
+};
+
 __device__ __forceinline__ float head_score(float v) {
   return tanhf(round_bf16(v) / 30.f) * 30.f;
 }
 
 template <int M>
 struct HeadEpi {
+  static constexpr bool head_output = true;
   static constexpr int kInputs = 1;
   static constexpr bool kScatter = true;
   const __nv_bfloat16* x;
@@ -181,7 +190,7 @@ struct SelectHeadEpi {
   HeadTiles selection;
 
   __device__ unsigned tokens(int row) const {
-    return selection.masks ? selection.masks[row] | *selection.fallback : 0xffu;
+    return selection.masks ? selection.masks[row] | *selection.fallback : 0xffffu;
   }
   __device__ int input_of(int row) const { return tokens(row) ? 0 : -1; }
   __device__ const __nv_bfloat16* x_of(int) const { return x; }
@@ -194,6 +203,17 @@ struct SelectHeadEpi {
     const auto key = (static_cast<unsigned long long>(ordered) << 32) | ~unsigned(row);
     const cuda::atomic_ref<unsigned long long, cuda::thread_scope_device> best(selection.best[m]);
     if (key > best.load(cuda::memory_order_relaxed)) atomicMax(selection.best + m, key);
+  }
+};
+
+template <int M>
+struct ShiftedSelectHeadEpi : SelectHeadEpi<M> {
+  int first;
+  __device__ int input_of(int row) const {
+    return ((this->tokens(row) >> first) & ((1u << M) - 1)) ? 0 : -1;
+  }
+  __device__ void store1(int row, int m, float v) const {
+    SelectHeadEpi<M>::store1(row, first + m, v);
   }
 };
 
@@ -267,12 +287,16 @@ struct DFlash2F32Epi {
   }
 };
 
-template <bool Mlp, bool BF16>
+template <bool Mlp, bool BF16, bool Hoist = false>
 __global__ void conv_epilogue_kernel(const float* x, const __nv_bfloat16* x_bf16, int M, const float* conv_w,
-                                    float* state, float* out, float* hist) {
+                                    float* state, float* out, float* hist, uint32_t zero) {
   const int c = blockIdx.x * blockDim.x + threadIdx.x;
   const float4 cw = __ldg(reinterpret_cast<const float4*>(conv_w) + c);
-  asm volatile("griddepcontrol.wait;" ::: "memory");
+  if constexpr (Hoist) {
+    pdl_wait_fenced(zero);
+    x = pdl_coherent(x);
+    x_bf16 = pdl_coherent(x_bf16);
+  } else pdl_wait();
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
   float a = state[c], b = state[H + c], d = state[2 * H + c];
   for (int m = 0; m < M; ++m) {
@@ -290,12 +314,16 @@ __global__ void conv_epilogue_kernel(const float* x, const __nv_bfloat16* x_bf16
   state[2 * H + c] = d;
 }
 
-template <bool Mlp, bool BF16>
+template <bool Mlp, bool BF16, bool Hoist = false>
 __global__ void conv_epilogue_batch_kernel(const float* x, const __nv_bfloat16* x_bf16,
-                                          const float* conv_w, float* const* states, float* out) {
+                                          const float* conv_w, float* const* states, float* out, uint32_t zero) {
   const int c = blockIdx.x * blockDim.x + threadIdx.x;
   const float4 cw = __ldg(reinterpret_cast<const float4*>(conv_w) + c);
-  asm volatile("griddepcontrol.wait;" ::: "memory");
+  if constexpr (Hoist) {
+    pdl_wait_fenced(zero);
+    x = pdl_coherent(x);
+    x_bf16 = pdl_coherent(x_bf16);
+  } else pdl_wait();
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
   float* state = states[blockIdx.y];
   const int i = blockIdx.y * H + c;
@@ -324,29 +352,32 @@ struct ConvEpi {
 #pragma unroll
     for (int m = 0; m < M; ++m) ext[3 + m] = round_bf16(acc[m]);
   }
-  __device__ void token(int c, int m, const float (&ext)[M + 3]) const {
-    const float4 cw = __ldg(reinterpret_cast<const float4*>(conv_w) + c);
+  template <bool Hoist>
+  __device__ void token(int c, int m, const float (&ext)[M + 3], const float4& taps) const {
+    const float4 cw = Hoist ? taps : __ldg(reinterpret_cast<const float4*>(conv_w) + c);
     out[size_t(m) * H + c] = residual_conv<false>(cw, ext + m);
     if (hist) hist[size_t(m) * H + c] = ext[m + 3];
   }
   // lane-parallel (all lanes of the group hold every token's sum)
-  __device__ void store(int c, const float (&acc)[M], int gl, unsigned mask) const {
+  template <bool Hoist>
+  __device__ void store(int c, const float (&acc)[M], int gl, unsigned mask, const float4& taps) const {
     float ext[M + 3];
     load_ext(c, acc, ext);
 #pragma unroll
     for (int m = 0; m < M; ++m)
-      if (gl == m) token(c, m, ext);
+      if (gl == m) token<Hoist>(c, m, ext, taps);
     __syncwarp(mask);  // the group has read the old state before it is overwritten
 #pragma unroll
     for (int j = 0; j < 3; ++j)
       if (gl == 8 + j) state[j * H + c] = ext[M + j];
   }
   // one thread per channel
-  __device__ void store_row(int c, const float (&acc)[M]) const {
+  template <bool Hoist>
+  __device__ void store_row(int c, const float (&acc)[M], const float4& taps) const {
     float ext[M + 3];
     load_ext(c, acc, ext);
 #pragma unroll
-    for (int m = 0; m < M; ++m) token(c, m, ext);
+    for (int m = 0; m < M; ++m) token<Hoist>(c, m, ext, taps);
 #pragma unroll
     for (int j = 0; j < 3; ++j) state[j * H + c] = ext[M + j];
   }
@@ -354,7 +385,7 @@ struct ConvEpi {
 
 // ---- M = 1: CUDA cores --------------------------------------------------------------------------------
 
-template <bool FP8, int K, int LANES, int BLOCK, class Epi, PicoMode PICO = PicoMode::none>
+template <bool FP8, int K, int LANES, int BLOCK, class Epi, PicoMode PICO = PicoMode::none, bool Hoist = false>
 __device__ __forceinline__ void gemv_tile(const uint8_t* w, const float* w_scale, int rows, uint32_t zero,
                                           const Epi& epi, const pico12::DeviceView& pico, int tile) {
   using Weights = WeightStream<K, FP8, PICO != PicoMode::none>;
@@ -375,8 +406,13 @@ __device__ __forceinline__ void gemv_tile(const uint8_t* w, const float* w_scale
   typename Weights::Chunk wv[CH];
 #pragma unroll
   for (int i = 0; i < CH; ++i) wv[i] = Weights::load(wr, (i * LANES + gl) * EPC, wpol);
+  float scale = 1.f;
+  if constexpr (FP8 && Hoist) scale = __ldg(w_scale + row);
+  float4 taps{};
+  if constexpr (Hoist && !Epi::kScatter)
+    taps = __ldg(reinterpret_cast<const float4*>(epi.conv_w) + row);
   pdl_wait_fenced(zero);  // the whole row is in flight; the activation comes from an earlier kernel
-  pdl_trigger();
+  if constexpr (!(Hoist && requires { Epi::head_output; })) pdl_trigger();
 
   float acc = 0.f;
 #pragma unroll
@@ -392,15 +428,17 @@ __device__ __forceinline__ void gemv_tile(const uint8_t* w, const float* w_scale
     for (int j = 0; j < EPC; ++j) acc = fmaf(wf[j], xf[j], acc);
   }
 
-  float v[1] = {group_sum<LANES>(acc) * (FP8 ? __ldg(w_scale + row) : 1.f)};
+  if constexpr (FP8 && !Hoist) scale = __ldg(w_scale + row);
+  float v[1] = {group_sum<LANES>(acc) * scale};
   if constexpr (PICO == PicoMode::sparse) {
     if (gl == 0) add_pico12_outliers<K>(pico, row, x, v);
     if constexpr (!Epi::kScatter) v[0] = __shfl_sync(group_mask<LANES>(), v[0], 0, LANES);
   }
+  if constexpr (Hoist && requires { Epi::head_output; }) pdl_trigger();
   if constexpr (Epi::kScatter) {
     if (gl == 0) store_scatter<PICO>(epi, pico, row, 0, v[0]);
   } else {
-    epi.store(row, v, gl, group_mask<LANES>());
+    epi.template store<Hoist>(row, v, gl, group_mask<LANES>(), taps);
   }
 }
 
@@ -421,13 +459,13 @@ __device__ __forceinline__ void visit_tiles(const Epi& epi, int tiles, Work work
   }
 }
 
-template <bool FP8, int K, int LANES, int BLOCK, class Epi, PicoMode PICO = PicoMode::none>
+template <bool FP8, int K, int LANES, int BLOCK, class Epi, PicoMode PICO = PicoMode::none, bool Hoist = false>
 __global__ void __launch_bounds__(BLOCK, (PICO == PicoMode::direct_defer && BLOCK == 256) ? 4 : 0)
 gemv_kernel(const uint8_t* __restrict__ w, const float* __restrict__ w_scale, int rows, uint32_t zero,
             Epi epi, const __grid_constant__ pico12::DeviceView pico) {
   constexpr int tile_rows = BLOCK / LANES;
   visit_tiles(epi, (rows - 1) / tile_rows + 1, [&](int tile) {
-    gemv_tile<FP8, K, LANES, BLOCK, Epi, PICO>(w, w_scale, rows, zero, epi, pico, tile);
+    gemv_tile<FP8, K, LANES, BLOCK, Epi, PICO, Hoist>(w, w_scale, rows, zero, epi, pico, tile);
   });
 }
 
@@ -468,7 +506,7 @@ __device__ __forceinline__ uint32_t e4m3x2_to_bf16x2(uint32_t u) {
 // ~1 KB per warp, and scattered 64-byte requests from 16 rows run at ~40% of DRAM bandwidth).
 // PICO12 batches the weight loads and reads the reused, L1-cached activations as they are consumed
 // to leave more registers available for the packed fragments and high-byte decode.
-template <bool FP8, int K, int M, int SPLITK, int U, class Epi, PicoMode PICO = PicoMode::none>
+template <bool FP8, int K, int M, int SPLITK, int U, class Epi, PicoMode PICO = PicoMode::none, bool Hoist = false>
 __device__ __forceinline__ void gemv_mma_tile(const uint8_t* w, const float* w_scale, int rows,
                                               uint32_t zero, const Epi& epi, const pico12::DeviceView& pico,
                                               int tile, float (&cs)[SPLITK][16][8]) {
@@ -488,6 +526,24 @@ __device__ __forceinline__ void gemv_mma_tile(const uint8_t* w, const float* w_s
   const int ia = ra < rows ? epi.input_of(ra) : -1, ib = rb < rows ? epi.input_of(rb) : -1;
   const int c0 = warp * KS + t * CPL;
 
+  // Each epilogue lane preloads only the scale(s) it will consume. No shared
+  // scale tile or additional block barrier is needed.
+  constexpr int Threads = 32 * SPLITK;
+  constexpr int ScaleSlots = Epi::kScatter ? (16 * M + Threads - 1) / Threads : 1;
+  float scales[ScaleSlots];
+  if constexpr (Hoist && FP8) {
+#pragma unroll
+    for (int i = 0; i < ScaleSlots; ++i) {
+      const int index = threadIdx.x + i * Threads;
+      const int r = Epi::kScatter ? index / M : index;
+      if (r < 16 && r0 + r < rows) scales[i] = __ldg(w_scale + r0 + r);
+    }
+  }
+  float4 taps{};
+  if constexpr (Hoist && !Epi::kScatter) {
+    const int r = threadIdx.x;
+    if (r < 16 && r0 + r < rows) taps = __ldg(reinterpret_cast<const float4*>(epi.conv_w) + r0 + r);
+  }
   float c[4] = {0.f, 0.f, 0.f, 0.f};
   bool waited = false;
   const std::uint64_t wpol = l2::policy<WEIGHT_L2>();
@@ -520,7 +576,7 @@ __device__ __forceinline__ void gemv_mma_tile(const uint8_t* w, const float* w_s
       }
       if (!waited) {  // the first batch of weights is in flight; activations come from earlier kernels
         pdl_wait_fenced(zero);
-        pdl_trigger();
+        if constexpr (!(Hoist && requires { Epi::head_output; })) pdl_trigger();
         waited = true;
       }
       if constexpr (!PACKED_MMA) {
@@ -611,6 +667,7 @@ __device__ __forceinline__ void gemv_mma_tile(const uint8_t* w, const float* w_s
   cs[warp][g + 8][2 * t] = c[2];
   cs[warp][g + 8][2 * t + 1] = c[3];
   __syncthreads();
+  if constexpr (Hoist && requires { Epi::head_output; }) pdl_trigger();
   auto total = [&](int r, int m) {
     float s = 0.f;
 #pragma unroll
@@ -632,36 +689,43 @@ __device__ __forceinline__ void gemv_mma_tile(const uint8_t* w, const float* w_s
       }
     }
   } else if constexpr (Epi::kScatter) {
-    for (int k = threadIdx.x; k < 16 * M; k += 32 * SPLITK) {
+    auto scatter = [&](int k, int slot) {
       const int r = k / M, m = k % M, row = r0 + r;
-      if (row >= rows) continue;
-      const int in = epi.input_of(row);
-      if (in >= 0) {
-        const float y = total(r, m) * (FP8 ? __ldg(w_scale + row) : 1.f);
-        store_scatter<PICO>(epi, pico, row, m, y);
+      if (row < rows && epi.input_of(row) >= 0) {
+        const float scale = !FP8 ? 1.f : Hoist ? scales[slot] : __ldg(w_scale + row);
+        store_scatter<PICO>(epi, pico, row, m, total(r, m) * scale);
       }
+    };
+    if constexpr (Hoist && FP8) {
+#pragma unroll
+      for (int i = 0; i < ScaleSlots; ++i) {
+        const int k = threadIdx.x + i * Threads;
+        if (k < 16 * M) scatter(k, i);
+      }
+    } else {
+      for (int k = threadIdx.x; k < 16 * M; k += Threads) scatter(k, 0);
     }
   } else {
     const int r = threadIdx.x, row = r0 + r;
     if (r < 16 && row < rows) {
-      const float scale = FP8 ? __ldg(w_scale + row) : 1.f;
+      const float scale = !FP8 ? 1.f : Hoist ? scales[0] : __ldg(w_scale + row);
       float y[M];
 #pragma unroll
       for (int m = 0; m < M; ++m) y[m] = total(r, m) * scale;
       if constexpr (PICO == PicoMode::sparse) add_pico12_outliers<K>(pico, row, epi.x_of(0), y);
-      epi.store_row(row, y);
+      epi.template store_row<Hoist>(row, y, taps);
     }
   }
 }
 
-template <bool FP8, int K, int M, int SPLITK, int U, class Epi, PicoMode PICO = PicoMode::none>
+template <bool FP8, int K, int M, int SPLITK, int U, class Epi, PicoMode PICO = PicoMode::none, bool Hoist = false>
 __global__ void __launch_bounds__(32 * SPLITK) gemv_mma_kernel(const uint8_t* __restrict__ w,
                                                               const float* __restrict__ w_scale, int rows,
                                                               uint32_t zero, Epi epi,
                                                               const __grid_constant__ pico12::DeviceView pico) {
   __shared__ float cs[SPLITK][16][8];
   visit_tiles(epi, (rows - 1) / 16 + 1, [&](int tile) {
-    gemv_mma_tile<FP8, K, M, SPLITK, U, Epi, PICO>(w, w_scale, rows, zero, epi, pico, tile, cs);
+    gemv_mma_tile<FP8, K, M, SPLITK, U, Epi, PICO, Hoist>(w, w_scale, rows, zero, epi, pico, tile, cs);
   });
 }
 
@@ -727,14 +791,20 @@ void launch_gemv(const Matrix& w, int M, bool pdl, cudaStream_t stream, Make mak
         constexpr int ROWS_PER_BLOCK = B / LANES;
         const dim3 blocks(selected_blocks ? selected_blocks : (rows - 1) / ROWS_PER_BLOCK + 1);
         constexpr PicoMode mode = PICO == PicoMode::exact_direct ? PicoMode::direct : PICO;
-        launch_ex(gemv_kernel<FP8, K, LANES, B, E, mode>, blocks, B, 0, 1, pdl, stream, wp, sc, rows, 0u, epi, pico);
+        auto kernel = gemv_kernel<FP8, K, LANES, B, E, mode>;
+        if constexpr (FP8 || !E::kScatter || requires { E::head_output; })
+          if (pdl && pdl_hoist_enabled()) kernel = gemv_kernel<FP8, K, LANES, B, E, mode, true>;
+        launch_ex(kernel, blocks, B, 0, 1, pdl, stream, wp, sc, rows, 0u, epi, pico);
       } else {
         constexpr int split_k = packed_mma<PICO> ? PicoSplitK : SPLITK;
         // The long-K, single-token MMA scatter needs fewer live fragments to stay spill-free.
         constexpr bool single_step = PICO == PicoMode::direct_defer && MM == 1 && BLOCK == 0;
         constexpr int U = single_step ? 1 : (packed_mma<PICO> ? PicoU : (FP8 ? UFP8 : MMA_U_BF16));
         const dim3 blocks(selected_blocks ? selected_blocks : (rows - 1) / 16 + 1);
-        launch_ex(gemv_mma_kernel<FP8, K, MM, split_k, U, E, PICO>, blocks, 32 * split_k, 0, 1,
+        auto kernel = gemv_mma_kernel<FP8, K, MM, split_k, U, E, PICO>;
+        if constexpr (FP8 || !E::kScatter || requires { E::head_output; })
+          if (pdl && pdl_hoist_enabled()) kernel = gemv_mma_kernel<FP8, K, MM, split_k, U, E, PICO, true>;
+        launch_ex(kernel, blocks, 32 * split_k, 0, 1,
                   pdl, stream, wp, sc, rows, 0u, epi, pico);
       }
     };
@@ -770,8 +840,22 @@ void launch_gemv(const Matrix& w, int M, bool pdl, cudaStream_t stream, Make mak
     case 6: go(std::integral_constant<int, 6>{}); break;
     case 7: go(std::integral_constant<int, 7>{}); break;
     case 8: go(std::integral_constant<int, 8>{}); break;
-    default: require(false, "M must be in 1..8");
+    default: require(false, "GEMV token tile must be in 1..8");
   }
+}
+
+// Keep both halves on MMA, including width nine. The certified and exhaustive
+// heads must use the same reduction order and 16-vocabulary-row tile geometry.
+template <class Launch>
+void token_tiles(int M, Launch launch) {
+  require(M >= 1 && M <= 16, "M must be in 1..16");
+  if (M <= 8) {
+    launch(0, M);
+    return;
+  }
+  const int first_width = M == 9 ? 7 : 8;
+  launch(0, first_width);
+  launch(first_width, M - first_width);
 }
 
 // Warps per 16-row block of the M >= 2 kernel (K slice per warp must hold a whole number of U-step
@@ -858,6 +942,16 @@ void proj(const __nv_bfloat16* xin, int M, Matrix w, const int* segments, int ns
           cudaStream_t stream) {
   require(xin && segments && out && nseg > 0, "proj: null argument");
   const int R = w.rows;
+  if (M > 8) {
+    token_tiles(M, [&](int first, int count) {
+      launch_gemv<H, 256, PROJ_SPLITK, MMA_U_FP8, StridedProjEpi, PROJ_PICO_SPLITK, PROJ_PICO_U>(
+          w, count, pdl, stream, [&](auto mc) {
+            return StridedProjEpi<decltype(mc)::value>{{xin + size_t(first) * H, segments, nseg, R,
+                                                        out + size_t(first) * R}, M};
+          });
+    });
+    return;
+  }
   launch_gemv<H, 256, PROJ_SPLITK, MMA_U_FP8, ProjEpi, PROJ_PICO_SPLITK, PROJ_PICO_U>(w, M, pdl, stream, [&](auto mc) {
     constexpr int MM = decltype(mc)::value;
     return ProjEpi<MM>{xin, segments, nseg, R, out};
@@ -870,55 +964,77 @@ void proj_conv(const __nv_bfloat16* x, int M, Matrix w, const float* conv_w, flo
   require(w.rows == H && (w.cols == 0 || w.cols == 3072), "proj_conv: w must be [2304, 3072]");
   // M = 1: 2304 rows = 1152-2304 warps; 32-thread blocks spread them evenly over the SMs (measured: equal
   // or better than 64-256)
-  launch_gemv<3072, 32, CONV_SPLITK, CONV_U_FP8, ConvEpi>(w, M, pdl, stream, [&](auto mc) {
-    constexpr int MM = decltype(mc)::value;
-    return ConvEpi<MM>{x, conv_w, conv_state, out, conv_hist};
+  token_tiles(M, [&](int first, int count) {
+    launch_gemv<3072, 32, CONV_SPLITK, CONV_U_FP8, ConvEpi>(w, count, pdl, stream, [&](auto mc) {
+      return ConvEpi<decltype(mc)::value>{x + size_t(first) * 3072, conv_w, conv_state,
+          out + size_t(first) * H, conv_hist ? conv_hist + size_t(first) * H : nullptr};
+    });
   });
 }
 
 void proj_raw(const __nv_bfloat16* x, int M, Matrix w, float* out, __nv_bfloat16* out_bf16,
               bool pdl, cudaStream_t stream) {
   require(x && (out || out_bf16) && w.rows == H, "proj_raw: invalid arguments");
-  auto epi = [&](auto mc) { return RawEpi<decltype(mc)::value>{x, out, out_bf16}; };
   const int K = w.cols ? w.cols : 3072;
-  if (K == 3072) launch_gemv<3072, 32, CONV_SPLITK, CONV_U_FP8, RawEpi>(w, M, pdl, stream, epi);
-  else if (K == 1536) launch_gemv<1536, 32, 4, CONV_U_FP8, RawEpi>(w, M, pdl, stream, epi);
-  else require(false, "proj_raw: K must be 3072 or 1536");
+  token_tiles(M, [&](int first, int count) {
+    auto epi = [&](auto mc) {
+      return RawEpi<decltype(mc)::value>{x + size_t(first) * K, out ? out + size_t(first) * H : nullptr,
+                                         out_bf16 ? out_bf16 + size_t(first) * H : nullptr};
+    };
+    if (K == 3072) launch_gemv<3072, 32, CONV_SPLITK, CONV_U_FP8, RawEpi>(w, count, pdl, stream, epi);
+    else if (K == 1536) launch_gemv<1536, 32, 4, CONV_U_FP8, RawEpi>(w, count, pdl, stream, epi);
+    else require(false, "proj_raw: K must be 3072 or 1536");
+  });
 }
 
 void conv_residual_epilogue(const float* x, const __nv_bfloat16* x_bf16, int M, ConvKind kind,
                             const float* conv_w, float* conv_state, float* out, float* conv_hist,
                             bool pdl, cudaStream_t stream) {
-  require(bool(x) != bool(x_bf16) && conv_w && conv_state && out && M >= 1 && M <= 8,
+  require(bool(x) != bool(x_bf16) && conv_w && conv_state && out && M >= 1 && M <= 16,
           "conv_residual_epilogue: invalid arguments");
-  const auto kernel = kind == ConvKind::Mlp
-      ? (x ? conv_epilogue_kernel<true, false> : conv_epilogue_kernel<true, true>)
-      : (x ? conv_epilogue_kernel<false, false> : conv_epilogue_kernel<false, true>);
-  launch_ex(kernel, dim3(H / 128), 128, 0, 1, pdl, stream, x, x_bf16, M, conv_w, conv_state, out, conv_hist);
+  auto select = [&]<bool Hoist>() {
+    return kind == ConvKind::Mlp
+      ? (x ? conv_epilogue_kernel<true, false, Hoist> : conv_epilogue_kernel<true, true, Hoist>)
+      : (x ? conv_epilogue_kernel<false, false, Hoist> : conv_epilogue_kernel<false, true, Hoist>);
+  };
+  const auto kernel = pdl && pdl_hoist_enabled() ? select.template operator()<true>() : select.template operator()<false>();
+  launch_ex(kernel, dim3(H / 128), 128, 0, 1, pdl, stream, x, x_bf16, M, conv_w, conv_state, out, conv_hist, 0u);
 }
 
 void conv_residual_epilogue_batch(const float* x, const __nv_bfloat16* x_bf16, int batch, ConvKind kind,
                                   const float* conv_w, float* const* states, float* out,
                                   bool pdl, cudaStream_t stream) {
-  require(bool(x) != bool(x_bf16) && conv_w && states && out && batch >= 1 && batch <= 8,
+  require(bool(x) != bool(x_bf16) && conv_w && states && out && batch >= 1 && batch <= 16,
           "conv_residual_epilogue_batch: invalid arguments");
-  const auto kernel = kind == ConvKind::Mlp
-      ? (x ? conv_epilogue_batch_kernel<true, false> : conv_epilogue_batch_kernel<true, true>)
-      : (x ? conv_epilogue_batch_kernel<false, false> : conv_epilogue_batch_kernel<false, true>);
-  launch_ex(kernel, dim3(H / 128, batch), 128, 0, 1, pdl, stream, x, x_bf16, conv_w, states, out);
+  auto select = [&]<bool Hoist>() {
+    return kind == ConvKind::Mlp
+      ? (x ? conv_epilogue_batch_kernel<true, false, Hoist> : conv_epilogue_batch_kernel<true, true, Hoist>)
+      : (x ? conv_epilogue_batch_kernel<false, false, Hoist> : conv_epilogue_batch_kernel<false, true, Hoist>);
+  };
+  const auto kernel = pdl && pdl_hoist_enabled() ? select.template operator()<true>() : select.template operator()<false>();
+  launch_ex(kernel, dim3(H / 128, batch), 128, 0, 1, pdl, stream, x, x_bf16, conv_w, states, out, 0u);
 }
 
 void head(const __nv_bfloat16* x, int M, Matrix w, float* out, bool pdl, cudaStream_t stream) {
   require(x && out, "head: null argument");
   const int V = w.rows;
-  launch_gemv<H, 256, HEAD_SPLITK, MMA_U_FP8, HeadEpi>(w, M, pdl, stream, [&](auto mc) {
-    constexpr int MM = decltype(mc)::value;
-    return HeadEpi<MM>{x, V, out};
+  token_tiles(M, [&](int first, int count) {
+    launch_gemv<H, 256, HEAD_SPLITK, MMA_U_FP8, HeadEpi>(w, count, pdl, stream, [&](auto mc) {
+      return HeadEpi<decltype(mc)::value>{x + size_t(first) * H, V, out + size_t(first) * V};
+    });
   });
 }
 
 void head_tiles(const __nv_bfloat16* x, int M, Matrix w, HeadTiles work, int blocks, cudaStream_t stream) {
   require(x && !w.scale && work.count && work.best && blocks > 0, "head_tiles: invalid arguments");
+  if (M > 8) {
+    token_tiles(M, [&](int first, int count) {
+      launch_gemv<H, 256, HEAD_SPLITK, MMA_U_FP8, ShiftedSelectHeadEpi>(w, count, false, stream, [&](auto mc) {
+        return ShiftedSelectHeadEpi<decltype(mc)::value>{{x + size_t(first) * H, work}, first};
+      }, blocks);
+    });
+    return;
+  }
   launch_gemv<H, 256, HEAD_SPLITK, MMA_U_FP8, SelectHeadEpi>(w, M, false, stream, [&](auto mc) {
     return SelectHeadEpi<decltype(mc)::value>{x, work};
   }, blocks);
@@ -927,17 +1043,19 @@ void head_tiles(const __nv_bfloat16* x, int M, Matrix w, HeadTiles work, int blo
 void gemv(const __nv_bfloat16* x, int M, int K, Matrix w, float* out, bool pdl, cudaStream_t stream) {
   require(x && out, "gemv: null argument");
   const int R = w.rows;
-  auto make = [&](auto mc) {
-    constexpr int MM = decltype(mc)::value;
-    return GemvEpi<MM>{x, R, out};
-  };
-  // 2304 rows = 144 blocks of 16 rows: 16 warps per block (K slices of 192 / 576 columns) keep enough
-  // bytes in flight (measured M = 8, BF16: K = 3072 10.4 -> 8.4 us, K = 9216 28.3 -> 26.0 us vs 8 warps).
-  // K = 3072, M = 1: as proj_conv; K = 9216: 36 chunks per lane would spill, so M = 1 uses tensor cores.
-  if (K == H) launch_gemv<H, 256, PROJ_SPLITK, MMA_U_FP8, GemvEpi>(w, M, pdl, stream, make);
-  else if (K == 3072) launch_gemv<3072, 32, 16, MMA_U_FP8, GemvEpi>(w, M, pdl, stream, make);
-  else if (K == 9216) launch_gemv<9216, 0, 16, MMA_U_FP8, GemvEpi>(w, M, pdl, stream, make);
-  else require(false, "gemv: K must be 2304, 3072, or 9216");
+  token_tiles(M, [&](int first, int count) {
+    auto make = [&](auto mc) {
+      constexpr int MM = decltype(mc)::value;
+      return GemvEpi<MM>{x + size_t(first) * K, R, out + size_t(first) * R};
+    };
+    // 2304 rows = 144 blocks of 16 rows: 16 warps per block (K slices of 192 / 576 columns) keep enough
+    // bytes in flight (measured M = 8, BF16: K = 3072 10.4 -> 8.4 us, K = 9216 28.3 -> 26.0 us vs 8 warps).
+    // K = 3072, M = 1: as proj_conv; K = 9216: 36 chunks per lane would spill, so M = 1 uses tensor cores.
+    if (K == H) launch_gemv<H, 256, PROJ_SPLITK, MMA_U_FP8, GemvEpi>(w, count, pdl, stream, make);
+    else if (K == 3072) launch_gemv<3072, 32, 16, MMA_U_FP8, GemvEpi>(w, count, pdl, stream, make);
+    else if (K == 9216) launch_gemv<9216, 0, 16, MMA_U_FP8, GemvEpi>(w, count, pdl, stream, make);
+    else require(false, "gemv: K must be 2304, 3072, or 9216");
+  });
 }
 
 void dflash2_fp8(const __nv_bfloat16* x, Matrix w, __nv_bfloat16* out, cudaStream_t stream) {

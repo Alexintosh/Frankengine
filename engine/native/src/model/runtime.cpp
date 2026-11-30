@@ -2,10 +2,12 @@
 // state snapshots and speculative rollback (engine.Engine._snapshot/_restore/_rollback), pipelined width-1
 // steps and the switch graphs of device-selected verify widths.
 #include "model/runtime.h"
+#include "model/prompt_lookup.h"
 
 #include "core/device.h"
 #include "kernels/dense/dense.h"
 
+#include <charconv>
 #include <cstdlib>
 #include <cstring>
 #include <string_view>
@@ -16,7 +18,26 @@
 namespace ingine::model {
 namespace {
 
-constexpr int kMaxWidth = 8;
+constexpr int kBatchWidth = 8;
+
+RuntimeOptions runtime_options(RuntimeOptions options) {
+  if (const char* flag = std::getenv("INGINE_PROMPT_LOOKUP")) {
+    const std::string_view value(flag);
+    if (value != "0" && value != "1") throw std::invalid_argument("INGINE_PROMPT_LOOKUP must be 0 or 1");
+    options.prompt_lookup = value == "1";
+  }
+  if (const char* minimum = std::getenv("INGINE_PROMPT_LOOKUP_MIN_MATCH")) {
+    const std::string_view value(minimum);
+    const auto* end = value.data() + value.size();
+    const auto parsed = std::from_chars(value.data(), end, options.prompt_lookup_min_match);
+    if (parsed.ec != std::errc{} || parsed.ptr != end)
+      throw std::invalid_argument("INGINE_PROMPT_LOOKUP_MIN_MATCH must be an integer");
+  }
+  if (options.prompt_lookup_min_match < PromptLookupIndex::ngram ||
+      options.prompt_lookup_min_match > PromptLookupIndex::capacity / 2)
+    throw std::invalid_argument("prompt lookup minimum match must be in 4..4096");
+  return options;
+}
 
 bool enable_cert_head(const RuntimeOptions& options) {
   if (options.tp.size != 1 || options.head_nvfp4 || options.dense_fp8 || loopcd_config(options).uses_ref_coda()) return false;
@@ -71,11 +92,11 @@ std::size_t undo_bytes(int visits, int rings, int ring_bytes) {
   return carved(std::size_t(visits) * CONV_ROW_FLOATS * 4) +
          2 * carved(std::size_t(rings) * KV_DIM * ring_bytes) + carved(std::size_t(rings) * 8);
 }
-std::size_t backup_bytes(int visits, int rings, int ring_bytes, int kv_dim) {
+std::size_t backup_bytes(int visits, int rings, int ring_bytes, int kv_dim, int width) {
   return 2 * carved(std::size_t(visits) * 3 * kv_dim * 4) +
          2 * carved(std::size_t(visits) * 3 * HIDDEN * 4) +
-         2 * carved(std::size_t(rings) * kMaxWidth * kv_dim * ring_bytes) +
-         carved(std::size_t(rings) * kMaxWidth * 8);
+         2 * carved(std::size_t(rings) * width * kv_dim * ring_bytes) +
+         carved(std::size_t(rings) * width * 8);
 }
 
 }  // namespace
@@ -98,7 +119,7 @@ void GraphExec::launch(cudaStream_t stream) const {
   CUDA_CHECK(cudaGraphLaunch(exec_, stream));
 }
 
-Runtime::Runtime(const RuntimeOptions& options) : options_(options) {
+Runtime::Runtime(const RuntimeOptions& options) : options_(runtime_options(options)) {
   if (options.max_ctx < 16) throw std::invalid_argument("max_ctx must be at least 16");
   const auto layout = runtime_layout(options);
   const bool cert_head = enable_cert_head(options);
@@ -110,7 +131,7 @@ Runtime::Runtime(const RuntimeOptions& options) : options_(options) {
 }
 
 Runtime::Runtime(const RuntimeOptions& options, Weights weights, Ablation ablation)
-    : options_(options), weights_(std::move(weights)), ablation_(std::move(ablation)) {
+    : options_(runtime_options(options)), weights_(std::move(weights)), ablation_(std::move(ablation)) {
   if (options.tp.size != 1 || options.tp.rank != 0)
     throw std::invalid_argument("Runtime over caller-supplied weights requires TP=1");
   runtime_layout(options);
@@ -121,7 +142,7 @@ Runtime::Runtime(const RuntimeOptions& options, Weights weights, Ablation ablati
 
 void Runtime::init() {
   const RuntimeOptions& options = options_;
-  const int batch_cap = options.batch_spec > 0 ? 128 : kMaxWidth;
+  const int batch_cap = options.batch_spec > 0 ? 128 : kBatchWidth;
   if (options.max_batch < 1 || options.max_batch > batch_cap)
     throw std::invalid_argument(options.batch_spec > 0 ? "max_batch must be in 1..128" : "max_batch must be in 1..8");
   if (options.batch_spec == 0 && options.max_batch > 1 && options.tp.size > 1 && (!options.tp.serve || options.tp.profile))
@@ -139,11 +160,12 @@ void Runtime::init() {
     d_loopcd_omega_ = DeviceBuffer(sizeof(float));
     CUDA_CHECK(cudaMemsetAsync(d_loopcd_omega_.p, 0, sizeof(float), stream_));
   }
+  if (options.spec) max_verify_width_ = verify_width_grid(options.spec_widths).back();
   decoder_ = std::make_unique<Decoder>(weights_, ablation_, state_, true, nullptr, tp_.get(),
-                                       static_cast<const float*>(d_loopcd_omega_.p));
+                                       static_cast<const float*>(d_loopcd_omega_.p), max_verify_width_);
   pos_ = DeviceBuffer(sizeof(std::int64_t));
   pos_.fill(0);
-  token_ = DeviceBuffer(kMaxWidth * sizeof(std::int64_t));
+  token_ = DeviceBuffer(max_verify_width_ * sizeof(std::int64_t));
   token_.fill(0);
   CUDA_CHECK(cudaStreamCreateWithFlags(&capture_stream_, cudaStreamNonBlocking));
   if (!tp_) {
@@ -169,13 +191,14 @@ void Runtime::init() {
       }
       verify_widths_.push_back(w);
     }
-    backup_storage_ = DeviceBuffer(backup_bytes(visits, rings, ring_bytes, layout.kv_dim_local));
+    backup_storage_ = DeviceBuffer(backup_bytes(visits, rings, ring_bytes, layout.kv_dim_local, max_verify_width_));
     Carve c{static_cast<char*>(backup_storage_.p)};
     const int cols[] = {layout.kv_dim_local, layout.kv_dim_local, HIDDEN, HIDDEN};
     for (int i = 0; i < 4; ++i) backup_.conv[i] = c.take<float>(std::size_t(visits) * 3 * cols[i]);
-    backup_.k = c.take<std::byte>(std::size_t(rings) * kMaxWidth * layout.kv_dim_local * ring_bytes);
-    backup_.v = c.take<std::byte>(std::size_t(rings) * kMaxWidth * layout.kv_dim_local * ring_bytes);
-    backup_.pos = c.take<std::int64_t>(std::size_t(rings) * kMaxWidth);
+    backup_.stride = max_verify_width_;
+    backup_.k = c.take<std::byte>(std::size_t(rings) * max_verify_width_ * layout.kv_dim_local * ring_bytes);
+    backup_.v = c.take<std::byte>(std::size_t(rings) * max_verify_width_ * layout.kv_dim_local * ring_bytes);
+    backup_.pos = c.take<std::int64_t>(std::size_t(rings) * max_verify_width_);
   }
   // every width reads its tokens from the shared buffer (set_inputs, chain_advance and the verify selector
   // write one place)
@@ -253,7 +276,7 @@ void Runtime::init_batch(const TpLayout& layout) {
   host_batch_table_ = MappedHostBuffer(bytes);
   std::memset(host_batch_table_.data(), 0, bytes);
   auto* table = static_cast<BatchSlotTable*>(batch_table_.p);
-  std::array<BatchInput, kMaxWidth> inputs{};
+  std::array<BatchInput, kBatchWidth> inputs{};
   for (int i = 0; i < options_.max_batch; ++i) inputs[i] = {i, 0};
   set_batch_inputs(std::span(inputs).first(options_.max_batch));
   for (int width = 1; width <= options_.max_batch; ++width) {

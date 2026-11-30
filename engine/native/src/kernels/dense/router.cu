@@ -1,4 +1,4 @@
-// router: FP32 logits, sigmoid, biased top-8, normalised x8 weights, for M = 1..8 tokens.
+// router: FP32 logits, sigmoid, biased top-8, normalised x8 weights, for M = 1..16 tokens.
 //
 // Design. The router matrix is small (128 x 2304: 1.2 MB FP32 / 0.6 MB BF16) but top-8 needs all 128
 // logits of a token, so the op is one cluster of CL = 16 CTAs (8 if the device cannot co-schedule 16):
@@ -40,6 +40,10 @@ namespace {
 constexpr int EXPERTS = 128, TOPK = 8;
 // L2 class of the weight loads (l2.cuh): none (see gates.cu: evict-last residency made the step slower)
 constexpr l2::Evict WEIGHT_L2 = l2::Evict::none;
+
+template <int NT>
+constexpr size_t select_bytes = EXPERTS * sizeof(unsigned long long) +
+    (NT / EXPERTS) * EXPERTS * sizeof(int) + TOPK * (sizeof(float) + sizeof(int));
 
 template <int NT, int KPARTS = 1>
 __device__ __forceinline__ void select_top8(int m, const float* logits, float b, int* idx, float* wts) {
@@ -92,27 +96,31 @@ __device__ __forceinline__ void select_top8(int m, const float* logits, float b,
   }
 }
 
-template <int CL, bool WF32, int M>
+template <int CL, bool WF32, int M, bool Wide = false>
 __global__ void __launch_bounds__(32 * EXPERTS / CL) router_kernel(const __nv_bfloat16* __restrict__ x,
                                                                    const void* __restrict__ w,
                                                                    const float* __restrict__ bias,
                                                                    int* __restrict__ idx, float* __restrict__ wts,
-                                                                   uint32_t zero) {
+                                                                   uint32_t zero, int tokens) {
   constexpr int RPC = EXPERTS / CL, NT = 32 * RPC;
   constexpr int EPC = WF32 ? 4 : 8;  // weights per 16-byte chunk
   constexpr int CH = H / (EPC * 32);
   __shared__ __align__(16) __nv_bfloat16 xs[M][H];
-  __shared__ __align__(16) float logits[EXPERTS];  // token `rank`'s logits (CTAs rank < M)
-  __shared__ __align__(8) uint64_t mbar;           // completes when the 128 logits arrived
+  __shared__ __align__(16) float logits[Wide ? 2 : 1][EXPERTS];  // token `rank`'s logits (CTAs rank < M)
+  __shared__ __align__(8) uint64_t mbar[Wide ? 2 : 1];           // completes when the 128 logits arrived
   __shared__ __align__(16) float part[M][RPC];     // this CTA's logits
 
+  static_assert(sizeof(xs) + sizeof(logits) + sizeof(mbar) + sizeof(part) + select_bytes<NT> <= 48 * 1024);
   cg::cluster_group cluster = cg::this_cluster();
   const int rank = cluster.block_rank();
-  const uint32_t logits_u = smem_u32(logits), mb = smem_u32(&mbar);
   if (threadIdx.x == 0) {
-    mb_init(mb);
-    fence_mbarrier_init();
-    if (rank < M) mb_expect(mb, 4u * EXPERTS);
+#pragma unroll
+    for (int half = 0; half < (Wide ? 2 : 1); ++half) {
+      const auto mb = smem_u32(&mbar[half]);
+      mb_init(mb);
+      fence_mbarrier_init();
+      if (rank < M) mb_expect(mb, 4u * EXPERTS);
+    }
   }
   cluster_arrive_relaxed();
   const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
@@ -128,61 +136,79 @@ __global__ void __launch_bounds__(32 * EXPERTS / CL) router_kernel(const __nv_bf
 
   pdl_wait_fenced(zero);  // keeps the weight loads above ahead of the wait
   pdl_trigger();
-  for (int k = t; k < M * H / 8; k += NT) cp_async16(&xs[0][0] + k * 8, x + size_t(k) * 8);
-  asm volatile("cp.async.commit_group;" ::: "memory");
-  asm volatile("cp.async.wait_all;" ::: "memory");
-  __syncthreads();
-
-  float acc[M];
+  // Separate receive buffers let each CTA advance independently. The activation and
+  // reduction staging areas are local to this CTA and are reused at the block barrier.
 #pragma unroll
-  for (int m = 0; m < M; ++m) acc[m] = 0.f;
-#pragma unroll
-  for (int i = 0; i < CH; ++i) {
-    const int col = (i * 32 + lane) * EPC;
-    float wf[EPC], xf[EPC];
-    if constexpr (WF32) {
-      wf[0] = __uint_as_float(wv[i].x); wf[1] = __uint_as_float(wv[i].y);
-      wf[2] = __uint_as_float(wv[i].z); wf[3] = __uint_as_float(wv[i].w);
-    } else {
-      unpack_bf16x8(wv[i], wf);
-    }
-#pragma unroll
-    for (int m = 0; m < M; ++m) {
-      if constexpr (WF32) {
-        const uint2 u = *reinterpret_cast<const uint2*>(&xs[m][col]);
-        xf[0] = bf_lo(u.x); xf[1] = bf_hi(u.x); xf[2] = bf_lo(u.y); xf[3] = bf_hi(u.y);
-      } else {
-        unpack_bf16x8(*reinterpret_cast<const uint4*>(&xs[m][col]), xf);
+  for (int half = 0; half < (Wide ? 2 : 1); ++half) {
+    if (half) __syncthreads();
+    const auto logits_u = smem_u32(logits[half]), mb = smem_u32(&mbar[half]);
+    for (int k = t; k < M * H / 8; k += NT) {
+      int src = k;
+      if constexpr (Wide) {
+        const int token = half * 8 + k / (H / 8);
+        src = (token < tokens ? token : 0) * (H / 8) + k % (H / 8);
       }
-      float a = acc[m];
-#pragma unroll
-      for (int j = 0; j < EPC; ++j) a = fmaf(wf[j], xf[j], a);
-      acc[m] = a;
+      cp_async16(&xs[0][0] + k * 8, x + size_t(src) * 8);
     }
-  }
-  const float logit = reduce_scatter<32, M>(acc);  // lane m: token m
+    asm volatile("cp.async.commit_group;" ::: "memory");
+    asm volatile("cp.async.wait_all;" ::: "memory");
+    __syncthreads();
 
-  // gather the CTA's RPC logits of each token, then one 16-byte store per (token, 4 rows)
-  if (lane < M) part[lane][warp] = logit;
-  __syncthreads();
-  cluster_wait();  // every CTA has started and initialised its barrier
-  if (t < M * (RPC / 4)) {
-    const int tok = t % M, grp = t / M;
-    st_async4(remote(logits_u + 4u * (rank * RPC + grp * 4), tok),
-              *reinterpret_cast<const float4*>(&part[tok][grp * 4]), remote(mb, tok));
+    float acc[M];
+#pragma unroll
+    for (int m = 0; m < M; ++m) acc[m] = 0.f;
+#pragma unroll
+    for (int i = 0; i < CH; ++i) {
+      const int col = (i * 32 + lane) * EPC;
+      float wf[EPC], xf[EPC];
+      if constexpr (WF32) {
+        wf[0] = __uint_as_float(wv[i].x); wf[1] = __uint_as_float(wv[i].y);
+        wf[2] = __uint_as_float(wv[i].z); wf[3] = __uint_as_float(wv[i].w);
+      } else {
+        unpack_bf16x8(wv[i], wf);
+      }
+#pragma unroll
+      for (int m = 0; m < M; ++m) {
+        if constexpr (WF32) {
+          const uint2 u = *reinterpret_cast<const uint2*>(&xs[m][col]);
+          xf[0] = bf_lo(u.x); xf[1] = bf_hi(u.x); xf[2] = bf_lo(u.y); xf[3] = bf_hi(u.y);
+        } else {
+          unpack_bf16x8(*reinterpret_cast<const uint4*>(&xs[m][col]), xf);
+        }
+        float a = acc[m];
+#pragma unroll
+        for (int j = 0; j < EPC; ++j) a = fmaf(wf[j], xf[j], a);
+        acc[m] = a;
+      }
+    }
+    const float logit = reduce_scatter<32, M>(acc);  // lane m: token m
+
+    // gather the CTA's RPC logits of each token, then one 16-byte store per (token, 4 rows)
+    if (lane < M) part[lane][warp] = logit;
+    __syncthreads();
+    if (half == 0) cluster_wait();  // every CTA has started and initialised its barrier
+    if (t < M * (RPC / 4)) {
+      const int tok = t % M, grp = t / M;
+      st_async4(remote(logits_u + 4u * (rank * RPC + grp * 4), tok),
+                *reinterpret_cast<const float4*>(&part[tok][grp * 4]), remote(mb, tok));
+    }
   }
   if (rank >= M) return;
-  mb_wait(mb);
-
-  select_top8<NT>(rank, logits, b, idx, wts);
+#pragma unroll
+  for (int half = 0; half < (Wide ? 2 : 1); ++half) {
+    if (half) __syncthreads();  // select_top8 reuses its local scratch
+    mb_wait(smem_u32(&mbar[half]));
+    if (!Wide || 8 * half + rank < tokens)
+      select_top8<NT>(8 * half + rank, logits[half], b, idx, wts);
+  }
 }
 
 template <int CL>
 constexpr int router_mma_threads = 32 * (CL == 8 ? 9 : 8);
 
-template <int CL>
+template <int CL, bool Wide = false>
 __global__ void __launch_bounds__(router_mma_threads<CL>) router_mma_kernel(
-    const __nv_bfloat16* __restrict__ x, int M, const __nv_bfloat16* __restrict__ w,
+    const __nv_bfloat16* __restrict__ x, int tokens, const __nv_bfloat16* __restrict__ w,
     const float* __restrict__ bias, int* __restrict__ idx, float* __restrict__ wts, uint32_t zero) {
   constexpr int NT = router_mma_threads<CL>, NW = NT / 32, KPARTS = CL / 8;
   constexpr int KCTA = H / KPARTS, KW = KCTA / NW;
@@ -191,17 +217,21 @@ __global__ void __launch_bounds__(router_mma_threads<CL>) router_mma_kernel(
   static_assert(KCTA % NW == 0 && KW % 16 == 0, "uneven K split");
   __shared__ __align__(16) __nv_bfloat16 xs[8][KCTA];
   __shared__ __align__(16) float red[NW][8][16];
-  __shared__ __align__(16) float logits[KPARTS][EXPERTS];
-  __shared__ __align__(8) uint64_t mbar;
+  __shared__ __align__(16) float logits[Wide ? 2 : 1][KPARTS][EXPERTS];
+  __shared__ __align__(8) uint64_t mbar[Wide ? 2 : 1];
 
+  static_assert(sizeof(xs) + sizeof(red) + sizeof(logits) + sizeof(mbar) + select_bytes<NT> <= 48 * 1024);
   const int rank = cg::this_cluster().block_rank(), tile = rank / KPARTS, part = rank % KPARTS;
   const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
   const int row = lane >> 2, pair = lane & 3;
-  const uint32_t mb = smem_u32(&mbar);
   if (t == 0) {
-    mb_init(mb);
-    fence_mbarrier_init();
-    if (rank < M) mb_expect(mb, sizeof(logits));
+#pragma unroll
+    for (int half = 0; half < (Wide ? 2 : 1); ++half) {
+      const auto mb = smem_u32(&mbar[half]);
+      mb_init(mb);
+      fence_mbarrier_init();
+      if ((!Wide || rank < 8) && 8 * half + rank < tokens) mb_expect(mb, sizeof(logits[half]));
+    }
   }
   cluster_arrive_relaxed();
 
@@ -225,57 +255,76 @@ __global__ void __launch_bounds__(router_mma_threads<CL>) router_mma_kernel(
 
   pdl_wait_fenced(zero);
   pdl_trigger();
-  for (int i = t; i < M * (KCTA / 8); i += NT) {
-    const int m = i / (KCTA / 8), k = i % (KCTA / 8) * 8;
-    cp_async16(&xs[m][k], x + size_t(m) * H + part * KCTA + k);
-  }
-  asm volatile("cp.async.commit_group;" ::: "memory");
-  asm volatile("cp.async.wait_all;" ::: "memory");
-  __syncthreads();
-
-  // A and B use the same permutation of K pairs, letting each lane load consecutive BF16 values.
-  // The unused N columns can read token zero because their accumulators are discarded.
-  const __nv_bfloat16* xb = xs[row < M ? row : 0] + warp * KW;
-  float acc[4] = {};
+  // Separate receive buffers let each CTA advance independently. The activation and
+  // reduction staging areas are local to this CTA and are reused at the block barrier.
 #pragma unroll
-  for (int i = 0; i < CHUNKS; ++i) {
-    const uint4 v = *reinterpret_cast<const uint4*>(xb + i * 32 + pair * 8);
-    nvfp4::mma_bf16(acc, a[i].x, b[i].x, a[i].y, b[i].y, v.x, v.y);
-    nvfp4::mma_bf16(acc, a[i].z, b[i].z, a[i].w, b[i].w, v.z, v.w);
-  }
-  if constexpr (TAIL) {
-    const uint2 v = *reinterpret_cast<const uint2*>(xb + CHUNKS * 32 + pair * 4);
-    nvfp4::mma_bf16(acc, at.x, bt.x, at.y, bt.y, v.x, v.y);
-  }
-  red[warp][2 * pair][row] = acc[0];
-  red[warp][2 * pair + 1][row] = acc[1];
-  red[warp][2 * pair][row + 8] = acc[2];
-  red[warp][2 * pair + 1][row + 8] = acc[3];
-  __syncthreads();
-
-  cluster_wait();
-  if (t < M * 4) {
-    const int m = t / 4, r = (t % 4) * 4;
-    float4 v = *reinterpret_cast<const float4*>(&red[0][m][r]);
-#pragma unroll
-    for (int i = 1; i < NW; ++i) {
-      const float4 u = *reinterpret_cast<const float4*>(&red[i][m][r]);
-      v.x += u.x; v.y += u.y; v.z += u.z; v.w += u.w;
+  for (int half = 0; half < (Wide ? 2 : 1); ++half) {
+    if (half) __syncthreads();
+    const int M = Wide ? min(8, tokens - 8 * half) : tokens;
+    const auto mb = smem_u32(&mbar[half]);
+    for (int i = t; i < M * (KCTA / 8); i += NT) {
+      const int m = i / (KCTA / 8), k = i % (KCTA / 8) * 8;
+      cp_async16(&xs[m][k], x + size_t(half * 8 + m) * H + part * KCTA + k);
     }
-    st_async4(remote(smem_u32(&logits[part][tile * 16 + r]), m), v, remote(mb, m));
+    asm volatile("cp.async.commit_group;" ::: "memory");
+    asm volatile("cp.async.wait_all;" ::: "memory");
+    __syncthreads();
+
+    // A and B use the same permutation of K pairs, letting each lane load consecutive BF16 values.
+    // The unused N columns can read token zero because their accumulators are discarded.
+    const __nv_bfloat16* xb = xs[row < M ? row : 0] + warp * KW;
+    float acc[4] = {};
+#pragma unroll
+    for (int i = 0; i < CHUNKS; ++i) {
+      const uint4 v = *reinterpret_cast<const uint4*>(xb + i * 32 + pair * 8);
+      nvfp4::mma_bf16(acc, a[i].x, b[i].x, a[i].y, b[i].y, v.x, v.y);
+      nvfp4::mma_bf16(acc, a[i].z, b[i].z, a[i].w, b[i].w, v.z, v.w);
+    }
+    if constexpr (TAIL) {
+      const uint2 v = *reinterpret_cast<const uint2*>(xb + CHUNKS * 32 + pair * 4);
+      nvfp4::mma_bf16(acc, at.x, bt.x, at.y, bt.y, v.x, v.y);
+    }
+    red[warp][2 * pair][row] = acc[0];
+    red[warp][2 * pair + 1][row] = acc[1];
+    red[warp][2 * pair][row + 8] = acc[2];
+    red[warp][2 * pair + 1][row + 8] = acc[3];
+    __syncthreads();
+
+    if (half == 0) cluster_wait();
+    if (t < M * 4) {
+      const int m = t / 4, r = (t % 4) * 4;
+      float4 v = *reinterpret_cast<const float4*>(&red[0][m][r]);
+#pragma unroll
+      for (int i = 1; i < NW; ++i) {
+        const float4 u = *reinterpret_cast<const float4*>(&red[i][m][r]);
+        v.x += u.x; v.y += u.y; v.z += u.z; v.w += u.w;
+      }
+      st_async4(remote(smem_u32(&logits[half][part][tile * 16 + r]), m), v, remote(mb, m));
+    }
   }
-  if (rank >= M) return;
-  mb_wait(mb);
-  select_top8<NT, KPARTS>(rank, &logits[0][0], bias_e, idx, wts);
+  if ((Wide && rank >= 8) || rank >= tokens) return;
+#pragma unroll
+  for (int half = 0; half < (Wide ? 2 : 1); ++half) {
+    if (half) __syncthreads();
+    if (8 * half + rank < tokens) {
+      mb_wait(smem_u32(&mbar[half]));
+      select_top8<NT, KPARTS>(8 * half + rank, &logits[half][0][0], bias_e, idx, wts);
+    }
+  }
 }
 
 template <int CL, bool WF32>
 void launch_router(int M, const __nv_bfloat16* x, const void* w, const float* bias, int* idx, float* wts, bool pdl,
                    cudaStream_t stream) {
+  if (M > 8) {
+    launch_ex(router_kernel<CL, WF32, 8, true>, dim3(CL), 32 * EXPERTS / CL, 0, CL, pdl, stream,
+              x, w, bias, idx, wts, 0u, M);
+    return;
+  }
   auto go = [&](auto mc) {
     constexpr int MM = decltype(mc)::value;
     launch_ex(router_kernel<CL, WF32, MM>, dim3(CL), 32 * EXPERTS / CL, 0, CL, pdl, stream, x, w, bias, idx, wts,
-              0u);
+              0u, MM);
   };
   switch (M) {
     case 1: go(std::integral_constant<int, 1>{}); break;
@@ -286,7 +335,7 @@ void launch_router(int M, const __nv_bfloat16* x, const void* w, const float* bi
     case 6: go(std::integral_constant<int, 6>{}); break;
     case 7: go(std::integral_constant<int, 7>{}); break;
     case 8: go(std::integral_constant<int, 8>{}); break;
-    default: require(false, "router: M must be in 1..8");
+    default: require(false, "router: invalid narrow token tile");
   }
 }
 
@@ -317,16 +366,18 @@ int router_cluster_size() {
 void router(const __nv_bfloat16* x, int M, const void* w, bool w_fp32, const float* bias, int* idx, float* wts,
             bool pdl, cudaStream_t stream) {
   require(x && w && bias && idx && wts, "router: null argument");
-  require(M >= 1 && M <= 8, "router: M must be in 1..8");
+  require(M >= 1 && M <= 16, "router: M must be in 1..16");
   const bool c16 = router_cluster_size() == 16;
   const char* mma = (!w_fp32 && M >= 2) ? std::getenv("INGINE_ROUTER_MMA") : nullptr;
   const bool use_mma = !w_fp32 && M >= 2 && (mma ? mma[0] != '0' : c16);
   if (use_mma) {
     const auto* wb = static_cast<const __nv_bfloat16*>(w);
-    if (c16) launch_ex(router_mma_kernel<16>, dim3(16), router_mma_threads<16>, 0, 16, pdl, stream,
-                       x, M, wb, bias, idx, wts, 0u);
-    else launch_ex(router_mma_kernel<8>, dim3(8), router_mma_threads<8>, 0, 8, pdl, stream,
-                   x, M, wb, bias, idx, wts, 0u);
+    auto launch = [&]<int CL>() {
+      auto kernel = M > 8 ? router_mma_kernel<CL, true> : router_mma_kernel<CL>;
+      launch_ex(kernel, dim3(CL), router_mma_threads<CL>, 0, CL, pdl, stream, x, M, wb, bias, idx, wts, 0u);
+    };
+    if (c16) launch.template operator()<16>();
+    else launch.template operator()<8>();
   } else if (w_fp32) {
     if (c16) launch_router<16, true>(M, x, w, bias, idx, wts, pdl, stream);
     else launch_router<8, true>(M, x, w, bias, idx, wts, pdl, stream);

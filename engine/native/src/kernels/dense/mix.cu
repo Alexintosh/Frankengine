@@ -20,6 +20,8 @@
 // and the same order of every FP32 sum (see REF_W below); changed are the thread count, the barriers, what
 // is loaded before the PDL wait, and the side outputs.
 // Bulk prefill reuses the constants across four rows per CTA and distributes the state softmax across lanes.
+#include "kernels/common/l2.cuh"
+#include "kernels/common/pdl.cuh"
 #include "kernels/dense/cluster.cuh"
 #include "kernels/dense/dense.cuh"
 #include "kernels/dense/dense.h"
@@ -70,8 +72,8 @@ template <bool CONV>
 using KernelArgs = std::conditional_t<CONV, ConvMixArgs, MixArgs>;
 
 __device__ __forceinline__ float4 load_conv_f4(const ConvMixArgs& a, int row, int c) {
-  if (row < 0) return __ldg(reinterpret_cast<const float4*>(a.write_conv_state + (3 + row) * H + c));
-  const uint2 x = __ldg(reinterpret_cast<const uint2*>(a.write_conv_x + size_t(row) * H + c));
+  if (row < 0) return *reinterpret_cast<const float4*>(pdl_coherent(a.write_conv_state) + (3 + row) * H + c);
+  const uint2 x = *reinterpret_cast<const uint2*>(pdl_coherent(a.write_conv_x) + size_t(row) * H + c);
   return make_float4(bf_lo(x.x), bf_hi(x.x), bf_lo(x.y), bf_hi(x.y));
 }
 
@@ -434,10 +436,17 @@ __device__ __forceinline__ void mix_row(const KernelArgs<CONV>& a, const MixWeig
   }
 }
 
-template <int NS, int Q, bool COPIES, bool CONV = false>
+template <int NS, int Q, bool COPIES, bool CONV = false, bool Hoist = false>
 __device__ __forceinline__ void mix_token(const KernelArgs<CONV>& a, int m, float* red1, float* red2, float* red3) {
   MixWeights<NS, Q, MIX_T> w;
   load_mix_weights<false>(a, w);
+  if constexpr (CONV && Hoist) {
+    // Fetch one address per 128-byte line. Holding all 48 taps per thread
+    // through the residual mix would extend their register lifetime.
+    if (a.write_conv_x)
+      for (int line = threadIdx.x; line < H * 4 / 32; line += MIX_T)
+        l2::prefetch<l2::Evict::normal>(a.write_conv_w + 32 * line);
+  }
   pdl_wait_fenced(a.zero);  // keeps the constant loads ahead of the wait
   pdl_trigger();
   mix_row<COPIES, false, false, CONV>(a, w, m, red1, red2, red3);
@@ -465,11 +474,11 @@ __device__ __forceinline__ void mix_tile(const KernelArgs<CONV>& a, int tile, Sc
   }
 }
 
-template <int NS, int Q, bool COPIES, bool CONV = false>
+template <int NS, int Q, bool COPIES, bool CONV = false, bool Hoist = false>
 __global__ void __launch_bounds__(MIX_T) mix_kernel(KernelArgs<CONV> a) {
   __shared__ float red1[REF_W * block_sum_slots<2>()], red2[REF_W * block_sum_slots<NS + Q * NS>()],
       red3[REF_W * block_sum_slots<Q>()];
-  mix_token<NS, Q, COPIES, CONV>(a, blockIdx.x, red1, red2, red3);
+  mix_token<NS, Q, COPIES, CONV, Hoist>(a, blockIdx.x, red1, red2, red3);
 }
 
 template <int NS, int Q, bool RAW, bool CONV = false>
@@ -480,11 +489,11 @@ __global__ void __launch_bounds__(BULK_T) mix_bulk_kernel(KernelArgs<CONV> a) {
 
 // Two independent mixes in one launch: the first half of the grid runs a, the second half runs the
 // message mix b (one block, four queries). The launcher rejects row copies for both mixes.
-template <int NS, int Q, bool CONV = false>
+template <int NS, int Q, bool CONV = false, bool Hoist = false>
 __global__ void __launch_bounds__(MIX_T) mix_pair_kernel(KernelArgs<CONV> a, KernelArgs<CONV> b) {
   __shared__ float red1[REF_W * block_sum_slots<2>()], red2[REF_W * 32], red3[REF_W * MAXQ];
-  if (static_cast<int>(blockIdx.x) < a.M) mix_token<NS, Q, false, CONV>(a, blockIdx.x, red1, red2, red3);
-  else mix_token<2, 4, false, CONV>(b, blockIdx.x - a.M, red1, red2, red3);
+  if (static_cast<int>(blockIdx.x) < a.M) mix_token<NS, Q, false, CONV, Hoist>(a, blockIdx.x, red1, red2, red3);
+  else mix_token<2, 4, false, CONV, Hoist>(b, blockIdx.x - a.M, red1, red2, red3);
 }
 
 template <int NS, int Q, bool CONV = false>
@@ -497,8 +506,14 @@ __global__ void __launch_bounds__(BULK_T) mix_pair_bulk_kernel(KernelArgs<CONV> 
 
 template <int NS, int Q, bool CONV>
 void launch_mix(int M, const KernelArgs<CONV>& a, bool pdl, cudaStream_t stream) {
+  auto solo = [&]<bool Copies>() {
+    auto kernel = mix_kernel<NS, Q, Copies, CONV>;
+    if constexpr (CONV)
+      if (pdl && pdl_hoist_enabled()) kernel = mix_kernel<NS, Q, Copies, CONV, true>;
+    launch_ex(kernel, dim3(M), MIX_T, 0, 1, pdl, stream, a);
+  };
   if (a.copies[0].dst || a.copies[1].dst) {
-    launch_ex(mix_kernel<NS, Q, true, CONV>, dim3(M), MIX_T, 0, 1, pdl, stream, a);
+    solo.template operator()<true>();
     return;
   }
   if (!pdl && M >= BULK_MIN_ROWS) {
@@ -514,7 +529,7 @@ void launch_mix(int M, const KernelArgs<CONV>& a, bool pdl, cudaStream_t stream)
       return;
     }
   }
-  launch_ex(mix_kernel<NS, Q, false, CONV>, dim3(M), MIX_T, 0, 1, pdl, stream, a);
+  solo.template operator()<false>();
 }
 
 template <int NS, bool CONV>
@@ -533,7 +548,7 @@ void launch_mix_q(int Q, int M, const KernelArgs<CONV>& a, bool pdl, cudaStream_
 // thread t accumulates vectors t, t + BW, ... in 4 per-lane partials combined in order, then a shared
 // tree for offsets BW/2 .. 32 and a shuffle-down tree 16 .. 1), mean = sum * fl(1/2304), rsqrtf as
 // torch.rsqrt, and every product rounded separately (no FMA contraction) as torch's separate kernels.
-template <int BW, bool Block = false>
+template <int BW, bool Block = false, bool Hoist = false>
 __global__ void __launch_bounds__(BW) embed_kernel(const std::conditional_t<Block, int32_t, int64_t>* __restrict__ token,
                                                   const __nv_bfloat16* __restrict__ table,
                                                   const float* __restrict__ norm_w, std::conditional_t<Block, __nv_bfloat16, float>* __restrict__ out,
@@ -547,7 +562,11 @@ __global__ void __launch_bounds__(BW) embed_kernel(const std::conditional_t<Bloc
 #pragma unroll
   for (int k = 0; k < PER; ++k)
     if (t + k * BW < NV) g[k] = *reinterpret_cast<const float4*>(norm_w + 4 * (t + k * BW));
-  pdl_wait();  // the token id comes from an earlier kernel
+  if constexpr (Hoist) {
+    static_assert(!Block);  // the solo caller passes an opaque zero in mask
+    pdl_wait_fenced(static_cast<uint32_t>(mask));
+  } else pdl_wait();
+  token = pdl_coherent(token);
   pdl_trigger();
   const __nv_bfloat16* row = table + size_t(Block ? (m % 8 ? mask : token[m / 8]) : token[m]) * H;
   float4 v[PER];
@@ -661,9 +680,15 @@ void launch_pair_q(int Q, int M, const KernelArgs<CONV>& a, const KernelArgs<CON
       case 3: launch_ex(mix_pair_bulk_kernel<NS, 3, CONV>, grid, BULK_T, 0, 1, false, stream, a, b); return;
     }
   }
+  auto solo = [&]<int Queries>() {
+    auto kernel = mix_pair_kernel<NS, Queries, CONV>;
+    if constexpr (CONV)
+      if (pdl && pdl_hoist_enabled()) kernel = mix_pair_kernel<NS, Queries, CONV, true>;
+    launch_ex(kernel, dim3(2 * M), MIX_T, 0, 1, pdl, stream, a, b);
+  };
   switch (Q) {
-    case 1: launch_ex(mix_pair_kernel<NS, 1, CONV>, dim3(2 * M), MIX_T, 0, 1, pdl, stream, a, b); break;
-    case 3: launch_ex(mix_pair_kernel<NS, 3, CONV>, dim3(2 * M), MIX_T, 0, 1, pdl, stream, a, b); break;
+    case 1: solo.template operator()<1>(); break;
+    case 3: solo.template operator()<3>(); break;
     default: require(false, "mix_pair: the first mix takes 1 or 3 queries");
   }
 }
@@ -710,10 +735,14 @@ void embed(const std::int64_t* token, int M, const __nv_bfloat16* table, const f
   require(M >= 1, "embed: M must be >= 1");  // one CTA per row (prefill calls it with M = chunk length)
   require(token && table && norm_w && out, "embed: null argument");
   // torch's reduction block width for an [M, 2304] fp32 mean: 512 / last_pow2(M)
-  if (M == 1) launch_ex(embed_kernel<512>, dim3(M), 512, 0, 1, pdl, stream, token, table, norm_w, out, 0);
-  else if (M < 4) launch_ex(embed_kernel<256>, dim3(M), 256, 0, 1, pdl, stream, token, table, norm_w, out, 0);
-  else if (M < 8) launch_ex(embed_kernel<128>, dim3(M), 128, 0, 1, pdl, stream, token, table, norm_w, out, 0);
-  else launch_ex(embed_kernel<64>, dim3(M), 64, 0, 1, pdl, stream, token, table, norm_w, out, 0);
+  auto launch = [&]<int BW>() {
+    auto kernel = pdl && pdl_hoist_enabled() ? embed_kernel<BW, false, true> : embed_kernel<BW>;
+    launch_ex(kernel, dim3(M), BW, 0, 1, pdl, stream, token, table, norm_w, out, 0);
+  };
+  if (M == 1) launch.template operator()<512>();
+  else if (M < 4) launch.template operator()<256>();
+  else if (M < 8) launch.template operator()<128>();
+  else launch.template operator()<64>();
 }
 
 void batch_embed_block(const int32_t* anchors, int blocks, int mask, const __nv_bfloat16* table,
