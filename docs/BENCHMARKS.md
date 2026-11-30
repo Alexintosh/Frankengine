@@ -1,6 +1,8 @@
-# Frankengine — Verified Benchmarks
+# Frankengine - Verified Benchmarks
 
 All benchmarks below were measured end-to-end on live hardware running `thinkingmachines/Inkling-2-Mini` (`30B-A3.6B` Looped MoE) with `incoai/Inkling-2-Mini-DFlash2` (`GAMMA=7`, `PREFILL_CHUNK=8192`, Vision ON unless noted).
+
+> **Last updated:** 2026-11-30 (`main@6536cdd`: includes Wave 3 batch `sm_120a` + Wave 4 & Wave 4.5 100% lossless prefill on `1x DGX Spark GB10` and `1x RTX PRO 6000 96 GB`)
 
 ---
 
@@ -60,6 +62,31 @@ Measured on `main` (`BatchDFlash2` `SHORTLIST=1` + `FUSED_OPS=1`, `INGINE_BATCH_
 | **Batch Engine `c=64 × 1024` (`--kv-q4 --kv-ring-fp8`)** | **`3,602.0 tok/s`** agg (**`4,381`** dec) | `37.8 ms/step` | **`28.0 GB` VRAM** (fits `32 GB` RTX 5090, `330/330` validate PASS) |
 | **Batch Engine `c=128 × 1024` (`TC_MOE=1`, `TILE=128`)** | **`5,812.1 tok/s`** agg (**`6,913`** dec) | `48.0 ms/step` (`-8.0%`) | `36.3 GB` VRAM (`TC_MOE` crossover at `T>=512`) |
 
+### D. Wave 4 + Wave 4.5 100% Lossless Prefill Acceleration (`main@f8b10a2`, A-B-B-A Verified)
+
+Bit-exact lossless prefill passes merged in Wave 4 (`2caf3f0`) + Wave 4.5 (`f8b10a2`: **4.5A** fused 4-tap `static_conv` in `dense::mix`/`mix_pair`, **4.5B** fused last-CTA NVFP4 act-quant with `__ldcg` + hardware `discard.global.L2` `CCTL.E.RML2`, **4.5C** 1-barrier double-buffered sliding FP8 attention `50,176 B` SMEM, `2 CTAs/SM`, `0` spills, `0` `compute-sanitizer` errors):
+
+| Context (Integrated Avg / Chunk Latency) | `1x GB10` Pre-W4 | `1x GB10` Wave 4 | **`1x GB10` Wave 4.5** | `1x GB10` TensorFold v3 | `1x PRO 6000` Pre-W4 | `1x PRO 6000` Wave 4 | **`1x PRO 6000` Wave 4.5** |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`8K` (`8192@0`)** | `4,804 tok/s` | `5,931 tok/s` | **`6,667 tok/s`** (`1,228.7 ms`, `+3.2%` vs TF v3) | `6,458 tok/s` | `29,540 tok/s` | `34,748 tok/s` | **`37,524 tok/s`** (`218.32 ms`, `+27.0%` vs pre-W4)* |
+| **`32K` (`8192@24576`)** | - | - | **`6,206 tok/s`** (`1,411.3 ms`, `+10.3%` vs TF v3) | `5,625 tok/s` | - | `+7.8%` behind W4.5 | **`34,581 tok/s`** (`255.46 ms`, `+24.6%` vs pre-W4) |
+| **`64K` (`8192@57344`)** | - | - | **`5,702 tok/s`** (`1,644.5 ms`, `+5.0%` vs TF v3) | `5,433 tok/s` | - | `+7.1%` behind W4.5 | **`31,542 tok/s`** (`301.12 ms`, `+21.3%` vs pre-W4) |
+| **`128K` (`8192@122880`)** | - | - | **`4,891 tok/s`** (`2,121.3 ms`, `+6.9%` vs TF v3) | `4,577 tok/s` | - | `+6.0%` behind W4.5 | **`26,786 tok/s`** (`393.33 ms`, `+17.8%` vs pre-W4) |
+
+\* On `1x RTX PRO 6000`, `GROUP_T=16` reaches **`37,726 tok/s` (`217.14 ms`)** at `8K`. Per-pass `8192@0` savings: **4.5A** `-73.2 ms` GB10 / `-5.51 ms` PRO 6000; **4.5B** `-24.3 ms` GB10 (`-7.6 ms` from `CCTL.E.RML2` alone) / `-3.21 ms` PRO 6000; **4.5C** `-48.2..-54.8 ms` GB10 / `-8.72..-10.4 ms` PRO 6000. Parity: `1x GB10` `7/7` CTests PASS (`kvbf16 KL 1.698e-04`, `kvfp8 KL 5.014e-04`, `149861/149861` top-1); `1x PRO 6000` `5/5` kernel CTests + `kvbf16` (`KL 1.205e-03`, `149861/149861`) PASS, `kvfp8` `0.0000` delta vs Wave 4.
+
+### E. Wave 3 Batch Acceleration (`1x RTX PRO 6000`, `sm_120a`, `main@6536cdd`)
+
+Measured via `ingine-batch-bench --dense-fp8 --kv-fp8 --head-nvfp4` (`10/10` CTests PASS, `memcheck` `0` errors; `INGINE_BATCH_MOE_NATIVE=0` default verified optimal at `T <= 384` on GDDR7):
+
+| Concurrency | Wave 3B `spec=0` Before -> After (`GATE/SMS auto`, 127 exact steps) | Wave 3C `BatchDFlash2 spec=7` (`thr=0.30`, `SHORTLIST=1`, `GRAPH=1`) | Wave 3C Throughput / Notes |
+|---|---:|---:|---|
+| **`c = 8`** | - | `24.6 -> 23.6 ms/step` (`-4.1%`) | Lower ms/step across all `c` |
+| **`c = 16`** | `17.8 -> 16.7 ms/step` (**`+6.6%`**) | `28.2 -> 27.9 ms/step` | - |
+| **`c = 24`** | `19.3 -> 18.5 ms/step` (**`+4.3%`**) | `30.7 -> 30.3 ms/step` | - |
+| **`c = 32`** | `20.9 -> 19.9 ms/step` (**`+4.8%`**, `1,619 tok/s`) | `32.5 -> 32.2 ms/step` | **`2,477 tok/s`** (`dflash2` graph hits `61/105 = 58%`, `1.8 ms/step` = `5.6%`) |
+| **`c = 64`** | `25.3 -> 24.8 ms/step` (**`+2.0%`**, `2,601 tok/s`) | `40.0 -> 39.2 ms/step` | **`4,106 tok/s`** (`decoder` bypassed graphs `81/115` steps -> next batch target) |
+
 ---
 
 ## 2. `1× DGX Spark` (`TP=1`) Public Leaderboard Comparison
@@ -75,7 +102,7 @@ Same-harness comparison against public `1× DGX Spark` recipes (`knapcio/inkling
 | `MiaAI-Lab TensorFold` (FP8 KV + attn) | Yes (`FP8 KV+attn`) | `58.6 tok/s` | `54.5` | `66.8` | *8 slots* | `3,915` | `2,941` | `262K` | `66 s` | **`288.7`** |
 | `KindlingAI gr8 bit325` (`EXLR8`) | Yes (`3.25 bpw`) | `58.0 tok/s` | `52.3` | `68.1` | *8 slots* | `3,205` | `2,005` | `147K` | `15 s` | `287.0` |
 
-All columns follow `knapcio/inkling-2-mini-spark-bench` `summarize.py` definitions (`geomean_tok_s` for ALL 73 / Prose / Code, `aggregate_tok_s` for Thinking `c=24`, cold single-request prefill, 3-run `inkqc 295` mean).
+All columns follow `knapcio/inkling-2-mini-spark-bench` `summarize.py` definitions (`geomean_tok_s` for ALL 73 / Prose / Code, `aggregate_tok_s` for Thinking `c=24`, cold single-request prefill, 3-run `inkqc 295` mean). Note: the `4,675 / 3,937 tok/s` prefill numbers in the `spark-bench` row above were captured prior to Wave 4 + Wave 4.5 (`f8b10a2`); standalone lossless Wave 4.5 prefill on `1x DGX Spark` now reaches **`6,667 tok/s` (`8K`) / `4,891 tok/s` (`128K`)** (Section 1D above), beating both `knapcio v2.9.8` (`5,720 / 3,860`) and `TensorFold v3` (`6,458 / 4,577`).
 
 ---
 
