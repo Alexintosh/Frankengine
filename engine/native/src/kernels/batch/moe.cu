@@ -128,6 +128,9 @@ __device__ __forceinline__ uint32_t dec_mxfp8(uint32_t w, float s) {
 }
 
 __device__ __forceinline__ float softcap(float x, float cap) { return tanhf(x * (1.f / cap)) * cap; }
+__device__ __forceinline__ float native_softcap(float x, float cap) {
+  return prefill::fast_tanh(x * (1.f / cap)) * cap;
+}
 
 // Block scales of one weight row for one chunk, as loaded: NVFP4 16 bytes (64 k each; 8 in a half last chunk),
 // MXFP8 4 bytes (32 k each).
@@ -718,8 +721,8 @@ __global__ void __launch_bounds__(Rows * 2) native_expert_kernel(NativeArgs g) {
         [[maybe_unused]] const int pair = tile.y + t;
         if constexpr (Up) {
           const float gate = prefill::round_bf16(lo), up = prefill::round_bf16(hi);
-          const float sig = 1.f / (1.f + expf(-gate));
-          const float value = __fmul_rn(__fmul_rn(softcap(gate, 4.f), sig), softcap(up, 25.f));
+          const float sig = 1.f / (1.f + __expf(-gate));
+          const float value = __fmul_rn(__fmul_rn(native_softcap(gate, 4.f), sig), native_softcap(up, 25.f));
           if constexpr (nv) g.out[size_t(pair) * I + (base + row) / 2] = __float2bfloat16_rn(value);
           else activated[t * (Rows / 2) + row / 2] = prefill::f2bf_bits(value);
         } else {
