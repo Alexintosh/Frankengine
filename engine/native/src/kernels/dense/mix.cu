@@ -60,6 +60,38 @@ struct MixArgs {
   uint32_t zero;  // 0 (opaque to the compiler: pdl_wait_fenced)
 };
 
+// Keep the legacy parameter layout, including the offset of the second mix in a paired launch.
+struct ConvMixArgs : MixArgs {
+  const __nv_bfloat16* write_conv_x;
+  const float* write_conv_w;
+  const float* write_conv_state;
+};
+template <bool CONV>
+using KernelArgs = std::conditional_t<CONV, ConvMixArgs, MixArgs>;
+
+__device__ __forceinline__ float4 load_conv_f4(const ConvMixArgs& a, int row, int c) {
+  if (row < 0) return __ldg(reinterpret_cast<const float4*>(a.write_conv_state + (3 + row) * H + c));
+  const uint2 x = __ldg(reinterpret_cast<const uint2*>(a.write_conv_x + size_t(row) * H + c));
+  return make_float4(bf_lo(x.x), bf_hi(x.x), bf_lo(x.y), bf_hi(x.y));
+}
+
+__device__ __forceinline__ float conv_channel(const float* w, float e0, float e1, float e2, float e3) {
+  const float4 taps = __ldg(reinterpret_cast<const float4*>(w));
+  float acc = __fmul_rn(taps.x, e0);
+  acc = __fadd_rn(acc, __fmul_rn(taps.y, e1));
+  acc = __fadd_rn(acc, __fmul_rn(taps.z, e2));
+  acc = __fadd_rn(acc, __fmul_rn(taps.w, e3));
+  return __fmul_rn(__fadd_rn(acc, e3), 1.f / 2.2360679774997896f);
+}
+
+__device__ __forceinline__ float4 conv_write(const ConvMixArgs& a, int m, int c) {
+  const float4 e0 = load_conv_f4(a, m - 3, c), e1 = load_conv_f4(a, m - 2, c);
+  const float4 e2 = load_conv_f4(a, m - 1, c), e3 = load_conv_f4(a, m, c);
+  const float* w = a.write_conv_w + size_t(c) * 4;
+  return make_float4(conv_channel(w, e0.x, e1.x, e2.x, e3.x), conv_channel(w + 4, e0.y, e1.y, e2.y, e3.y),
+                     conv_channel(w + 8, e0.z, e1.z, e2.z, e3.z), conv_channel(w + 12, e0.w, e1.w, e2.w, e3.w));
+}
+
 __device__ __forceinline__ float dot4(float4 a, float4 b) { return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w; }
 // Sum of squares of one channel quad for the output norms, with the FMA pattern of the reference build
 // pinned: left to the compiler, the restructured kernel got another one here (same sum, other rounding of
@@ -172,8 +204,8 @@ __device__ __forceinline__ float mix_probability(float sum, float rinv, int stat
 
 // NS = states in the mix (blocks + new), Q = queries; NS == 1 && Q == 1 skips mixing.
 // red1/red2/red3: [REF_W * block_sum_slots<N>()] for N = 2, NS + Q NS, Q.
-template <bool COPIES, bool BULK, bool RAW, int NS, int Q, int THREADS>
-__device__ __forceinline__ void mix_row(const MixArgs& a, const MixWeights<NS, Q, THREADS>& w, int m, float* red1,
+template <bool COPIES, bool BULK, bool RAW, bool CONV = false, int NS, int Q, int THREADS>
+__device__ __forceinline__ void mix_row(const KernelArgs<CONV>& a, const MixWeights<NS, Q, THREADS>& w, int m, float* red1,
                                        float* red2, float* red3) {
   constexpr bool SKIP = NS == 1 && Q == 1;
   constexpr int NV = NS + Q * NS;  // sums of squares + query dots
@@ -188,7 +220,8 @@ __device__ __forceinline__ void mix_row(const MixArgs& a, const MixWeights<NS, Q
   // loads below. (A store waits for its value: stores ahead of the state loads put a round trip in front of
   // them, measured +0.7 us per mix with two copies.) CPT 16-byte pieces per thread and copy are held in
   // registers (rows up to CPT * THREADS * 4 floats); longer rows finish with a plain loop.
-  constexpr int CPT = 2;
+  // Leave room for the convolution taps when a fused mix also requests side copies.
+  constexpr int CPT = CONV ? 1 : 2;
   uint4 cv[2][CPT];
   if constexpr (COPIES) {
 #pragma unroll
@@ -207,6 +240,9 @@ __device__ __forceinline__ void mix_row(const MixArgs& a, const MixWeights<NS, Q
 #pragma unroll
     for (int i = 0; i < NS - 1; ++i) s[i][u] = ld4(bp[i] + row + ch(u));
     nw[u] = a.base ? ld4(a.base + row + ch(u)) : make_float4(0.f, 0.f, 0.f, 0.f);
+    if constexpr (CONV) {
+      if (a.write_conv_x) y[u] = conv_write(a, m, ch(u));
+    }
     if (a.write) y[u] = ld4(a.write + row + ch(u));
   }
   if constexpr (COPIES) {
@@ -226,7 +262,9 @@ __device__ __forceinline__ void mix_row(const MixArgs& a, const MixWeights<NS, Q
   // new = base + (write - (w * max(write . r - offset, floor)) * r); offset 0 with floor -FLT_MAX is the plain
   // projection, bit for bit (x - 0 and max(x, -FLT_MAX) return x). With a detector the write is only changed
   // where write . detector exceeds its threshold (the same block reduction carries both dots).
-  if (a.write) {
+  bool has_write = a.write != nullptr;
+  if constexpr (CONV) has_write |= a.write_conv_x != nullptr;
+  if (has_write) {
     if (a.abl_r) {
       float c;
       if (a.abl_d) {
@@ -396,13 +434,13 @@ __device__ __forceinline__ void mix_row(const MixArgs& a, const MixWeights<NS, Q
   }
 }
 
-template <int NS, int Q, bool COPIES>
-__device__ __forceinline__ void mix_token(const MixArgs& a, int m, float* red1, float* red2, float* red3) {
+template <int NS, int Q, bool COPIES, bool CONV = false>
+__device__ __forceinline__ void mix_token(const KernelArgs<CONV>& a, int m, float* red1, float* red2, float* red3) {
   MixWeights<NS, Q, MIX_T> w;
   load_mix_weights<false>(a, w);
   pdl_wait_fenced(a.zero);  // keeps the constant loads ahead of the wait
   pdl_trigger();
-  mix_row<COPIES, false, false>(a, w, m, red1, red2, red3);
+  mix_row<COPIES, false, false, CONV>(a, w, m, red1, red2, red3);
 }
 
 template <int RED2, int RED3>
@@ -412,8 +450,8 @@ struct MixScratch {
   float red3[RED3];
 };
 
-template <int NS, int Q, bool RAW, class Scratch>
-__device__ __forceinline__ void mix_tile(const MixArgs& a, int tile, Scratch (&scratch)[2]) {
+template <int NS, int Q, bool RAW, bool CONV = false, class Scratch>
+__device__ __forceinline__ void mix_tile(const KernelArgs<CONV>& a, int tile, Scratch (&scratch)[2]) {
   MixWeights<NS, Q, BULK_T> w;
   load_mix_weights<RAW>(a, w);
   const int first = tile * BULK_ROWS;
@@ -423,69 +461,69 @@ __device__ __forceinline__ void mix_tile(const MixArgs& a, int tile, Scratch (&s
 #pragma unroll 1
   for (int i = 0; i < count; ++i) {
     Scratch& s = scratch[i & 1];
-    mix_row<false, true, RAW>(a, w, first + i, s.red1, s.red2, s.red3);
+    mix_row<false, true, RAW, CONV>(a, w, first + i, s.red1, s.red2, s.red3);
   }
 }
 
-template <int NS, int Q, bool COPIES>
-__global__ void __launch_bounds__(MIX_T) mix_kernel(MixArgs a) {
+template <int NS, int Q, bool COPIES, bool CONV = false>
+__global__ void __launch_bounds__(MIX_T) mix_kernel(KernelArgs<CONV> a) {
   __shared__ float red1[REF_W * block_sum_slots<2>()], red2[REF_W * block_sum_slots<NS + Q * NS>()],
       red3[REF_W * block_sum_slots<Q>()];
-  mix_token<NS, Q, COPIES>(a, blockIdx.x, red1, red2, red3);
+  mix_token<NS, Q, COPIES, CONV>(a, blockIdx.x, red1, red2, red3);
 }
 
-template <int NS, int Q, bool RAW>
-__global__ void __launch_bounds__(BULK_T) mix_bulk_kernel(MixArgs a) {
+template <int NS, int Q, bool RAW, bool CONV = false>
+__global__ void __launch_bounds__(BULK_T) mix_bulk_kernel(KernelArgs<CONV> a) {
   __shared__ MixScratch<REF_W * block_sum_slots<NS + Q * NS>(), RAW ? 1 : REF_W * block_sum_slots<Q>()> scratch[2];
-  mix_tile<NS, Q, RAW>(a, blockIdx.x, scratch);
+  mix_tile<NS, Q, RAW, CONV>(a, blockIdx.x, scratch);
 }
 
 // Two independent mixes in one launch: the first half of the grid runs a, the second half runs the
 // message mix b (one block, four queries). The launcher rejects row copies for both mixes.
-template <int NS, int Q>
-__global__ void __launch_bounds__(MIX_T) mix_pair_kernel(MixArgs a, MixArgs b) {
+template <int NS, int Q, bool CONV = false>
+__global__ void __launch_bounds__(MIX_T) mix_pair_kernel(KernelArgs<CONV> a, KernelArgs<CONV> b) {
   __shared__ float red1[REF_W * block_sum_slots<2>()], red2[REF_W * 32], red3[REF_W * MAXQ];
-  if (static_cast<int>(blockIdx.x) < a.M) mix_token<NS, Q, false>(a, blockIdx.x, red1, red2, red3);
-  else mix_token<2, 4, false>(b, blockIdx.x - a.M, red1, red2, red3);
+  if (static_cast<int>(blockIdx.x) < a.M) mix_token<NS, Q, false, CONV>(a, blockIdx.x, red1, red2, red3);
+  else mix_token<2, 4, false, CONV>(b, blockIdx.x - a.M, red1, red2, red3);
 }
 
-template <int NS, int Q>
-__global__ void __launch_bounds__(BULK_T) mix_pair_bulk_kernel(MixArgs a, MixArgs b) {
+template <int NS, int Q, bool CONV = false>
+__global__ void __launch_bounds__(BULK_T) mix_pair_bulk_kernel(KernelArgs<CONV> a, KernelArgs<CONV> b) {
   __shared__ MixScratch<REF_W * 32, 1> scratch[2];
   const int tiles = (a.M - 1) / BULK_ROWS + 1;
-  if (static_cast<int>(blockIdx.x) < tiles) mix_tile<NS, Q, true>(a, blockIdx.x, scratch);
-  else mix_tile<2, 4, true>(b, blockIdx.x - tiles, scratch);
+  if (static_cast<int>(blockIdx.x) < tiles) mix_tile<NS, Q, true, CONV>(a, blockIdx.x, scratch);
+  else mix_tile<2, 4, true, CONV>(b, blockIdx.x - tiles, scratch);
 }
 
-template <int NS, int Q>
-void launch_mix(int M, const MixArgs& a, bool pdl, cudaStream_t stream) {
+template <int NS, int Q, bool CONV>
+void launch_mix(int M, const KernelArgs<CONV>& a, bool pdl, cudaStream_t stream) {
   if (a.copies[0].dst || a.copies[1].dst) {
-    launch_ex(mix_kernel<NS, Q, true>, dim3(M), MIX_T, 0, 1, pdl, stream, a);
+    launch_ex(mix_kernel<NS, Q, true, CONV>, dim3(M), MIX_T, 0, 1, pdl, stream, a);
     return;
   }
   if (!pdl && M >= BULK_MIN_ROWS) {
     const dim3 grid((M - 1) / BULK_ROWS + 1);
     if (!a.norm_w) {
-      launch_ex(mix_bulk_kernel<NS, Q, true>, grid, BULK_T, 0, 1, false, stream, a);
+      launch_ex(mix_bulk_kernel<NS, Q, true, CONV>, grid, BULK_T, 0, 1, false, stream, a);
       return;
     }
     // Prefill's four-query message mix is unnormalized. Larger normalized four-query mixes spill
     // with the tiled kernel, so keep them on the one-row launch.
     if constexpr (NS < 4 || Q < 4) {
-      launch_ex(mix_bulk_kernel<NS, Q, false>, grid, BULK_T, 0, 1, false, stream, a);
+      launch_ex(mix_bulk_kernel<NS, Q, false, CONV>, grid, BULK_T, 0, 1, false, stream, a);
       return;
     }
   }
-  launch_ex(mix_kernel<NS, Q, false>, dim3(M), MIX_T, 0, 1, pdl, stream, a);
+  launch_ex(mix_kernel<NS, Q, false, CONV>, dim3(M), MIX_T, 0, 1, pdl, stream, a);
 }
 
-template <int NS>
-void launch_mix_q(int Q, int M, const MixArgs& a, bool pdl, cudaStream_t stream) {
+template <int NS, bool CONV>
+void launch_mix_q(int Q, int M, const KernelArgs<CONV>& a, bool pdl, cudaStream_t stream) {
   switch (Q) {
-    case 1: launch_mix<NS, 1>(M, a, pdl, stream); break;
-    case 2: launch_mix<NS, 2>(M, a, pdl, stream); break;
-    case 3: launch_mix<NS, 3>(M, a, pdl, stream); break;
-    case 4: launch_mix<NS, 4>(M, a, pdl, stream); break;
+    case 1: launch_mix<NS, 1, CONV>(M, a, pdl, stream); break;
+    case 2: launch_mix<NS, 2, CONV>(M, a, pdl, stream); break;
+    case 3: launch_mix<NS, 3, CONV>(M, a, pdl, stream); break;
+    case 4: launch_mix<NS, 4, CONV>(M, a, pdl, stream); break;
   }
 }
 
@@ -568,15 +606,20 @@ __global__ void __launch_bounds__(BW) embed_kernel(const std::conditional_t<Bloc
 namespace {
 
 // Validates `p` and builds the kernel arguments.
-MixArgs mix_args(const MixParams& p) {
-  require(p.base || p.write, "mix needs base and/or write");
+ConvMixArgs mix_args(const MixParams& p) {
+  require(p.base || p.write || p.write_conv_x, "mix needs base and/or write");
   require(p.M >= 1, "mix: M must be >= 1");
   const int nb = p.nblocks;
   require(nb >= 0 && nb <= MAXB, "mix: at most 5 blocks");
   require(nb == 0 || p.blocks, "mix: blocks table required");
   const int Q = p.Q;
   require(Q >= 1 && Q <= MAXQ, "mix: 1..4 queries");
-  MixArgs a;
+  require(!(p.write && p.write_conv_x), "mix: write and write_conv_x are mutually exclusive");
+  require(!p.write_conv_x || (p.write_conv_w && p.write_conv_state), "mix: convolution needs weights and history");
+  ConvMixArgs a;
+  a.write_conv_x = p.write_conv_x;
+  a.write_conv_w = p.write_conv_w;
+  a.write_conv_state = p.write_conv_state;
   a.blocks = nb > 0 ? p.blocks : nullptr;
   a.base = p.base;
   a.write = p.write;
@@ -609,18 +652,18 @@ MixArgs mix_args(const MixParams& p) {
   return a;
 }
 
-template <int NS>
-void launch_pair_q(int Q, int M, const MixArgs& a, const MixArgs& b, bool pdl, cudaStream_t stream) {
+template <int NS, bool CONV>
+void launch_pair_q(int Q, int M, const KernelArgs<CONV>& a, const KernelArgs<CONV>& b, bool pdl, cudaStream_t stream) {
   if (!pdl && M >= BULK_MIN_ROWS && !a.norm_w && !b.norm_w) {
     const dim3 grid(2 * ((M - 1) / BULK_ROWS + 1));
     switch (Q) {
-      case 1: launch_ex(mix_pair_bulk_kernel<NS, 1>, grid, BULK_T, 0, 1, false, stream, a, b); return;
-      case 3: launch_ex(mix_pair_bulk_kernel<NS, 3>, grid, BULK_T, 0, 1, false, stream, a, b); return;
+      case 1: launch_ex(mix_pair_bulk_kernel<NS, 1, CONV>, grid, BULK_T, 0, 1, false, stream, a, b); return;
+      case 3: launch_ex(mix_pair_bulk_kernel<NS, 3, CONV>, grid, BULK_T, 0, 1, false, stream, a, b); return;
     }
   }
   switch (Q) {
-    case 1: launch_ex(mix_pair_kernel<NS, 1>, dim3(2 * M), MIX_T, 0, 1, pdl, stream, a, b); break;
-    case 3: launch_ex(mix_pair_kernel<NS, 3>, dim3(2 * M), MIX_T, 0, 1, pdl, stream, a, b); break;
+    case 1: launch_ex(mix_pair_kernel<NS, 1, CONV>, dim3(2 * M), MIX_T, 0, 1, pdl, stream, a, b); break;
+    case 3: launch_ex(mix_pair_kernel<NS, 3, CONV>, dim3(2 * M), MIX_T, 0, 1, pdl, stream, a, b); break;
     default: require(false, "mix_pair: the first mix takes 1 or 3 queries");
   }
 }
@@ -628,30 +671,38 @@ void launch_pair_q(int Q, int M, const MixArgs& a, const MixArgs& b, bool pdl, c
 }  // namespace
 
 void mix(const MixParams& p, bool pdl, cudaStream_t stream) {
-  const MixArgs a = mix_args(p);
-  switch (p.nblocks + 1) {
-    case 1: launch_mix_q<1>(p.Q, p.M, a, pdl, stream); break;
-    case 2: launch_mix_q<2>(p.Q, p.M, a, pdl, stream); break;
-    case 3: launch_mix_q<3>(p.Q, p.M, a, pdl, stream); break;
-    case 4: launch_mix_q<4>(p.Q, p.M, a, pdl, stream); break;
-    case 5: launch_mix_q<5>(p.Q, p.M, a, pdl, stream); break;
-    case 6: launch_mix_q<6>(p.Q, p.M, a, pdl, stream); break;
-  }
+  const ConvMixArgs a = mix_args(p);
+  auto launch = [&]<bool CONV>() {
+    switch (p.nblocks + 1) {
+      case 1: launch_mix_q<1, CONV>(p.Q, p.M, a, pdl, stream); break;
+      case 2: launch_mix_q<2, CONV>(p.Q, p.M, a, pdl, stream); break;
+      case 3: launch_mix_q<3, CONV>(p.Q, p.M, a, pdl, stream); break;
+      case 4: launch_mix_q<4, CONV>(p.Q, p.M, a, pdl, stream); break;
+      case 5: launch_mix_q<5, CONV>(p.Q, p.M, a, pdl, stream); break;
+      case 6: launch_mix_q<6, CONV>(p.Q, p.M, a, pdl, stream); break;
+    }
+  };
+  if (a.write_conv_x) launch.template operator()<true>();
+  else launch.template operator()<false>();
 }
 
 void mix_pair(const MixParams& p, const MixParams& msg, bool pdl, cudaStream_t stream) {
-  const MixArgs a = mix_args(p), b = mix_args(msg);
+  const ConvMixArgs a = mix_args(p), b = mix_args(msg);
   require(msg.nblocks == 1 && msg.Q == 4, "mix_pair: the message mix takes one block and four queries");
   require(p.M == msg.M, "mix_pair: both mixes take the same tokens");
   require(!a.copies[0].dst && !a.copies[1].dst && !b.copies[0].dst && !b.copies[1].dst,
           "mix_pair: row copies go with mix");
-  switch (p.nblocks + 1) {
-    case 2: launch_pair_q<2>(p.Q, p.M, a, b, pdl, stream); break;
-    case 3: launch_pair_q<3>(p.Q, p.M, a, b, pdl, stream); break;
-    case 4: launch_pair_q<4>(p.Q, p.M, a, b, pdl, stream); break;
-    case 5: launch_pair_q<5>(p.Q, p.M, a, b, pdl, stream); break;
-    default: require(false, "mix_pair: the first mix takes 1..4 blocks");
-  }
+  auto launch = [&]<bool CONV>() {
+    switch (p.nblocks + 1) {
+      case 2: launch_pair_q<2, CONV>(p.Q, p.M, a, b, pdl, stream); break;
+      case 3: launch_pair_q<3, CONV>(p.Q, p.M, a, b, pdl, stream); break;
+      case 4: launch_pair_q<4, CONV>(p.Q, p.M, a, b, pdl, stream); break;
+      case 5: launch_pair_q<5, CONV>(p.Q, p.M, a, b, pdl, stream); break;
+      default: require(false, "mix_pair: the first mix takes 1..4 blocks");
+    }
+  };
+  if (a.write_conv_x || b.write_conv_x) launch.template operator()<true>();
+  else launch.template operator()<false>();
 }
 
 void embed(const std::int64_t* token, int M, const __nv_bfloat16* table, const float* norm_w, float* out,

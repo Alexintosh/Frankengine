@@ -3,10 +3,10 @@
 // Two backends:
 // 1. Native Blackwell block-scaled Tensor Core MMA (default on sm_120a / sm_121a when MoeWork scratch is supplied):
 //    - Pre-quantizes BF16 activations once per call (exact per-row outer scale for NVFP4, per-32 UE8M0 for MXFP8)
-//      so quantized activations fit in L2 and are shared across all N-tiles via 100% asynchronous cp.async.
+//      so N-tiles can reuse the quantized activations from L2. Activation codes are staged via cp.async.
 //    - NVFP4 (FMT=0): mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::4X.f32.e2m1.e2m1.f32.ue4m3
 //      3-stage async A pipeline (AS=3) + 2-stage 128B cache-line W pipeline (WK=256), W scales loaded directly
-//      into registers (uint4 per thread -> 0 SMEM), <= 46 KB/CTA -> 2 CTAs/SM on GB10.
+//      into registers (1-4 K steps per load), <= 48 KB/CTA -> 2 CTAs/SM on GB10.
 //      Supports TM=32xTN=128, TM=128xTN=128 and TM=256xTN=64 (2x4 warps).
 //    - MXFP8 (FMT=1): mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0
 //      Checkpoint e4m3 codes (WK=128) and ue8m0 scales stream straight into MMA with zero weight dequantization.
@@ -14,10 +14,17 @@
 #include "kernels/prefill/common.cuh"
 #include "kernels/prefill/prefill.h"
 
+#include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <mutex>
 #include <stdexcept>
+#include <string>
+#include <string_view>
+#include <type_traits>
 
 namespace ingine::kernels::prefill {
 namespace {
@@ -55,9 +62,49 @@ struct GemmArgs {
   uint16_t* out = nullptr;
   uint8_t* mx_codes = nullptr;   // distinct from gate/up MMA input until the last CTA finishes
   uint8_t* mx_scales = nullptr;
+  uint8_t* nvfp4_codes = nullptr;
+  uint8_t* nvfp4_scales = nullptr;
+  float* nvfp4_factors = nullptr;
+  unsigned* nvfp4_tile_done = nullptr;
+  bool discard_act_l2 = false;
   const float* weights = nullptr;
   float* acc = nullptr;
+  int combine_gn = 0;
+  int tile_group = 0;
 };
+
+// Only the last group can be short. Packing with the device's actual row count
+// keeps every CTA before the padding at the end of grid.x productive.
+template <Mode MODE, int N>
+__device__ __forceinline__ bool gemm_tile(const GemmArgs& g, int& tile_idx, int& n_tile) {
+  const int block = blockIdx.x;
+  const int rows = *g.w.tiles_n;
+  if (block >= rows * N) return false;
+  if constexpr (MODE == Mode::DownCombine || MODE == Mode::DownPartialCombine) {
+    const int gn = g.combine_gn;
+    if (gn > 0 && gn < N) {
+      const int per_group = rows * gn;
+      const int group = block / per_group;
+      const int rem = block - group * per_group;
+      const int len = min(gn, N - group * gn);
+      tile_idx = rem / len;
+      n_tile = group * gn + rem % len;
+      return true;
+    }
+  } else if (g.tile_group > 1) {
+    const int blocks_per_group = g.tile_group * N;
+    const int group = block / blocks_per_group;
+    const int first = group * g.tile_group;
+    const int len = min(g.tile_group, rows - first);
+    const int rem = block - group * blocks_per_group;
+    n_tile = rem / len;
+    tile_idx = first + rem % len;
+    return true;
+  }
+  tile_idx = block / N;
+  n_tile = block % N;
+  return true;
+}
 
 template <Mode MODE>
 __device__ __forceinline__ void store_down(const GemmArgs& g, int pair, int col, float x, float y) {
@@ -83,7 +130,7 @@ __device__ __forceinline__ void cp_async4(void* smem_dst, const void* gmem_src, 
                "r"(src_bytes));
 }
 
-__device__ __forceinline__ float softcap(float x, float cap) { return tanhf(x * (1.f / cap)) * cap; }
+__device__ __forceinline__ float softcap(float x, float cap) { return fast_tanh(x * (1.f / cap)) * cap; }
 
 // =================================================================================================
 // Native Blackwell pre-quantize + block-scaled MMA kernels (sm_120a / sm_121a)
@@ -109,19 +156,101 @@ __device__ __forceinline__ int swz_w128(int r, int c16) { return (r << 7) + ((c1
 __device__ __forceinline__ int swz_a32(int r, int c16) { return (r << 5) + ((c16 ^ ((r >> 2) & 1)) << 4); }
 __device__ __forceinline__ int swz_a64(int r, int c16) { return (r << 6) + ((c16 ^ ((r >> 1) & 3)) << 4); }
 
-template <int MT, int WM_ROWS>
-__device__ __forceinline__ void nvfp4_mma_step(float (&acc)[WM_ROWS / 16][2][4], const uint8_t* a_smem,
-                                               const uint8_t* asc_smem, int m_base, const unsigned (&b)[4],
-                                               unsigned sfb, int lane) {
-  const int grp = lane >> 2, t4 = lane & 3;
+template <int MT, int ScaleBytes, int M_TILES, int N_TILES>
+__device__ __forceinline__ void nvfp4_mma_step(float (&acc)[M_TILES][2 * N_TILES][4], const uint8_t* A,
+                                               const uint8_t* Asc, int m_base, const unsigned (&b)[N_TILES][4],
+                                               const unsigned (&sfb)[N_TILES], int lane) {
+  unsigned a[2][4];
+  auto load = [&](int mt) {
+    auto& frag = a[mt & 1];
+    ldmatrix_x4(frag[0], frag[1], frag[2], frag[3],
+                smem_addr(A + swz_a32(m_base + mt * 16 + (lane & 15), lane >> 4)));
+  };
+  load(0);
 #pragma unroll
   for (int mt = 0; mt < MT; ++mt) {
-    const int mr = m_base + mt * 16;
-    unsigned a[4];
-    ldmatrix_x4(a[0], a[1], a[2], a[3], smem_addr(a_smem + swz_a32(mr + (lane & 15), lane >> 4)));
-    const unsigned sfa = (t4 < 2) ? *reinterpret_cast<const uint32_t*>(asc_smem + (mr + grp + t4 * 8) * 4) : 0u;
-    mma_nvfp4<0>(acc[mt][0], a, b[0], b[1], sfa, sfb);
-    mma_nvfp4<1>(acc[mt][1], a, b[2], b[3], sfa, sfb);
+    if (mt + 1 < MT) load(mt + 1);
+    const int t4 = lane & 3;
+    const int row = m_base + mt * 16 + (lane >> 2) + (t4 & 1) * 8;
+    const unsigned sfa = t4 < 2 ? *reinterpret_cast<const unsigned*>(Asc + row * ScaleBytes) : 0u;
+#pragma unroll
+    for (int nt = 0; nt < N_TILES; ++nt) {
+      mma_nvfp4<0>(acc[mt][2 * nt], a[mt & 1], b[nt][0], b[nt][1], sfa, sfb[nt]);
+      mma_nvfp4<1>(acc[mt][2 * nt + 1], a[mt & 1], b[nt][2], b[nt][3], sfa, sfb[nt]);
+    }
+  }
+}
+
+__device__ __forceinline__ void unpack_bf16(uint4 v, float (&f)[8]) {
+  f[0] = bf_lo(v.x); f[1] = bf_hi(v.x); f[2] = bf_lo(v.y); f[3] = bf_hi(v.y);
+  f[4] = bf_lo(v.z); f[5] = bf_hi(v.z); f[6] = bf_lo(v.w); f[7] = bf_hi(v.w);
+}
+
+__device__ __forceinline__ float nvfp4_block_values(uint4 v0, uint4 v1, float (&f0)[8], float (&f1)[8]) {
+  unpack_bf16(v0, f0);
+  unpack_bf16(v1, f1);
+  float bmax = 0.f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) bmax = fmaxf(bmax, fmaxf(fabsf(f0[i]), fabsf(f1[i])));
+  return bmax;
+}
+
+__device__ __forceinline__ void encode_nvfp4_block(float (&f0)[8], float (&f1)[8], float bmax, float rfac,
+                                                   uint2* codes, uint8_t* scale) {
+  uint2 q = make_uint2(0, 0);
+  uint8_t sc_b = 0;
+  if (rfac > 0.f) {
+    sc_b = f2e4m3(__fdiv_rn(bmax, __fmul_rn(6.f, rfac)));
+    const float sc_f = float(*reinterpret_cast<const __nv_fp8_e4m3*>(&sc_b));
+    if (sc_f > 0.f) {
+      const float inv = __frcp_rn(__fmul_rn(sc_f, rfac));
+#pragma unroll
+      for (int i = 0; i < 8; ++i) f0[i] *= inv, f1[i] *= inv;
+      q.x = cvt_e2m1x8(f0);
+      q.y = cvt_e2m1x8(f1);
+    }
+  }
+  *codes = q;
+  *scale = sc_b;
+}
+
+// The last N tile owns these complete BF16 rows. Each warp stages a row before discarding its cache lines.
+template <int I>
+__device__ __forceinline__ void quantize_nvfp4_tile(const GemmArgs& g, uint8_t* smem, int pb, int n) {
+  constexpr int warps = NT / 32;
+  constexpr int lines = I * sizeof(uint16_t) / 128;
+  static_assert((I * sizeof(uint16_t)) % 128 == 0 && lines <= 32);
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  auto* staged = reinterpret_cast<uint4*>(smem) + warp * (I / 8);
+  for (int row = warp; row < n; row += warps) {
+    const size_t pair = pb + row;
+    const auto* src = reinterpret_cast<const uint4*>(g.out + pair * I);
+    float rmax = 0.f;
+    for (int i = lane; i < I / 8; i += 32) {
+      const uint4 v = __ldcg(src + i);
+      staged[i] = v;
+      float f[8];
+      unpack_bf16(v, f);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) rmax = fmaxf(rmax, fabsf(f[j]));
+    }
+    __syncwarp();
+    if (g.discard_act_l2 && lane < lines) {
+      const auto* line = reinterpret_cast<const uint8_t*>(src) + lane * 128;
+      asm volatile("discard.global.L2 [%0], 128;" :: "l"(line) : "memory");
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffffu, rmax, o));
+    const float rfac = rmax * (1.f / (448.f * 6.f));
+    if (lane == 0) g.nvfp4_factors[pair] = rfac;
+    for (int b = lane; b < I / 16; b += 32) {
+      float f0[8], f1[8];
+      const float bmax = nvfp4_block_values(staged[2 * b], staged[2 * b + 1], f0, f1);
+      encode_nvfp4_block(f0, f1, bmax, rfac,
+                         reinterpret_cast<uint2*>(g.nvfp4_codes + pair * (I / 2)) + b,
+                         g.nvfp4_scales + pair * (I / 16) + b);
+    }
+    __syncwarp();
   }
 }
 
@@ -142,12 +271,7 @@ __global__ void quantize_nvfp4_rows_kernel(const uint16_t* __restrict__ src, uin
     const uint16_t* p = src + size_t(row) * K + tid * 16;
     const uint4 v0 = *reinterpret_cast<const uint4*>(p);
     const uint4 v1 = *reinterpret_cast<const uint4*>(p + 8);
-    f0[0] = bf_lo(v0.x); f0[1] = bf_hi(v0.x); f0[2] = bf_lo(v0.y); f0[3] = bf_hi(v0.y);
-    f0[4] = bf_lo(v0.z); f0[5] = bf_hi(v0.z); f0[6] = bf_lo(v0.w); f0[7] = bf_hi(v0.w);
-    f1[0] = bf_lo(v1.x); f1[1] = bf_hi(v1.x); f1[2] = bf_lo(v1.y); f1[3] = bf_hi(v1.y);
-    f1[4] = bf_lo(v1.z); f1[5] = bf_hi(v1.z); f1[6] = bf_lo(v1.w); f1[7] = bf_hi(v1.w);
-#pragma unroll
-    for (int i = 0; i < 8; ++i) bmax = fmaxf(bmax, fmaxf(fabsf(f0[i]), fabsf(f1[i])));
+    bmax = nvfp4_block_values(v0, v1, f0, f1);
   }
   float wm = bmax;
 #pragma unroll
@@ -160,21 +284,9 @@ __global__ void quantize_nvfp4_rows_kernel(const uint16_t* __restrict__ src, uin
   const float rfac = rmax * (1.f / (448.f * 6.f));
   if (tid == 0) factors[row] = rfac;
   if (tid < NB) {
-    uint2 q = make_uint2(0, 0);
-    uint8_t sc_b = 0;
-    if (rfac > 0.f) {
-      sc_b = f2e4m3(__fdiv_rn(bmax, __fmul_rn(6.f, rfac)));
-      const float sc_f = float(*reinterpret_cast<const __nv_fp8_e4m3*>(&sc_b));
-      if (sc_f > 0.f) {
-        const float inv = __frcp_rn(__fmul_rn(sc_f, rfac));
-#pragma unroll
-        for (int i = 0; i < 8; ++i) f0[i] *= inv, f1[i] *= inv;
-        q.x = cvt_e2m1x8(f0);
-        q.y = cvt_e2m1x8(f1);
-      }
-    }
-    *reinterpret_cast<uint2*>(codes + size_t(row) * (K / 2) + tid * 8) = q;
-    scales[size_t(row) * NB + tid] = sc_b;
+    encode_nvfp4_block(f0, f1, bmax, rfac,
+                       reinterpret_cast<uint2*>(codes + size_t(row) * (K / 2)) + tid,
+                       scales + size_t(row) * NB + tid);
   }
 #endif
 }
@@ -223,14 +335,15 @@ __global__ void quantize_mxfp8_rows_kernel(const uint16_t* __restrict__ src, uin
 #endif
 }
 
-// NVFP4 config: supports (TM=32,TN=128,WM=1,WN=8), (TM=128,TN=128,WM=1,WN=8), (TM=256,TN=64,WM=2,WN=4).
+// NVFP4 warp tiles: 32x16 (32x128 CTA), 64x32 (128x128 CTA), 128x16 (256x64 CTA).
 // 3-stage A pipeline (AS=3) + 2-stage W pipeline (WS=2), W scales loaded directly into registers (0 SMEM!).
-template <int K, int TM, int TN_>
+template <int K, int TM, int TN_, int ScaleSteps>
 struct Nvfp4Cfg {
   static constexpr int TN = TN_;
-  static constexpr int WN = TN / 16;          // 8 or 4 warps across N
-  static constexpr int WM = 8 / WN;           // 1 or 2 warps across M
-  static constexpr int WM_ROWS = TM / WM;     // 32 or 128 rows per warp
+  static constexpr int WM = TM == 32 ? 1 : 2;
+  static constexpr int WN = 8 / WM;
+  static constexpr int WM_ROWS = TM / WM;
+  static constexpr int WN_TILES = TN / (WN * 16);
   static constexpr int CODE_ROW = K / 2;
   static constexpr int SCALE_ROW = K / 16;
   static constexpr int WK = 256;              // 128 code bytes per weight row (full L2 line)
@@ -239,20 +352,24 @@ struct Nvfp4Cfg {
   static constexpr int AS_N = 3;
   static constexpr int W_BYTES = TN * 128;    // 16384 B (TN=128) or 8192 B (TN=64)
   static constexpr int A_BYTES = TM * 32;     // 1024, 4096, or 8192 B
-  static constexpr int ASC_BYTES = TM * 4;    // 128, 512, or 1024 B
+  static constexpr int SCALE_BYTES = ScaleSteps * sizeof(unsigned);
+  using Scale = std::conditional_t<ScaleSteps == 4, uint4, std::conditional_t<ScaleSteps == 2, uint2, unsigned>>;
+  static constexpr int ASC_SLOTS = ScaleSteps == 1 ? AS_N : 2;
+  static constexpr int ASC_BYTES = TM * SCALE_BYTES;
   static constexpr int OFF_W = 0;
   static constexpr int OFF_A = WS * W_BYTES;
   static constexpr int OFF_ASC = OFF_A + AS_N * A_BYTES;
-  static constexpr int SMEM = (OFF_ASC + AS_N * ASC_BYTES + 15) / 16 * 16;
-  static_assert(K % BK == 0 && SCALE_ROW % 4 == 0 && SMEM <= 49152);  // <= 48 KB -> 2 CTAs/SM
+  static constexpr int SMEM = OFF_ASC + ASC_SLOTS * ASC_BYTES;
+  static_assert(K % BK == 0 && SCALE_ROW % SCALE_BYTES == 0 && SMEM <= 49152);  // <= 48 KB -> 2 CTAs/SM
 };
 
-template <Mode MODE, int K, int TM, int TN_, int I>
+template <Mode MODE, int K, int TM, int TN_, int I, int ScaleSteps>
 __global__ void __launch_bounds__(NT, 2) wgemm_nvfp4_kernel(const GemmArgs g) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
   constexpr int KS = K / BK;
   constexpr int NE = MODE == Mode::Up ? 2 * I : kHidden;
-  using C = Nvfp4Cfg<K, TM, TN_>;
+  using C = Nvfp4Cfg<K, TM, TN_, ScaleSteps>;
+  using Scale = typename C::Scale;
 
   extern __shared__ __align__(128) uint8_t smem[];
   uint8_t* w_smem = smem + C::OFF_W;
@@ -265,11 +382,11 @@ __global__ void __launch_bounds__(NT, 2) wgemm_nvfp4_kernel(const GemmArgs g) {
   const int m_base = warp_m * C::WM_ROWS;
 
   constexpr int NTILES_N = NE / C::TN;
-  const int tile_idx = blockIdx.x / NTILES_N;
-  if (tile_idx >= *g.w.tiles_n) return;
+  int tile_idx, n_tile;
+  if (!gemm_tile<MODE, NTILES_N>(g, tile_idx, n_tile)) return;
   const int4 tile = g.w.tiles[tile_idx];
   const int e = tile.x, pb = tile.y, n = tile.z;
-  const int n0 = (blockIdx.x % NTILES_N) * C::TN;
+  const int n0 = n_tile * C::TN;
   const uint8_t* code_tile = g.codes + (int64_t(e) * NE + n0) * C::CODE_ROW;
   const uint8_t* scale_tile = g.scales + (int64_t(e) * NE + n0) * C::SCALE_ROW;
 
@@ -302,7 +419,6 @@ __global__ void __launch_bounds__(NT, 2) wgemm_nvfp4_kernel(const GemmArgs g) {
 
   auto load_a = [&](int ks) {
     uint8_t* ad = a_smem + (ks % C::AS_N) * C::A_BYTES;
-    uint8_t* scd = asc_smem + (ks % C::AS_N) * C::ASC_BYTES;
     if constexpr (TM == 256) {
       cp_async16(ad + swz_a32(a_r, 0), a_code_row + ks * 32, a_code_valid ? 16 : 0);
       cp_async16(ad + swz_a32(a_r, 1), a_code_row + ks * 32 + 16, a_code_valid ? 16 : 0);
@@ -310,8 +426,12 @@ __global__ void __launch_bounds__(NT, 2) wgemm_nvfp4_kernel(const GemmArgs g) {
       const int a_c16 = tid & 1;
       cp_async16(ad + swz_a32(a_r, a_c16), a_code_row + ks * 32 + (a_c16 << 4), a_code_valid ? 16 : 0);
     }
-    if (tid < TM) {
-      cp_async4(scd + tid * 4, a_sc_row + ks * 4, a_sc_valid ? 4 : 0);
+    // Issue one aligned scale load per row and chunk. The barrier at the head
+    // of each K step publishes this slot and retires its previous readers.
+    if (ks % ScaleSteps == 0 && tid < TM) {
+      const int chunk = ks / ScaleSteps;
+      auto* dest = reinterpret_cast<Scale*>(asc_smem) + (chunk % C::ASC_SLOTS) * TM;
+      dest[tid] = a_sc_valid ? __ldg(reinterpret_cast<const Scale*>(a_sc_row) + chunk) : Scale{};
     }
   };
 
@@ -327,15 +447,21 @@ __global__ void __launch_bounds__(NT, 2) wgemm_nvfp4_kernel(const GemmArgs g) {
 
   const int wm_n = max(0, min(C::WM_ROWS, n - m_base));
   const int mact = (wm_n + 15) / 16;
-  float acc[C::WM_ROWS / 16][2][4];
-#pragma unroll
-  for (int a = 0; a < C::WM_ROWS / 16; ++a)
-#pragma unroll
-    for (int b = 0; b < 2; ++b) acc[a][b][0] = acc[a][b][1] = acc[a][b][2] = acc[a][b][3] = 0.f;
-
-  const int brow = warp_n * 16 + (lane & 7) + ((lane >> 4) ? 8 : 0);
+  constexpr int WN_TILES = C::WN_TILES;
+  float acc[C::WM_ROWS / 16][2 * WN_TILES][4] = {};
+  const int n_base = warp_n * WN_TILES * 16;
+  const int brow = n_base + (lane & 7) + ((lane >> 4) ? 8 : 0);
   const int bhalf = (lane >> 3) & 1;
-  const uint8_t* wsc_row = scale_tile + int64_t(warp_n * 16 + grp + t4 * 8) * C::SCALE_ROW;
+  const uint8_t* wsc_row = scale_tile + int64_t(n_base + grp + (t4 & 1) * 8) * C::SCALE_ROW;
+  auto load_sfb = [&](int chunk, Scale (&sfb)[WN_TILES]) {
+#pragma unroll
+    for (int nt = 0; nt < WN_TILES; ++nt) {
+      const auto* ptr = reinterpret_cast<const Scale*>(wsc_row + nt * 16 * C::SCALE_ROW);
+      sfb[nt] = t4 < 2 ? __ldg(ptr + chunk) : Scale{};
+    }
+  };
+  Scale scales[WN_TILES];
+  if (mact > 0) load_sfb(0, scales);
 
 #pragma unroll 1
   for (int ks = 0; ks < KS; ++ks) {
@@ -352,25 +478,43 @@ __global__ void __launch_bounds__(NT, 2) wgemm_nvfp4_kernel(const GemmArgs g) {
     if (mact > 0) {
       const uint8_t* ws = w_smem + (chunk & 1) * C::W_BYTES;
       const uint8_t* A = a_smem + (ks % C::AS_N) * C::A_BYTES;
-      const uint8_t* Asc = asc_smem + (ks % C::AS_N) * C::ASC_BYTES;
-
-      unsigned b[4];
-      ldmatrix_x4(b[0], b[1], b[2], b[3], smem_addr(ws + swz_w128(brow, 2 * sub + bhalf)));
-      const unsigned sfb = (t4 < 2) ? __ldg(reinterpret_cast<const uint32_t*>(wsc_row + ks * 4)) : 0u;
+      const int scale_chunk = ks / ScaleSteps, word = ks % ScaleSteps;
+      const uint8_t* Asc = asc_smem + (scale_chunk % C::ASC_SLOTS) * C::ASC_BYTES + word * 4;
+      unsigned sfb_cur[WN_TILES];
+#pragma unroll
+      for (int nt = 0; nt < WN_TILES; ++nt) {
+        const auto v = scales[nt];
+        if constexpr (ScaleSteps == 4)
+          sfb_cur[nt] = word < 2 ? (word == 0 ? v.x : v.y) : (word == 2 ? v.z : v.w);
+        else if constexpr (ScaleSteps == 2) sfb_cur[nt] = word == 0 ? v.x : v.y;
+        else sfb_cur[nt] = v;
+      }
+      if (word == ScaleSteps - 1 && ks + 1 < KS) load_sfb(scale_chunk + 1, scales);
+      unsigned b[WN_TILES][4];
+#pragma unroll
+      for (int nt = 0; nt < WN_TILES; ++nt) {
+        auto& frag = b[nt];
+        ldmatrix_x4(frag[0], frag[1], frag[2], frag[3],
+                    smem_addr(ws + swz_w128(brow + nt * 16, 2 * sub + bhalf)));
+      }
 
       switch (mact) {
-        case 1: if constexpr (1 <= C::WM_ROWS / 16) nvfp4_mma_step<1, C::WM_ROWS>(acc, A, Asc, m_base, b, sfb, lane); break;
-        case 2: if constexpr (2 <= C::WM_ROWS / 16) nvfp4_mma_step<2, C::WM_ROWS>(acc, A, Asc, m_base, b, sfb, lane); break;
-        case 3: if constexpr (3 <= C::WM_ROWS / 16) nvfp4_mma_step<3, C::WM_ROWS>(acc, A, Asc, m_base, b, sfb, lane); break;
-        case 4: if constexpr (4 <= C::WM_ROWS / 16) nvfp4_mma_step<4, C::WM_ROWS>(acc, A, Asc, m_base, b, sfb, lane); break;
-        case 5: if constexpr (5 <= C::WM_ROWS / 16) nvfp4_mma_step<5, C::WM_ROWS>(acc, A, Asc, m_base, b, sfb, lane); break;
-        case 6: if constexpr (6 <= C::WM_ROWS / 16) nvfp4_mma_step<6, C::WM_ROWS>(acc, A, Asc, m_base, b, sfb, lane); break;
-        case 7: if constexpr (7 <= C::WM_ROWS / 16) nvfp4_mma_step<7, C::WM_ROWS>(acc, A, Asc, m_base, b, sfb, lane); break;
-        default: nvfp4_mma_step<C::WM_ROWS / 16, C::WM_ROWS>(acc, A, Asc, m_base, b, sfb, lane); break;
+        case 1: if constexpr (1 <= C::WM_ROWS / 16) nvfp4_mma_step<1, C::SCALE_BYTES>(acc, A, Asc, m_base, b, sfb_cur, lane); break;
+        case 2: if constexpr (2 <= C::WM_ROWS / 16) nvfp4_mma_step<2, C::SCALE_BYTES>(acc, A, Asc, m_base, b, sfb_cur, lane); break;
+        case 3: if constexpr (3 <= C::WM_ROWS / 16) nvfp4_mma_step<3, C::SCALE_BYTES>(acc, A, Asc, m_base, b, sfb_cur, lane); break;
+        case 4: if constexpr (4 <= C::WM_ROWS / 16) nvfp4_mma_step<4, C::SCALE_BYTES>(acc, A, Asc, m_base, b, sfb_cur, lane); break;
+        case 5: if constexpr (5 <= C::WM_ROWS / 16) nvfp4_mma_step<5, C::SCALE_BYTES>(acc, A, Asc, m_base, b, sfb_cur, lane); break;
+        case 6: if constexpr (6 <= C::WM_ROWS / 16) nvfp4_mma_step<6, C::SCALE_BYTES>(acc, A, Asc, m_base, b, sfb_cur, lane); break;
+        case 7: if constexpr (7 <= C::WM_ROWS / 16) nvfp4_mma_step<7, C::SCALE_BYTES>(acc, A, Asc, m_base, b, sfb_cur, lane); break;
+        default: nvfp4_mma_step<C::WM_ROWS / 16, C::SCALE_BYTES>(acc, A, Asc, m_base, b, sfb_cur, lane); break;
       }
     }
   }
   cp_wait<0>();
+  constexpr int cols = C::TN / 2;
+  static_assert(I % 8 == 0 && cols % 8 == 0 && TM * cols * sizeof(uint16_t) <= C::SMEM);
+  auto* activated = reinterpret_cast<uint16_t*>(smem);
+  if constexpr (MODE == Mode::Up) __syncthreads();
 
   const float w_fac = __ldg(g.factors + e);
 #pragma unroll
@@ -383,19 +527,40 @@ __global__ void __launch_bounds__(NT, 2) wgemm_nvfp4_kernel(const GemmArgs g) {
       const int a_id = (MODE == Mode::Up) ? g.w.pair_token[pb + row] : (pb + row);
       const float scale_out = w_fac * __ldg(g.w.a_factors + a_id);
 #pragma unroll
-      for (int nt = 0; nt < 2; ++nt) {
-        const int cl = warp_n * 16 + nt * 8 + t4 * 2;
+      for (int nt = 0; nt < 2 * WN_TILES; ++nt) {
+        const int cl = n_base + nt * 8 + t4 * 2;
         const float c0 = acc[mt][nt][2 * half] * scale_out;
         const float c1 = acc[mt][nt][2 * half + 1] * scale_out;
         if constexpr (MODE == Mode::Up) {
           const float gt = round_bf16(c0), u = round_bf16(c1);
-          const float sig = 1.f / (1.f + expf(-gt));
+          const float sig = 1.f / (1.f + __expf(-gt));
           const float v = __fmul_rn(__fmul_rn(softcap(gt, 4.f), sig), softcap(u, 25.f));
-          g.out[size_t(pb + row) * I + (n0 + cl) / 2] = f2bf_bits(v);
+          activated[row * cols + cl / 2] = f2bf_bits(v);
         } else {
           store_down<MODE>(g, pb + row, n0 + cl, c0, c1);
         }
       }
+    }
+  }
+  if constexpr (MODE == Mode::Up) {
+    __syncthreads();
+    for (int i = tid * 8; i < n * cols; i += NT * 8) {
+      auto* dst = g.out + size_t(pb + i / cols) * I + n0 / 2 + i % cols;
+      *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(activated + i);
+    }
+    if (g.nvfp4_tile_done) {
+      static_assert((NT / 32) * I * sizeof(uint16_t) <= C::SMEM);
+      __syncthreads();
+      __shared__ int is_last_cta;
+      if (tid == 0) {
+        unsigned prev;
+        // The acq_rel chain publishes every preceding CTA's BF16 stores to the final CTA.
+        asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                     : "=r"(prev) : "l"(g.nvfp4_tile_done + tile_idx) : "memory");
+        is_last_cta = (prev + 1 == NTILES_N);
+      }
+      __syncthreads();
+      if (is_last_cta) quantize_nvfp4_tile<I>(g, smem, pb, n);
     }
   }
 #endif
@@ -444,11 +609,11 @@ __global__ void __launch_bounds__(NT, 2) wgemm_mxfp8_kernel(const GemmArgs g) {
   const int m_base = warp_m * C::WM_ROWS;
 
   constexpr int NTILES_N = NE / C::TN;
-  const int tile_idx = blockIdx.x / NTILES_N;
-  if (tile_idx >= *g.w.tiles_n) return;
+  int tile_idx, n_tile;
+  if (!gemm_tile<MODE, NTILES_N>(g, tile_idx, n_tile)) return;
   const int4 tile = g.w.tiles[tile_idx];
   const int e = tile.x, pb = tile.y, n = tile.z;
-  const int n0 = (blockIdx.x % NTILES_N) * C::TN;
+  const int n0 = n_tile * C::TN;
   const uint8_t* code_tile = g.codes + (int64_t(e) * NE + n0) * C::CODE_ROW;
   const uint8_t* scale_tile = g.scales + (int64_t(e) * NE + n0) * C::SCALE_ROW;
 
@@ -610,7 +775,7 @@ __global__ void __launch_bounds__(NT, 2) wgemm_mxfp8_kernel(const GemmArgs g) {
         const float c1 = acc[mt][nt][2 * half + 1];
         if constexpr (MODE == Mode::Up) {
           const float gt = round_bf16(c0), u = round_bf16(c1);
-          const float sig = 1.f / (1.f + expf(-gt));
+          const float sig = 1.f / (1.f + __expf(-gt));
           const float v = __fmul_rn(__fmul_rn(softcap(gt, 4.f), sig), softcap(u, 25.f));
           const uint16_t bits = f2bf_bits(v);
           if (g.mx_codes) activated[row * cols + cl / 2] = bits;
@@ -703,14 +868,14 @@ __global__ void __launch_bounds__(NT, 1) wgemm_bf16_kernel(const GemmArgs g) {
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
 
   constexpr int NTILES_N = NE / C::TN;
-  const int tile_idx = blockIdx.x / NTILES_N;
-  if (tile_idx >= *g.w.tiles_n) return;
+  int tile_idx, n_tile;
+  if (!gemm_tile<MODE, NTILES_N>(g, tile_idx, n_tile)) return;
   const int4 tile = g.w.tiles[tile_idx];
   // A native 256-row route may also feed the scratchless or mixed-format BF16 fallback.
   const int first_row = blockIdx.y * TM;
   if (first_row >= tile.z) return;
   const int e = tile.x, pb = tile.y + first_row, n = min(TM, tile.z - first_row);
-  const int n0 = (blockIdx.x % NTILES_N) * C::TN;
+  const int n0 = n_tile * C::TN;
   const uint8_t* code_tile = g.codes + (int64_t(e) * NE + n0) * C::CODE_ROW;
   const uint8_t* scale_tile = g.scales + (int64_t(e) * NE + n0) * C::SCALE_ROW;
   if (tid < 16) lut[tid] = kE2M1[tid];
@@ -856,7 +1021,7 @@ __global__ void __launch_bounds__(NT, 1) wgemm_bf16_kernel(const GemmArgs g) {
         const float c0 = acc[mt][nt][2 * half], c1 = acc[mt][nt][2 * half + 1];
         if constexpr (MODE == Mode::Up) {
           const float gt = round_bf16(c0), u = round_bf16(c1);
-          const float sig = 1.f / (1.f + expf(-gt));
+          const float sig = 1.f / (1.f + __expf(-gt));
           const float v = __fmul_rn(__fmul_rn(softcap(gt, 4.f), sig), softcap(u, 25.f));
           g.out[size_t(pb + row) * I + (n0 + cl) / 2] = f2bf_bits(v);
         } else {
@@ -872,11 +1037,23 @@ void launch_native(const GemmArgs& g, int row_tiles, cudaStream_t stream) {
   constexpr int NE = MODE == Mode::Up ? 2 * I : kHidden;
   const int grid = (NE / TN_) * row_tiles;
   if constexpr (FMT == FMT_NVFP4) {
-    constexpr int SMEM = Nvfp4Cfg<K, TM, TN_>::SMEM;
-    static const cudaError_t attr = cudaFuncSetAttribute(wgemm_nvfp4_kernel<MODE, K, TM, TN_, I>,
-                                                         cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
-    if (attr != cudaSuccess) throw std::runtime_error("prefill wgemm nvfp4: shared memory attribute failed");
-    wgemm_nvfp4_kernel<MODE, K, TM, TN_, I><<<grid, NT, SMEM, stream>>>(g);
+    auto launch = [&]<int ScaleSteps>() {
+      constexpr int SMEM = Nvfp4Cfg<K, TM, TN_, ScaleSteps>::SMEM;
+      static const cudaError_t attr = cudaFuncSetAttribute(wgemm_nvfp4_kernel<MODE, K, TM, TN_, I, ScaleSteps>,
+                                                           cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
+      if (attr != cudaSuccess) throw std::runtime_error("prefill wgemm nvfp4: shared memory attribute failed");
+      wgemm_nvfp4_kernel<MODE, K, TM, TN_, I, ScaleSteps><<<grid, NT, SMEM, stream>>>(g);
+    };
+    constexpr int steps = K % 256 == 0 ? 4 : K % 128 == 0 ? 2 : 1;
+    // Scratch and checkpoint slabs normally start on a 16-byte boundary.
+    // Preserve the original word-aligned ABI for caller-provided slices.
+    if constexpr (steps > 1) {
+      if ((reinterpret_cast<uintptr_t>(g.w.a_scales) | reinterpret_cast<uintptr_t>(g.scales)) & (4 * steps - 1)) {
+        launch.template operator()<1>();
+        return;
+      }
+    }
+    launch.template operator()<steps>();
   } else {
     constexpr int SMEM = Mxfp8Cfg<K, TM, TN_>::SMEM;
     static const cudaError_t attr = cudaFuncSetAttribute(wgemm_mxfp8_kernel<MODE, K, TM, TN_, I>,
@@ -916,22 +1093,84 @@ bool native_mx(const MoeWork& w) {
   return w.a_codes && w.a_scales && (backend == MmaBackend::Native || backend == MmaBackend::Mxfp8Only);
 }
 
+bool native_nvfp4(const MoeWork& w) {
+  const MmaBackend backend = w.force_native ? MmaBackend::Native : select_backend();
+  return w.a_codes && w.a_scales && w.a_factors && (backend == MmaBackend::Native || backend == MmaBackend::Nvfp4Only);
+}
+
+bool configured_switch(const char* name, bool automatic) {
+  const char* env = std::getenv(name);
+  const std::string_view value = env ? env : "";
+  if (value.empty() || value == "auto") return automatic;
+  if (value == "1") return true;
+  if (value == "0") return false;
+  throw std::invalid_argument(std::string(name) + " must be 0, 1, auto or empty");
+}
+
+int device_l2_bytes() {
+  int device;
+  auto err = cudaGetDevice(&device);
+  if (err != cudaSuccess) throw std::runtime_error(cudaGetErrorString(err));
+  static std::mutex mutex;
+  static std::map<int, int> sizes;
+  std::lock_guard lock(mutex);
+  const auto it = sizes.find(device);
+  if (it != sizes.end()) return it->second;
+  int bytes;
+  err = cudaDeviceGetAttribute(&bytes, cudaDevAttrL2CacheSize, device);
+  if (err != cudaSuccess) throw std::runtime_error(cudaGetErrorString(err));
+  sizes.emplace(device, bytes);
+  return bytes;
+}
+
+int configured_tile_group() {
+  const char* env = std::getenv("INGINE_PREFILL_MOE_GROUP_T");
+  const std::string_view value = env ? env : "";
+  if (value.empty() || value == "auto") return 8;
+  unsigned group;
+  const char* end = value.data() + value.size();
+  const auto result = std::from_chars(value.data(), end, group);
+  if (result.ec != std::errc{} || result.ptr != end || group > 64)
+    throw std::invalid_argument("INGINE_PREFILL_MOE_GROUP_T must be auto, empty or an integer from 0 to 64");
+  return int(group);
+}
+
+int configured_combine_gn() {
+  const char* env = std::getenv("INGINE_PREFILL_MOE_COMBINE_GN");
+  const std::string_view value = env ? env : "";
+  if (value.empty() || value == "auto") return -1;
+  unsigned gn;
+  const char* end = value.data() + value.size();
+  const auto result = std::from_chars(value.data(), end, gn);
+  if (result.ec != std::errc{} || result.ptr != end || gn > kHidden / TN_DEFAULT)
+    throw std::invalid_argument("INGINE_PREFILL_MOE_COMBINE_GN must be auto, empty or an integer from 0 to 18");
+  return int(gn);
+}
+
+int combine_group_size(int T, int tn) {
+  const int gn = configured_combine_gn();
+  if (gn >= 0) return gn;
+  const size_t budget = size_t(device_l2_bytes()) * 60 / 100;
+  return std::clamp(int(budget / (size_t(T) * tn * sizeof(float))), 1, kHidden / tn);
+}
+
 template <int FMT, Mode MODE, int K, int I = kInter>
-void launch_rows(const GemmArgs& g, int a_rows, int T, cudaStream_t stream) {
-  const auto backend = g.w.force_native ? MmaBackend::Native : select_backend();
-  const bool use_native = FMT == FMT_MXFP8 ? native_mx(g.w) :
-      g.w.a_codes && g.w.a_scales && g.w.a_factors && (backend == MmaBackend::Native || backend == MmaBackend::Nvfp4Only);
+void launch_rows(GemmArgs g, int a_rows, int T, cudaStream_t stream) {
+  const bool use_native = FMT == FMT_MXFP8 ? native_mx(g.w) : native_nvfp4(g.w);
   if constexpr (MODE != Mode::Up) {
-    if (!g.a && (!use_native || FMT != FMT_MXFP8))
-      throw std::invalid_argument("prefill MoE down: null activation requires prequantized native MXFP8 input");
+    if (!g.a && !use_native)
+      throw std::invalid_argument("prefill MoE down: null activation requires prequantized native input");
   }
+  const int tr = moe_tile_rows(T, g.w.tile_rows);
   if constexpr (MODE == Mode::DownCombine || MODE == Mode::DownPartialCombine) {
+    g.combine_gn = combine_group_size(T, use_native && tr == 256 ? 64 : TN_DEFAULT);
     const auto err = cudaMemsetAsync(g.acc, 0, size_t(T) * kHidden * sizeof(float), stream);
     if (err != cudaSuccess) throw std::runtime_error(cudaGetErrorString(err));
+  } else if (use_native) {
+    g.tile_group = configured_tile_group();
   }
   if (use_native && g.a)
     quantize_moe_rows(reinterpret_cast<const __nv_bfloat16*>(g.a), a_rows, K, FMT, g.w, stream);
-  const int tr = moe_tile_rows(T, g.w.tile_rows);
   launch_row_tiles<FMT, MODE, K, I>(g, tr, moe_max_tiles(T, tr), use_native, stream);
 }
 
@@ -984,6 +1223,14 @@ void quantize_moe_rows(const __nv_bfloat16* src, int rows, int width, int fmt, c
   }
 }
 
+bool moe_fused_combine_enabled(bool tp) {
+  configured_combine_gn();  // Validate launch settings before allocating prefill scratch.
+  configured_tile_group();
+  configured_switch("INGINE_PREFILL_FUSED_NVFP4_QUANT", true);
+  configured_switch("INGINE_PREFILL_MOE_DISCARD_L2", true);
+  return configured_switch("INGINE_PREFILL_FUSED_COMBINE", tp);
+}
+
 void moe_gate_up(const MoeExperts& e, const __nv_bfloat16* x, int T, const MoeWork& w, __nv_bfloat16* act,
                  cudaStream_t stream) {
   launch_gate_up(e, expert_args(e.w13, e.w13_scale, e.w13_factor, x, w, act), T, stream);
@@ -991,11 +1238,37 @@ void moe_gate_up(const MoeExperts& e, const __nv_bfloat16* x, int T, const MoeWo
 
 const __nv_bfloat16* moe_gate_up_for_down(const MoeExperts& e, const __nv_bfloat16* x, int T, const MoeWork& w,
                                           __nv_bfloat16* act, cudaStream_t stream) {
-  static const bool fuse = [] {
-    const char* env = std::getenv("INGINE_PREFILL_FUSED_ACT_QUANT");
-    return !env || !*env || std::strtol(env, nullptr, 10) != 0;
-  }();
-  // NVFP4 needs the maximum across *all* N tiles of this row before encoding any block.
+  const char* env = std::getenv("INGINE_PREFILL_FUSED_ACT_QUANT");
+  const bool fuse = !env || !*env || std::strtol(env, nullptr, 10) != 0;
+  const bool nvfp4 = configured_switch("INGINE_PREFILL_FUSED_NVFP4_QUANT", true);
+  const bool aligned = (reinterpret_cast<uintptr_t>(act) & 127) == 0;
+  const bool discard = configured_switch("INGINE_PREFILL_MOE_DISCARD_L2", aligned);
+  if (!act) throw std::invalid_argument("prefill MoE gate/up requires activation scratch");
+  if (fuse && nvfp4 && e.fmt == FMT_NVFP4 && native_nvfp4(w)) {
+    const size_t pairs = size_t(T) * kTopK;
+    const size_t cap = std::max(size_t(T) * kHidden, pairs * e.inter);
+    const size_t token_codes = pairs * (e.inter / 2);
+    const size_t token_scales = token_codes + size_t(T) * (kHidden / 2);
+    const size_t token_factors = token_scales + size_t(T) * (kHidden / 16);
+    const size_t counters = (token_factors + size_t(T) * sizeof(float) + 15) & ~size_t(15);
+    const size_t counter_bytes = size_t(moe_max_tiles(T, moe_tile_rows(T, w.tile_rows))) * sizeof(unsigned);
+    if (counters + counter_bytes <= cap) {
+      GemmArgs g = expert_args(e.w13, e.w13_scale, e.w13_factor, x, w, act);
+      g.nvfp4_codes = w.a_codes;
+      g.nvfp4_scales = w.a_scales;
+      g.nvfp4_factors = w.a_factors;
+      // Pair outputs may become ready while other CTAs still need the token inputs.
+      g.w.a_codes = w.a_codes + token_codes;
+      g.w.a_scales = w.a_codes + token_scales;
+      g.w.a_factors = reinterpret_cast<float*>(w.a_codes + token_factors);
+      g.nvfp4_tile_done = reinterpret_cast<unsigned*>(w.a_codes + counters);
+      g.discard_act_l2 = aligned && discard;
+      const auto err = cudaMemsetAsync(g.nvfp4_tile_done, 0, counter_bytes, stream);
+      if (err != cudaSuccess) throw std::runtime_error(cudaGetErrorString(err));
+      launch_gate_up(e, g, T, stream);
+      return nullptr;
+    }
+  }
   if (!fuse || e.fmt != FMT_MXFP8 || !native_mx(w)) {
     moe_gate_up(e, x, T, w, act, stream);
     return act;

@@ -57,10 +57,11 @@ assert_contains "tp2" "$out" "INGINE_BATCH_DFLASH2_SHORTLIST=1"
 assert_contains "tp2" "$out" "INKLING_TP_WIRE=bf16-moe"
 assert_contains "tp2" "$out" "RANK1_CMD:"
 # Confirm caller env overrides beat profile defaults
-out_ov=$(DRY_RUN=1 TP_WIRE=fp32 PREFILL_CHUNK=4096 PREFILL_FUSED_COMBINE=0 "$SCRIPT_DIR/serve_tp2.sh")
+out_ov=$(DRY_RUN=1 TP_WIRE=fp32 PREFILL_CHUNK=4096 PREFILL_FUSED_COMBINE=0 INGINE_PREFILL_MOE_COMBINE_GN=5 "$SCRIPT_DIR/serve_tp2.sh")
 assert_contains "tp2-ov" "$out_ov" "--tp-wire fp32"
 assert_contains "tp2-ov" "$out_ov" "--prefill-chunk 4096"
 assert_contains "tp2-ov" "$out_ov" "INGINE_PREFILL_FUSED_COMBINE=0"
+assert_contains "tp2-rank1" "${out_ov##*RANK1_CMD:}" "INGINE_PREFILL_MOE_COMBINE_GN=5"
 echo "PASS serve_tp2.sh (default + overrides + rank1 NET_ENV)"
 
 # 3. RTX PRO 6000 96 GB (fast + exact)
@@ -121,6 +122,10 @@ assert_contains "5090-passthrough" "$out_pt" "--log-level DEBUG"
 
 if DRY_RUN=1 PREFILL_FUSED_COMBINE=bogus "$SCRIPT_DIR/serve_tp1.sh" >/dev/null 2>&1; then
   echo "FAIL: expected invalid PREFILL_FUSED_COMBINE to fail" >&2
+  exit 1
+fi
+if DRY_RUN=1 INGINE_PREFILL_MOE_COMBINE_GN=19 "$SCRIPT_DIR/serve_tp2.sh" >/dev/null 2>&1; then
+  echo "FAIL: expected invalid INGINE_PREFILL_MOE_COMBINE_GN to fail" >&2
   exit 1
 fi
 if DRY_RUN=1 "$SCRIPT_DIR/serve_rtx_5090.sh" bogus >/dev/null 2>&1; then

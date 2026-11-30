@@ -16,6 +16,7 @@
 #include "kernels/prefill/prefill.h"
 
 #include <algorithm>
+#include <cassert>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
@@ -53,6 +54,7 @@ Prefiller::Prefiller(const Weights& w, const Ablation& abl, int max_chunk, cudaS
   if (kpos_rows_ / pk::kAttnKeyTile > pk::kAttnMaxTiles)
     throw std::invalid_argument("Prefiller: max_chunk above " +
                                 std::to_string(pk::kAttnMaxTiles * pk::kAttnKeyTile - WINDOW));
+  fused_combine_max_t_ = pk::moe_fused_combine_enabled(tp_ != nullptr) ? max_chunk : 0;
   const std::size_t C = std::size_t(max_chunk);
   auto alloc = [&](std::size_t bytes) {
     storage_.emplace_back(bytes);
@@ -69,7 +71,7 @@ Prefiller::Prefiller(const Weights& w, const Ablation& abl, int max_chunk, cudaS
   proj_ = bf16(C * layout_.projection_rows(true));
   q_ = bf16(C * layout_.q_dim_local);
   rel16_ = bf16(C * layout_.hq_local * D_REL);
-  rel_ = bf16(C * std::max(layout_.hq_local * REL_EXTENT, 3 * 2 * H));
+  rel_ = bf16(std::max(C * std::max(layout_.hq_local * REL_EXTENT, 3 * 2 * H), std::size_t(REL_EXTENT * D_REL)));
   krows_ = bf16(std::size_t(kpos_rows_) * layout_.kv_dim_local), vrows_ = bf16(std::size_t(kpos_rows_) * layout_.kv_dim_local);
   kpos_ = i32(kpos_rows_);
   bounds_ = static_cast<int4*>(alloc(std::size_t(kpos_rows_ / pk::kAttnKeyTile) * sizeof(int4)));
@@ -89,46 +91,17 @@ Prefiller::Prefiller(const Weights& w, const Ablation& abl, int max_chunk, cudaS
   moe_a_codes_ = static_cast<std::uint8_t*>(alloc(std::max(C * H, C * TOP_K * layout_.I_local)));
   moe_a_scales_ = static_cast<std::uint8_t*>(alloc(std::max(C * (H / 16), C * TOP_K * ((layout_.I_local / 16 + 3) / 4 * 4))));
   moe_a_factors_ = f32(C * TOP_K);
-  const char* combine = std::getenv("INGINE_PREFILL_FUSED_COMBINE");
-  const std::string_view combine_mode = combine ? combine : "";
-  int l2_bytes = 0;
-  if (combine_mode.empty() || combine_mode == "auto") {
-    int dev = 0;
-    // Check device L2 cache once for L2-aware auto threshold.
-    CUDA_CHECK(cudaGetDevice(&dev));
-    CUDA_CHECK(cudaDeviceGetAttribute(&l2_bytes, cudaDevAttrL2CacheSize, dev));
-    // Scattered FP32 atomicAdd wins +31%..+48% on TP=2 while the [T, H] FP32 accumulator stays
-    // inside ~85% of L2 (T <= 2229 on 24 MiB GB10, T <= 8916 on 96 MiB 5090, T <= 11888 on 128 MiB PRO 6000),
-    // and regresses once it spills L2. Keep TP=1 auto off (BF16 down is half the bytes of TP=2 FP32 partials).
-    fused_combine_max_t_ =
-        tp_ ? int((static_cast<std::size_t>(std::max(l2_bytes, 0)) * 85 / 100) / (std::size_t(H) * sizeof(float))) : 0;
-  } else if (combine_mode == "0") {
-    fused_combine_max_t_ = 0;
-  } else if (combine_mode == "1") {
-    fused_combine_max_t_ = max_chunk;
+  if (tp_ && tp_->wire != TpWire::Bf16) partial_ = f32(C * H);
+  if (fused_combine_max_t_ >= max_chunk) {
+    // The gates have consumed both slabs on this stream before MoE clears its [T,H] accumulator.
+    fpre_ = f32(2 * C * H);
+    moe_acc_f32_ = fpre_;
+  } else if (tp_) {
+    down_partial_ = f32(C * TOP_K * H);
+    fpre_ = down_partial_;
   } else {
-    throw std::invalid_argument("INGINE_PREFILL_FUSED_COMBINE must be 0, 1, auto or empty");
-  }
-  if (tp_) {
-    if (tp_->wire != TpWire::Bf16) partial_ = f32(C * H);
-    if (fused_combine_max_t_ >= max_chunk) {
-      fpre_ = f32(2 * C * H);
-      moe_acc_f32_ = fpre_;
-    } else {
-      down_partial_ = f32(C * TOP_K * H);
-      fpre_ = down_partial_;
-      if (fused_combine_max_t_ > 0) moe_acc_f32_ = fpre_;
-    }
-  } else {
-    // Opt-in (=1) on TP=1: scattered FP32 atomicAdd regresses -6% to -12% on 24 MiB L2 GB10;
-    // keep opt-in for large-L2 sm_120a A/B.
-    if (fused_combine_max_t_ >= max_chunk) {
-      fpre_ = f32(2 * C * H);
-      moe_acc_f32_ = fpre_;
-    } else {
-      down_ = bf16(C * TOP_K * H);
-      fpre_ = reinterpret_cast<float*>(down_);
-    }
+    down_ = bf16(C * TOP_K * H);
+    fpre_ = reinterpret_cast<float*>(down_);
   }
   gin_ = rel_;
   gpre_ = fpre_ + C * H;
@@ -180,11 +153,45 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     const char* env = std::getenv("INGINE_PREFILL_OPT");
     return !env || !*env || std::strtol(env, nullptr, 10) != 0;
   }();
+  enum class SlidingFp8 { Auto, Off, On };
+  static const SlidingFp8 sliding_mode = [] {
+    const char* env = std::getenv("INGINE_PREFILL_SLIDING_FP8");
+    const std::string_view mode = env ? env : "";
+    if (mode.empty() || mode == "auto") return SlidingFp8::Auto;
+    if (mode == "0") return SlidingFp8::Off;
+    if (mode == "1") return SlidingFp8::On;
+    throw std::invalid_argument("INGINE_PREFILL_SLIDING_FP8 must be 0, 1, auto or empty");
+  }();
+  const bool sliding_fp8 = optimize && (sliding_mode == SlidingFp8::On ||
+                                        (sliding_mode == SlidingFp8::Auto && st.kv_fp8));
+  static const bool full_attn_rel = [] {
+    const char* env = std::getenv("INGINE_PREFILL_FULL_ATTN_REL");
+    const std::string_view mode = env ? env : "";
+    if (mode.empty() || mode == "auto") return optimize;
+    if (mode == "0") return false;
+    if (mode == "1") return true;
+    throw std::invalid_argument("INGINE_PREFILL_FULL_ATTN_REL must be 0, 1, auto or empty");
+  }();
+  static const bool use_fused_post_conv = [] {
+    const char* env = std::getenv("INGINE_PREFILL_FUSED_POST_CONV");
+    const std::string_view mode = env ? env : "";
+    if (mode.empty() || mode == "auto" || mode == "1") return optimize;
+    if (mode == "0") return false;
+    throw std::invalid_argument("INGINE_PREFILL_FUSED_POST_CONV must be 0, 1, auto or empty");
+  }();
   static const bool gate_fuse = [] {
     const char* env = std::getenv("INGINE_PREFILL_GATE_FUSE");
     return !env || !*env || std::strtol(env, nullptr, 10) != 0;
   }();
+  static const bool loop_tc = [] {
+    const char* env = std::getenv("INGINE_PREFILL_LOOP_TC");
+    const std::string_view mode = env ? env : "";
+    if (mode.empty() || mode == "auto" || mode == "1") return true;
+    if (mode == "0") return false;
+    throw std::invalid_argument("INGINE_PREFILL_LOOP_TC must be 0, 1, auto or empty");
+  }();
   const bool use_gate_fuse = optimize && gate_fuse;
+  const bool use_loop_tc = use_gate_fuse && loop_tc;
   auto* mixf_bf16 = reinterpret_cast<__nv_bfloat16*>(mixf_);
   auto* msgs_bf16 = reinterpret_cast<__nv_bfloat16*>(msgs_);
   auto* mixm_bf16 = reinterpret_cast<__nv_bfloat16*>(mixm_);
@@ -203,17 +210,27 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     tp_->reduce(partial, result, slab, TpSchedule::Prefill, op, s);
     if (partial) tp_narrow_hidden(partial, result, slab, s);
   };
-  auto mix_params = [&](const std::vector<const float*>& blocks, const float* base, const float* write, const float* abl_r,
+  struct MixWrite {
+    const float* rows = nullptr;
+    const __nv_bfloat16* x = nullptr;
+    const float* weights = nullptr;
+    float* state = nullptr;
+  };
+  auto mix_params = [&](const std::vector<const float*>& blocks, const float* base, MixWrite write, const float* abl_r,
                         const float* abl_w, float* partial_out, const float* queries, int Q, const float* norm_w,
                         __nv_bfloat16* out_bf16, float* out_f32) {
     dense::MixParams p;
     p.blocks = blocks.empty() ? nullptr : block_table(blocks);
     p.nblocks = int(blocks.size());
     p.base = base;
-    p.write = write;
-    p.abl_r = write ? abl_r : nullptr;
-    p.abl_d = write && abl_.detect ? abl_r + std::size_t(NUM_VISITS) * H : nullptr;  // the detector of the same visit
-    p.abl_w = write ? abl_w : nullptr;
+    p.write = write.rows;
+    p.write_conv_x = write.x;
+    p.write_conv_w = write.weights;
+    p.write_conv_state = write.state;
+    const bool has_write = write.rows || write.x;
+    p.abl_r = has_write ? abl_r : nullptr;
+    p.abl_d = has_write && abl_.detect ? abl_r + std::size_t(NUM_VISITS) * H : nullptr;  // the detector of the same visit
+    p.abl_w = has_write ? abl_w : nullptr;
     p.partial_out = partial_out;
     p.queries = queries;
     p.Q = Q;
@@ -223,12 +240,29 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     p.M = T;
     return p;
   };
-  auto post_conv = [&](const __nv_bfloat16* input, const Tensor& w, float* state, float* out) {
+  auto post_conv = [&](const __nv_bfloat16* input, const float* weights, float* state, float* out) {
     if (optimize) {
-      pk::static_conv_update(input, H, T, H, f32p(w), state, out, s);
+      pk::static_conv_update(input, H, T, H, weights, state, out, s);
     } else {
-      pk::static_conv(input, H, T, H, f32p(w), state, out, s);
+      pk::static_conv(input, H, T, H, weights, state, out, s);
       pk::conv_state_update(state, input, H, T, H, s);
+    }
+  };
+  auto post_conv_write = [&](const __nv_bfloat16* input, const Tensor& weights, float* state, float* out) {
+    if (use_fused_post_conv) return MixWrite{nullptr, input, f32p(weights), state};
+    post_conv(input, f32p(weights), state, out);
+    return MixWrite{out};
+  };
+  // moe_sum_ survives until the next visit's first mix (or the final read at a coda boundary).
+  MixWrite mlp_write;
+  auto finish_pending_mlp_conv_state = [&] {
+    if (mlp_write.x) pk::conv_state_update(mlp_write.state, mlp_write.x, H, T, H, s);
+    mlp_write = {};
+  };
+  auto flush_pending_mlp_conv = [&] {
+    if (mlp_write.x) {
+      post_conv(mlp_write.x, mlp_write.weights, mlp_write.state, y2_);
+      mlp_write = {y2_};
     }
   };
   // GEMM consumes BF16 rows. Recover packed weights into per-visit scratch.
@@ -270,7 +304,12 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
   };
 
   auto gates_bf16 = [&](const pk::GateRowsBf16& rows, int G, const Tensor& down, const Tensor& forget16,
-                        const Tensor& gain16, const float* norm_w, __nv_bfloat16* out) {
+                        const Tensor& gain16, const float* norm_w, __nv_bfloat16* out, bool direct_fp8 = false) {
+    if (use_loop_tc) {
+      pk::gate_fused_bf16(rows, G, bf16p(down), bf16p(forget16), bf16p(gain16), norm_w, T,
+                          direct_fp8 ? nullptr : out, direct_fp8 ? xq_ : nullptr, direct_fp8 ? x_scale_ : nullptr, s);
+      return;
+    }
     pk::gate_inputs_bf16(rows, G, T, gin_, s);
     for (int g = 0; g < G; ++g) {
       const __nv_bfloat16* gd = bf16p(down) + std::size_t(g) * GATE_RANK * 2 * H;
@@ -293,12 +332,16 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
   int tap = 0;
 
   auto finish = [&](bool reference) {
-    if (!emit_head && (!tap_out || reference)) return;
+    if (!emit_head && (!tap_out || reference)) {
+      finish_pending_mlp_conv_state();
+      return;
+    }
     const int coda_pass = reference ? loopcd.ref_idx : PASSES - 1;
     auto* xf = reference ? xm_ : xf_;  // the reference can reuse its last layer's MLP input
-    dense::mix(mix_params({B0_, B1_, B2_[coda_pass], E_[coda_pass]}, part_, y2_,
+    dense::mix(mix_params({B0_, B1_, B2_[coda_pass], E_[coda_pass]}, part_, mlp_write,
                           mlp_dirs + std::size_t(prev_v) * H, mlp_w + 4 * std::size_t(prev_v), nullptr,
                           f32p(w.final_query), 1, f32p(w.final_norm), xf, nullptr), false, s);
+    finish_pending_mlp_conv_state();
     if (!reference && tap_out)
       CUDA_CHECK(cudaMemcpy2DAsync(tap_out + std::size_t(NUM_TAPS - 1) * H,
                                   std::size_t(NUM_TAPS) * H * 2, xf, std::size_t(H) * 2, std::size_t(H) * 2,
@@ -326,22 +369,26 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     const int l = VISITS[wv].layer, p = VISITS[wv].pass;
     const Layer& layer = w.layers[l];
     const bool msgs = is_loop_layer(l) && p > 0;
+    const bool fp8_proj = fp8_dense_ && T >= 64 && layer.wproj.fp8();
+    const bool direct_fp8 = msgs && use_loop_tc && fp8_proj;
     const bool boundary = l % BLOCK == 0;
     const std::vector<const float*> blocks = blocks_of(l, p, B0_, B1_, B2_, E_, coda_pass);
 
     // ---- hidden entering this visit (the previous MLP write applied), stored where it is a block
     float* hid;
     const float* base;
-    const float* write;
+    // loopcd_hidden consumes FP32 rows directly, including when ablation is inactive.
+    if (l == LOOP_END && hidden_loopcd) flush_pending_mlp_conv();
+    MixWrite write;
     if (reference && l == LOOP_END) {
-      hid = E_[coda_pass], base = hid, write = nullptr;
+      hid = E_[coda_pass], base = hid;
     } else if (v == 0) {
-      hid = B0_, base = B0_, write = nullptr;
+      hid = B0_, base = B0_;
     } else if (l == LOOP_START && p > 0) {
-      hid = B1_, base = B1_, write = nullptr;
+      hid = B1_, base = B1_;
     } else {
       hid = l == 6 ? B1_ : l == 12 ? B2_[p] : l == LOOP_END ? E_[coda_pass] : hid_;
-      base = part_, write = y2_;
+      base = part_, write = mlp_write;
     }
     const int pv = prev_v >= 0 ? prev_v : 0;
     const float* r_prev = mlp_dirs + std::size_t(pv) * H;
@@ -349,21 +396,20 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     if (l == LOOP_END && hidden_loopcd) {
       if (abl_.active) {
         dense::mix(mix_params({}, base, write, r_prev, w_prev, hid, nullptr, 1, nullptr, nullptr, nullptr), false, s);
-        base = hid, write = nullptr;
+        base = hid, write = {};
       }
-      dense::loopcd_hidden(base, write, E_[loopcd.ref_idx], hid, B2_[PASSES - 1], B2_[loopcd.ref_idx],
+      dense::loopcd_hidden(base, write.rows, E_[loopcd.ref_idx], hid, B2_[PASSES - 1], B2_[loopcd.ref_idx],
                            slab, omega, s);
-      base = hid, write = nullptr;
+      base = hid, write = {};
     }
     dense::MixParams msg_mix;
     if (msgs) {
       const int i = l - LOOP_START;
       const float* src_base = i == 0 ? part_ : E_[p - 1];
-      const float* src_write = i == 0 ? y2_ : nullptr;
+      const MixWrite src_write = i == 0 ? mlp_write : MixWrite{};
       msg_mix = mix_params({B2_[p - 1]}, src_base, src_write, r_prev, w_prev, i == 0 ? E_[p - 1] : nullptr,
                            f32p(w.message_queries) + std::size_t(i) * 4 * H, 4, nullptr,
                            use_gate_fuse ? msgs_bf16 : nullptr, use_gate_fuse ? nullptr : msgs_);
-      if (i == 0) write = nullptr;
     }
     // ---- attention read(s)
     const float* queries = layer.attn_query.data ? f32p(layer.attn_query) : nullptr;
@@ -379,6 +425,7 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
       attn_mix.new_bf16 = tap_out + std::size_t(tap) * H;
       attn_mix.new_bf16_stride = std::int64_t(NUM_TAPS) * H;
     }
+    assert(!mlp_write.x || attn_mix.write_conv_x || msg_mix.write_conv_x);
     if (optimize && msgs) {
       // The message path reads the previous pass's blocks. It shares no writes with this pass's attention read.
       dense::mix_pair(attn_mix, msg_mix, false, s);
@@ -386,13 +433,14 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
       if (msgs) dense::mix(msg_mix, false, s);
       dense::mix(attn_mix, false, s);
     }
+    finish_pending_mlp_conv_state();
     if (msgs) {
       if (use_gate_fuse) {
         pk::GateRowsBf16 rows;
         for (int g = 0; g < 3; ++g)
           rows.h[g] = mixf_bf16 + (layer.full ? g : 0) * slab, rows.msg[g] = msgs_bf16 + g * slab;
         gates_bf16(rows, 3, layer.qkv_gate_down, layer.qkv_gate_forget16, layer.qkv_gate_gain16,
-                   f32p(layer.attn_norm3), xin_);
+                   f32p(layer.attn_norm3), xin_, direct_fp8);
       } else {
         pk::GateRows rows;
         for (int g = 0; g < 3; ++g) rows.h[g] = mixf_ + (layer.full ? g : 0) * slab, rows.msg[g] = msgs_ + g * slab;
@@ -408,14 +456,14 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     // ---- projections (fast.proj_layout): one GEMM for a single input, else per input segment
     const int R = layout_.projection_rows(layer.full);
     const bool single = !layer.full && !msgs;
-    if (fp8_dense_ && T >= 64 && layer.wproj.fp8()) {
+    if (fp8_proj) {
       const auto* wp_q = static_cast<const std::uint8_t*>(layer.wproj.w.data);
       const float* wp_sc = f32p(layer.wproj.scale);
       if (single) {
         pk::quantize_fp8_rows(xin_, H, T, H, xq_, x_scale_, s);
         pk::fp8_dense_gemm(xq_, x_scale_, H, wp_q, wp_sc, H, proj_, R, false, T, R, H, s);
       } else {
-        pk::quantize_fp8_rows(xin_, H, 3 * T, H, xq_, x_scale_, s);
+        if (!direct_fp8) pk::quantize_fp8_rows(xin_, H, 3 * T, H, xq_, x_scale_, s);
         struct Part {
           int begin, end, input;
         };
@@ -484,6 +532,9 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
       pk::attn_prep(ap, s);
       at.k = kc, at.v = vc, at.kv_fp8 = st.kv_fp8, at.kpos = nullptr, at.bounds = nullptr, at.L = pos0 + T;
       at.window = 0;
+      if (full_attn_rel && pk::full_attn_rel_supported(st.kv_fp8, st.kv_q4, st.kv_12)) {
+        at.rel_query = rel16_, at.rel_proj = rel_, at.rel = nullptr;
+      }
     } else {
       const int ri = ring_cache_index(v);
       void* k_ring = st.k_ring_at(ri).data;
@@ -491,11 +542,13 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
       void* v_ring = st.v_ring_at(ri).data;
       std::int64_t* ring_pos = st.ring_pos_at(ri);
       // keys = cat(ring, chunk) as model.prefill reads them, before the ring takes the chunk's last rows
-      ap.v_fp16 = at.v_fp16 = optimize;
+      ap.out_fp8 = at.kv_fp8 = sliding_fp8;
+      ap.v_fp16 = at.v_fp16 = optimize && !sliding_fp8;
       pk::ring_gather(k_ring, v_ring, ring_pos, pos0, T, krows_, vrows_, kpos_, kpos_rows_, s, layout_.hkv_local,
-                      st.ring_rows, ap.v_fp16, st.kv_ring_fp8);
-      ap.k_out = krows_ + std::size_t(WINDOW) * kv, ap.v_out = vrows_ + std::size_t(WINDOW) * kv;
-      ap.out_fp8 = false;
+                      st.ring_rows, ap.v_fp16, st.kv_ring_fp8, sliding_fp8);
+      const std::size_t ring_bytes = std::size_t(WINDOW) * kv * (sliding_fp8 ? 1 : sizeof(*krows_));
+      ap.k_out = reinterpret_cast<std::uint8_t*>(krows_) + ring_bytes;
+      ap.v_out = reinterpret_cast<std::uint8_t*>(vrows_) + ring_bytes;
       if (optimize) {
         ap.k_ring = k_ring, ap.v_ring = v_ring, ap.ring_pos = ring_pos;
         at.rel_query = rel16_, at.rel_proj = rel_, at.rel = nullptr;
@@ -503,7 +556,7 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
       pk::attn_prep(ap, s);
       if (!optimize) pk::ring_update(krows_, vrows_, pos0, T, k_ring, v_ring, ring_pos, s, layout_.hkv_local, st.kv_ring_fp8);
       pk::key_tile_bounds(kpos_, WINDOW + T, bounds_, s);
-      at.k = krows_, at.v = vrows_, at.kv_fp8 = false, at.kpos = kpos_, at.bounds = bounds_, at.L = WINDOW + T;
+      at.k = krows_, at.v = vrows_, at.kpos = kpos_, at.bounds = bounds_, at.L = WINDOW + T;
       at.window = WINDOW;
     }
     const auto* k_proj = proj_ + offsets[SEG_K];
@@ -530,31 +583,30 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
       gemm_->run(attn_out_, q, wo, q, wo_product, H, wo_fp32, T, H, q, s);
     }
     if (tp_) reduce(2 * v, wo_out_);
-    post_conv(wo_out_, layer.attn_conv, st.conv_attn_at(v), y_);
+    const MixWrite attn_write = post_conv_write(wo_out_, layer.attn_conv, st.conv_attn_at(v), y_);
 
     // ---- MLP read: this visit's attention write, ablated, on top of hid (or a fresh block)
     std::vector<const float*> mlp_blocks = blocks;
     if (boundary) mlp_blocks.push_back(hid);
     const float* mbase = boundary ? nullptr : hid;
+    auto* mlp_bf16 = !msgs ? xm_ : use_gate_fuse ? mixm_bf16 : nullptr;
+    dense::mix(mix_params(mlp_blocks, mbase, attn_write, attn_dirs + std::size_t(wv) * H,
+                          attn_w + 4 * std::size_t(wv), part_, f32p(layer.mlp_query), 1,
+                          msgs ? nullptr : f32p(layer.mlp_norm1), mlp_bf16,
+                          msgs && !use_gate_fuse ? mixm_ : nullptr), false, s);
+    if (attn_write.x) pk::conv_state_update(attn_write.state, attn_write.x, H, T, H, s);
     if (msgs) {
       if (use_gate_fuse) {
-        dense::mix(mix_params(mlp_blocks, mbase, y_, attn_dirs + std::size_t(wv) * H, attn_w + 4 * std::size_t(wv), part_,
-                              f32p(layer.mlp_query), 1, nullptr, mixm_bf16, nullptr), false, s);
         pk::GateRowsBf16 rows;
         rows.h[0] = mixm_bf16, rows.msg[0] = msgs_bf16 + 3 * slab;
         gates_bf16(rows, 1, layer.mlp1_gate_down, layer.mlp1_gate_forget16, layer.mlp1_gate_gain16,
                    f32p(layer.mlp_norm1), xm_);
       } else {
-        dense::mix(mix_params(mlp_blocks, mbase, y_, attn_dirs + std::size_t(wv) * H, attn_w + 4 * std::size_t(wv), part_,
-                              f32p(layer.mlp_query), 1, nullptr, nullptr, mixm_), false, s);
         pk::GateRows rows;
         rows.h[0] = mixm_, rows.msg[0] = msgs_ + 3 * slab;
         gates(rows, 1, layer.mlp1_gate_down, layer.mlp1_gate_forget16, layer.mlp1_gate_gain16, f32p(layer.mlp_norm1),
               xm_);
       }
-    } else {
-      dense::mix(mix_params(mlp_blocks, mbase, y_, attn_dirs + std::size_t(wv) * H, attn_w + 4 * std::size_t(wv), part_,
-                            f32p(layer.mlp_query), 1, f32p(layer.mlp_norm1), xm_, nullptr), false, s);
     }
 
     // ---- routed experts (model._moe_grouped) + post-MLP conv
@@ -586,14 +638,14 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
       pk::moe_down(me, down_input, T, work, down_, s);
       pk::moe_combine(down_, wts_, T, moe_sum_, s);
     }
-    post_conv(moe_sum_, layer.mlp_conv, st.conv_mlp_at(v), y2_);
+    mlp_write = post_conv_write(moe_sum_, layer.mlp_conv, st.conv_mlp_at(v), y2_);
     prev_v = wv;
   }
 
   st.length = pos0 + T;
   if (uses_ref_coda) {
+    finish(true);
     if (emit_head) {
-      finish(true);
       dense::loopcd_combine_logits(logits, ref_logits_, 1, UNPADDED_VOCAB, UNPADDED_VOCAB,
                                   loopcd.mode, loopcd.omega, s);
     }

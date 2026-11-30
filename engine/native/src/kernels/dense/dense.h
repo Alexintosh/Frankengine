@@ -143,6 +143,9 @@ struct MixParams {
   long long out_copy_stride = 0;
   MixRowCopy copies[2];
   int M = 1;
+  const __nv_bfloat16* write_conv_x = nullptr;  // [M, H], replaces write with a 4-tap depthwise convolution
+  const float* write_conv_w = nullptr;         // [H, 4]
+  const float* write_conv_state = nullptr;     // [3, H], history before this chunk (read-only)
 };
 void mix(const MixParams& p, bool pdl, cudaStream_t stream);
 // mix_pair: `p` (1..4 blocks, Q = 1 or 3) and the independent message mix `msg` (one block, Q = 4) of a

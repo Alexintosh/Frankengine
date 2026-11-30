@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 using namespace ingine::test;
@@ -35,6 +36,72 @@ std::vector<float> rand_f32(Rng& rng, size_t n, double scale, double offset = 0)
 
 double clipf(double sumsq, double thr) { return std::min(thr / (std::sqrt(sumsq) + 1e-6), 1.0); }
 
+// Use the BF16 sliding prep output as the exact pre-quantization reference for both lifetimes.
+void check_fp8_sliding_rows(pk::AttnPrepParams p) {
+  constexpr int W = pk::kRelExtent;
+  const size_t count = size_t(p.T) * KV;
+  DeviceArray<uint16_t> bk(count), bv(count);
+  p.out_fp8 = false, p.k_out = bk.get(), p.v_out = bv.get();
+  pk::attn_prep(p, nullptr);
+  const auto keys = bk.download(), values = bv.download();
+  for (bool ring_fp8 : {false, true}) {
+    const size_t width = ring_fp8 ? 1 : 2;
+    std::vector<uint8_t> expected_k(size_t(W) * KV * width, 0xa5), expected_v = expected_k;
+    std::vector<int64_t> expected_pos(W, -1);
+    DeviceArray<uint8_t> rk(expected_k), rv(expected_v), k(count), v(count);
+    DeviceArray<int64_t> pos(expected_pos);
+    p.out_fp8 = true, p.k_out = k.get(), p.v_out = v.get();
+    p.ring_fp8 = ring_fp8, p.k_ring = rk.get(), p.v_ring = rv.get(), p.ring_pos = pos.get();
+    pk::attn_prep(p, nullptr);
+    const auto chunk_k = k.download(), chunk_v = v.download();
+    std::vector<uint8_t> ring_codes_k(size_t(W) * KV), ring_codes_v(ring_codes_k.size());
+    for (int t = 0; t < p.T; ++t) {
+      const int slot = (p.pos0 + t) % W;
+      for (int c = 0; c < KV; ++c) {
+        const size_t i = size_t(t) * KV + c, j = size_t(slot) * KV + c;
+        const auto kc = e4m3_bits(bf16_val(keys[i])), vc = e4m3_bits(bf16_val(values[i]));
+        INGINE_CHECK(chunk_k[i] == kc && chunk_v[i] == vc);
+        if (t < p.T - W) continue;
+        ring_codes_k[j] = kc, ring_codes_v[j] = vc;
+        if (ring_fp8) {
+          expected_k[j] = kc, expected_v[j] = vc;
+        } else {
+          std::memcpy(expected_k.data() + j * width, &keys[i], width);
+          std::memcpy(expected_v.data() + j * width, &values[i], width);
+        }
+      }
+      if (t >= p.T - W) expected_pos[slot] = p.pos0 + t;
+    }
+    INGINE_CHECK(pos.download() == expected_pos && rk.download() == expected_k && rv.download() == expected_v);
+
+    // Exercise rotated and short physical rings, empty slots with nonzero payloads, and padded positions.
+    for (int ring_rows : {W, 17}) {
+      const int next = p.pos0 + p.T, next_T = 3;
+      const std::vector<uint8_t> initial(size_t(W + next_T) * KV, 0xcd);
+      DeviceArray<uint8_t> gk(initial), gv(initial);
+      DeviceArray<int> gp(std::vector<int>(W + 64, -2));
+      pk::ring_gather(rk.get(), rv.get(), pos.get(), next, next_T, gk.get(), gv.get(), gp.get(), gp.count,
+                      nullptr, HK, ring_rows, false, ring_fp8, true);
+      const auto gathered_k = gk.download(), gathered_v = gv.download();
+      const auto tags = gp.download();
+      for (int r = 0; r < W; ++r) {
+        const int slot = ring_rows == W ? (next + r) % W : r;
+        INGINE_CHECK(tags[r] == (slot < ring_rows ? expected_pos[slot] : -1));
+        for (int c = 0; c < KV; ++c) {
+          const size_t i = size_t(r) * KV + c, j = size_t(slot) * KV + c;
+          INGINE_CHECK(gathered_k[i] == (slot < ring_rows ? ring_codes_k[j] : 0));
+          INGINE_CHECK(gathered_v[i] == (slot < ring_rows ? ring_codes_v[j] : 0));
+        }
+      }
+      const size_t chunk = size_t(W) * KV;
+      INGINE_CHECK(std::equal(initial.begin() + chunk, initial.end(), gathered_k.begin() + chunk));
+      INGINE_CHECK(std::equal(initial.begin() + chunk, initial.end(), gathered_v.begin() + chunk));
+      for (int r = W; r < int(tags.size()); ++r)
+        INGINE_CHECK(tags[r] == (r < W + next_T ? next + r - W : -1));
+    }
+  }
+}
+
 bool test_attn_prep(Rng& rng, bool full, bool fp8, int T, int pos0) {
   const int ld = full ? 8664 : 8600;
   const auto proj = rand_bf16(rng, size_t(T) * ld, 1.0);
@@ -54,6 +121,7 @@ bool test_attn_prep(Rng& rng, bool full, bool fp8, int T, int pos0) {
   INGINE_TEST_CUDA(cudaDeviceSynchronize());
   const auto gq = q.download(), grel = rel.download();
   const auto gk = kout.download(), gv = vout.download();
+  if (!full && fp8) check_fp8_sliding_rows(p);
   auto P = [&](int t, int c) { return double(bf16_val(proj[size_t(t) * ld + c])); };
 
   std::vector<float> got_q, got_r, got_k, got_v;
@@ -229,6 +297,187 @@ bool test_gates(Rng& rng, int T) {
   }
   bool ok = check_close("gate_inputs", got_i, ref_i, 4e-3, 1e-6);
   ok &= check_close("gate_apply", got_o, ref_o, 4e-3, 1e-6);
+  return ok;
+}
+
+// Accumulate both projections and RMS reductions in FP64. Reproduce the specified individually
+// rounded FP32 gate operations before rounding y to BF16: even one FP32 bit can break a BF16 tie.
+std::vector<uint16_t> gate_oracle(const uint16_t* h, const uint16_t* msg, const uint16_t* down,
+                                  const uint16_t* forget, const uint16_t* gain, const float* norm, int T,
+                                  std::vector<uint16_t>& upper) {
+  std::vector<uint16_t> lower(size_t(T) * H);
+  upper.resize(lower.size());
+  std::vector<double> hv(H), mv(H), y_lo(H), y_hi(H);
+  for (int t = 0; t < T; ++t) {
+    double sh = 0, sm = 0;
+    for (int c = 0; c < H; ++c) {
+      hv[c] = bf16_val(h[size_t(t) * H + c]);
+      mv[c] = bf16_val(msg[size_t(t) * H + c]);
+      sh += hv[c] * hv[c];
+      sm += mv[c] * mv[c];
+    }
+    const double rh = float(1 / std::sqrt(sh / H + 1e-6)), rm = float(1 / std::sqrt(sm / H + 1e-6));
+    double rank[64];
+    for (int k = 0; k < 64; ++k) {
+      double ah = 0, am = 0;
+      const auto* w = down + k * 2 * H;
+      for (int c = 0; c < H; ++c) {
+        ah += hv[c] * bf16_val(w[c]);
+        am += mv[c] * bf16_val(w[H + c]);
+      }
+      rank[k] = rbf(ah * rh + am * rm);
+    }
+    double ss = 0;
+    for (int c = 0; c < H; ++c) {
+      double f = 0, gn = 0;
+      for (int k = 0; k < 64; ++k) {
+        f += rank[k] * bf16_val(forget[c * 64 + k]);
+        gn += rank[k] * bf16_val(gain[c * 64 + k]);
+      }
+      const double forget_factor = float(1.0 - float(std::tanh(f)));
+      const double gain_factor = float(std::tanh(gn));
+      const double hidden_term = float(forget_factor * hv[c]), msg_term = float(gain_factor * mv[c]);
+      const double v = float(hidden_term + msg_term);
+      ss += v * v;
+      // libdevice and host libm can land on opposite sides of an intermediate BF16 midpoint.
+      // Bound the FP32 tanh/product error before that rounding, keeping an exact BF16
+      // reference wherever both endpoints round alike. The legacy parity check uses a single value.
+      const double error = 4 * std::numeric_limits<float>::epsilon() *
+                           (std::abs(hv[c]) + std::abs(msg_term));
+      y_lo[c] = rbf(v - error);
+      y_hi[c] = rbf(v + error);
+    }
+    const double rinv = 1 / std::sqrt(ss / H + 1e-6);
+    for (int c = 0; c < H; ++c) {
+      const double a = y_lo[c] * rinv * norm[c], b = y_hi[c] * rinv * norm[c];
+      lower[size_t(t) * H + c] = bf16_bits(float(std::min(a, b)));
+      upper[size_t(t) * H + c] = bf16_bits(float(std::max(a, b)));
+    }
+  }
+  return lower;
+}
+
+bool gate_one_ulp(const char* label, const uint16_t* got, const uint16_t* ref, size_t count,
+                  const uint16_t* upper = nullptr) {
+  if (!upper) upper = ref;
+  auto ordered = [](uint16_t b) { return (b & 0x8000) ? -int(b & 0x7fff) : int(b); };
+  for (size_t i = 0; i < count; ++i) {
+    if (!std::isfinite(bf16_val(got[i])) || !std::isfinite(bf16_val(ref[i])) || !std::isfinite(bf16_val(upper[i])) ||
+        ordered(got[i]) < ordered(ref[i]) - 1 || ordered(got[i]) > ordered(upper[i]) + 1) {
+      std::printf("FAIL %s[%zu]: got %.8g ref [%.8g, %.8g]\n", label, i, bf16_val(got[i]), bf16_val(ref[i]),
+                  bf16_val(upper[i]));
+      return false;
+    }
+  }
+  return true;
+}
+
+bool test_fused_gates(Rng& rng, int G, int T, bool shared_h, bool cancellation = false) {
+  const size_t slab = size_t(T) * H, n = G * slab, weights = size_t(G) * H * 64;
+  std::vector<uint16_t> h((shared_h ? 1 : G) * slab), msg(n), down(2 * weights), forget(weights), gain(weights);
+  auto norm = rand_f32(rng, G * H, 0.15, 1.0);
+  // Signed dyadic inputs give each row a known RMS. The legacy normalized-input rounding then agrees
+  // with the commuted projection to BF16 precision, so a true elementwise ULP check is meaningful.
+  // Per 16 buckets: three 0s, twelve 1s, one 2. The mean square is exactly one.
+  auto magnitude = [](int bucket) { return bucket < 3 ? 0 : bucket == 15 ? 2 : 1; };
+  for (int g = 0; g < G; ++g) {
+    for (int t = 0; t < T; ++t) {
+      const int h_amp = 8 << ((g + t) % 2), m_amp = 8 << ((g + t / 2) % 2);
+      for (int c = 0; c < H; ++c) {
+        const size_t i = g * slab + size_t(t) * H + c;
+        if (!shared_h || g == 0) {
+          const int a = h_amp * magnitude((c / 16 + g + t) & 15);
+          h[i] = bf16_bits((t == 15 || t == 1) ? 0.f : float((rng.next() & 1) ? a : -a));
+        }
+        const int b = m_amp * magnitude((c / 8 + 3 * g + t) & 15);
+        msg[i] = bf16_bits((t == 15 || t == 2) ? 0.f : float((rng.next() & 1) ? b : -b));
+      }
+    }
+  }
+  for (auto& w : down) {
+    const int v = int(rng.next() & 7);
+    w = bf16_bits(v == 0 ? -1.f / 64 : v == 1 ? 1.f / 64 : 0.f);
+  }
+  for (auto& w : forget) w = bf16_bits(float(int(rng.next() % 5) - 2) / 64);
+  for (auto& w : gain) w = bf16_bits(float(int(rng.next() % 5) - 2) / 64);
+  if (cancellation) {
+    // The first two normalized channels round to the same BF16. Only the commuted dot retains
+    // their difference. Alternate gain signs so the final RMSNorm cannot cancel the effect.
+    std::fill(h.begin(), h.end(), bf16_bits(1.25f));
+    h[0] = bf16_bits(1.5f);
+    h[1] = bf16_bits(1.5078125f);
+    std::fill(msg.begin(), msg.end(), bf16_bits(1.f));
+    std::fill(down.begin(), down.end(), 0);
+    std::fill(forget.begin(), forget.end(), 0);
+    std::fill(gain.begin(), gain.end(), 0);
+    down[0] = bf16_bits(32.f);
+    down[1] = bf16_bits(-32.f);
+    for (int c = 0; c < H; ++c) gain[c * 64] = bf16_bits((c & 1) ? -1.f : 1.f);
+  }
+
+  DeviceArray<uint16_t> dh(h), dm(msg), dd(down), df(forget), dg(gain);
+  DeviceArray<float> dn(norm);
+  DeviceArray<uint16_t> out(n), both(n), legacy(n), gin(2 * n), rank(size_t(T) * 64);
+  DeviceArray<uint8_t> expected_codes(n);
+  DeviceArray<float> expected_scales(G * T);
+  auto bf = [](DeviceArray<uint16_t>& a) { return reinterpret_cast<__nv_bfloat16*>(a.get()); };
+  pk::GateRowsBf16 rows;
+  for (int g = 0; g < G; ++g) {
+    rows.h[g] = bf(dh) + (shared_h ? 0 : g) * slab;
+    rows.msg[g] = bf(dm) + g * slab;
+  }
+  auto fused = [&](__nv_bfloat16* dst, uint8_t* codes, float* scales) {
+    pk::gate_fused_bf16(rows, G, bf(dd), bf(df), bf(dg), dn.get(), T, dst, codes, scales, nullptr);
+  };
+  INGINE_TEST_CUDA(cudaMemset(out.get(), 0xff, n * sizeof(uint16_t)));
+  INGINE_TEST_CUDA(cudaMemset(both.get(), 0xff, n * sizeof(uint16_t)));
+  fused(bf(out), nullptr, nullptr);
+  pk::quantize_fp8_rows(bf(out), H, G * T, H, expected_codes.get(), expected_scales.get(), nullptr);
+  pk::gate_inputs_bf16(rows, G, T, bf(gin), nullptr);
+  pk::Gemm gemm;
+  for (int g = 0; g < G; ++g) {
+    const size_t w = size_t(g) * H * 64;
+    gemm.run(bf(gin) + 2 * g * slab, 2 * H, bf(dd) + 2 * w, 2 * H, bf(rank), 64, false, T, 64, 2 * H, nullptr);
+    pk::gate_fg_apply_bf16(bf(rank), bf(df) + w, bf(dg) + w, rows.h[g], rows.msg[g], dn.get() + g * H,
+                           T, bf(legacy) + g * slab, nullptr);
+  }
+  INGINE_TEST_CUDA(cudaDeviceSynchronize());
+  const auto got = out.download(), old = legacy.download();
+  const auto codes = expected_codes.download();
+  const auto scales = expected_scales.download();
+  bool ok = true;
+  for (bool with_bf16 : {false, true}) {
+    DeviceArray<uint8_t> q(n);
+    DeviceArray<float> scale(G * T);
+    INGINE_TEST_CUDA(cudaMemset(q.get(), 0xff, n));
+    INGINE_TEST_CUDA(cudaMemset(scale.get(), 0xff, scale.count * sizeof(float)));
+    fused(with_bf16 ? bf(both) : nullptr, q.get(), scale.get());
+    INGINE_TEST_CUDA(cudaDeviceSynchronize());
+    const auto got_scales = scale.download();
+    const bool codes_match = codes == q.download();
+    const bool scales_match = std::memcmp(scales.data(), got_scales.data(), scales.size() * sizeof(float)) == 0;
+    const bool bf16_matches = !with_bf16 || got == both.download();
+    if (!codes_match || !scales_match || !bf16_matches) {
+      std::printf("FAIL direct FP8 with_bf16=%d: codes_match=%d scales_match=%d bf16_matches=%d\n",
+                  with_bf16, codes_match, scales_match, bf16_matches);
+      ok = false;
+    }
+  }
+  for (int g = 0; g < G; ++g) {
+    const size_t w = size_t(g) * H * 64;
+    std::vector<uint16_t> upper;
+    const auto ref = gate_oracle(h.data() + (shared_h ? 0 : g) * slab, msg.data() + g * slab, down.data() + 2 * w,
+                                 forget.data() + w, gain.data() + w, norm.data() + g * H, T, upper);
+    ok &= gate_one_ulp("gate_fused vs FP64", got.data() + g * slab, ref.data(), slab, upper.data());
+    if (!cancellation) ok &= gate_one_ulp("gate_fused vs legacy", got.data() + g * slab, old.data() + g * slab, slab);
+    if (T > 15) {
+      const size_t row = size_t(g) * T + 15;
+      ok &= scales[row] == 1.f;
+      for (int c = 0; c < H; ++c) ok &= got[row * H + c] == 0 && codes[row * H + c] == 0;
+    }
+  }
+  if (cancellation) ok &= got != old;
+  std::printf("%s fused gates G=%d T=%d shared_h=%d cancellation=%d\n", ok ? "PASS" : "FAIL", G, T, shared_h, cancellation);
   return ok;
 }
 
@@ -462,6 +711,8 @@ int main() {
   bool ok = true;
   ok &= test_attn_prep(rng, false, false, 9, 0);
   ok &= test_attn_prep(rng, false, false, 2, 37);
+  Rng sliding_rng(4019);
+  ok &= test_attn_prep(sliding_rng, false, true, 19, 1017);
   ok &= test_attn_prep(rng, true, false, 7, 9000);
   ok &= test_attn_prep(rng, true, true, 7, 20000);
   ok &= test_rel_logits(rng, 21);
@@ -469,6 +720,13 @@ int main() {
   ok &= test_conv(rng, 2);
   ok &= test_conv(rng, 37);
   ok &= test_gates(rng, 5);
+  Rng gate_rng(4337);
+  for (int T : {1, 17, 64, 129}) {
+    ok &= test_fused_gates(gate_rng, 1, T, false);
+    ok &= test_fused_gates(gate_rng, 3, T, false);
+    ok &= test_fused_gates(gate_rng, 3, T, true);
+  }
+  ok &= test_fused_gates(gate_rng, 1, 1, false, true);
   ok &= test_head(rng, false);
   ok &= test_head(rng, true);
   ok &= test_gemm(rng);

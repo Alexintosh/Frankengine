@@ -60,6 +60,16 @@ __device__ __forceinline__ void cp_wait() {
   asm volatile("cp.async.wait_group %0;\n" : : "n"(Groups));
 }
 
+__device__ __forceinline__ float fast_tanh(float x) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+  float r;
+  asm("tanh.approx.f32 %0, %1;" : "=f"(r) : "f"(x));
+  return r;
+#else
+  return tanhf(x);
+#endif
+}
+
 __device__ __forceinline__ float bf_lo(uint32_t u) { return __uint_as_float(u << 16); }
 __device__ __forceinline__ float bf_hi(uint32_t u) { return __uint_as_float(u & 0xffff0000u); }
 __device__ __forceinline__ float bf2f(uint16_t u) { return __uint_as_float(uint32_t(u) << 16); }
@@ -93,6 +103,32 @@ __device__ __forceinline__ uint32_t e4m3x2_to_half2(uint16_t u) {
 // float -> E4M3 code, round to nearest even after saturating to +-448 (torch clamp + .to(float8_e4m3fn)).
 __device__ __forceinline__ uint8_t f2e4m3(float x) {
   return static_cast<uint8_t>(__nv_cvt_float_to_fp8(fminf(fmaxf(x, -448.f), 448.f), __NV_SATFINITE, __NV_E4M3));
+}
+
+// Cache stores clamp before conversion, including the fmax/fmin behavior for nonfinite inputs.
+__device__ __forceinline__ uint32_t pack_cache_e4m3_x4(float a, float b, float c, float d) {
+  return uint32_t(f2e4m3(a)) | (uint32_t(f2e4m3(b)) << 8) |
+         (uint32_t(f2e4m3(c)) << 16) | (uint32_t(f2e4m3(d)) << 24);
+}
+
+__device__ __forceinline__ float warp_max(float v) {
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+  return v;
+}
+
+__device__ __forceinline__ uint16_t f2e4m3_x2(float a, float b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+  uint16_t out;
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(out) : "f"(a), "f"(b));
+  return out;
+#else
+  return uint16_t(f2e4m3(a)) | (uint16_t(f2e4m3(b)) << 8);
+#endif
+}
+
+__device__ __forceinline__ uint32_t pack_e4m3_x4(float a, float b, float c, float d) {
+  return uint32_t(f2e4m3_x2(a, b)) | (uint32_t(f2e4m3_x2(c, d)) << 16);
 }
 
 // Swizzled [rows][Chunks x 16 B] tile: element offset (in 16-bit units) of 16-byte chunk `chunk` of `row`.

@@ -1,15 +1,20 @@
 // Prefill attention against an FP64 oracle of model.Model._attend (+ flex's sink factor and the output gate):
 // full-attention caches (BF16 and FP8 E4M3, keys past the relative extent), sliding rings (partially filled,
 // wrapped, a stale slot, chunks longer than the window), ring_gather / key_tile_bounds / ring_update.
+#include "common/scoped_env.h"
 #include "kernels/common/kv12.cuh"
 #include "kernels/prefill/prefill.h"
 #include "model/tp_layout.h"
 #include "prefill/prefill_test.h"
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <stdexcept>
+#include <string_view>
+#include <type_traits>
 #include <vector>
 
 using namespace ingine::test;
@@ -19,25 +24,31 @@ namespace pk = ingine::kernels::prefill;
 
 namespace {
 
-constexpr int HQ = 24, HK = 8, D = 128, REL = 1024, W = 1024;
-constexpr int PROJ_LD = 8664, GATE = 3072, SINK = 6528;
+constexpr int HK = 8, D = 128, REL = 1024, W = 1024;
+using ingine::model::D_REL;
+using ingine::model::TpLayout;
 
 struct Inputs {
+  TpLayout tp;
   int T = 0, pos0 = 0;
-  std::vector<uint16_t> q, rel, proj;  // [T,24,128], [T,24,1024], [T,PROJ_LD]
+  std::vector<uint16_t> q, rel, proj;  // query rows, BF16 relative logits, projection rows
 };
 
-Inputs make_inputs(Rng& rng, int T, int pos0) {
-  Inputs in;
+Inputs make_inputs(Rng& rng, int T, int pos0, int hkv = HK, bool random_logits = true) {
+  Inputs in{TpLayout(HK / hkv)};
+  const int heads = in.tp.hq_local, ld = in.tp.projection_rows(true);
+  const int gate = in.tp.weight_offset(ingine::model::SEG_GATE), sink = in.tp.weight_offset(ingine::model::SEG_SINK);
   in.T = T, in.pos0 = pos0;
-  in.q.resize(size_t(T) * HQ * D);
+  in.q.resize(size_t(T) * heads * D);
   for (auto& x : in.q) x = bf16_bits(float(rng.normal() * 1.2));
-  in.rel.resize(size_t(T) * HQ * REL);
-  for (auto& x : in.rel) x = bf16_bits(float(rng.normal() * 1.5));
-  in.proj.assign(size_t(T) * PROJ_LD, 0);
+  in.rel.resize(size_t(T) * heads * REL);
+  if (random_logits) {
+    for (auto& x : in.rel) x = bf16_bits(float(rng.normal() * 1.5));
+  }
+  in.proj.assign(size_t(T) * ld, 0);
   for (int t = 0; t < T; ++t) {
-    for (int c = 0; c < HQ * D; ++c) in.proj[size_t(t) * PROJ_LD + GATE + c] = bf16_bits(float(rng.normal()));
-    for (int h = 0; h < HQ; ++h) in.proj[size_t(t) * PROJ_LD + SINK + h] = bf16_bits(float(rng.normal() * 2.0));
+    for (int c = 0; c < heads * D; ++c) in.proj[size_t(t) * ld + gate + c] = bf16_bits(float(rng.normal()));
+    for (int h = 0; h < heads; ++h) in.proj[size_t(t) * ld + sink + h] = bf16_bits(float(rng.normal() * 2.0));
   }
   return in;
 }
@@ -59,15 +70,25 @@ void make_kv_row(Rng& rng, float* k, float* v) {
 
 // Reference output (BF16 roundings of model._visit emulated) for rows (t, h) with t % stride == 0.
 std::vector<double> oracle(const Inputs& in, const std::vector<float>& K, const std::vector<float>& V,
-                           const std::vector<int>& kpos, int window, int stride, std::vector<size_t>& index) {
+                           const std::vector<int>& kpos, int window, int stride, std::vector<size_t>& index, int fp8_tile) {
+  const int heads = in.tp.hq_local, ld = in.tp.projection_rows(true);
+  const int gate_col = in.tp.weight_offset(ingine::model::SEG_GATE), sink_col = in.tp.weight_offset(ingine::model::SEG_SINK);
   std::vector<double> out;
   const int L = int(kpos.size());
   std::vector<double> s(L);
   for (int t = 0; t < in.T; t += stride) {
     const int qp = in.pos0 + t;
-    for (int h = 0; h < HQ; ++h) {
+    for (int h = 0; h < heads; ++h) {
       const int g = h / 3;
-      const uint16_t* q = &in.q[(size_t(t) * HQ + h) * D];
+      const uint16_t* q = &in.q[(size_t(t) * heads + h) * D];
+      float query[D];
+      for (int e = 0; e < D; ++e) query[e] = bf16_val(q[e]);
+      if (fp8_tile) {
+        float amax = 0.f;
+        for (float x : query) amax = std::max(amax, std::abs(x));
+        const float inv = amax ? 448.f / amax : 0.f;
+        for (float& x : query) x = e4m3_to_float(e4m3_bits(x * inv)) * (amax * (1.f / 448.f));
+      }
       double mx = -INFINITY;
       for (int j = 0; j < L; ++j) {
         const int d = qp - kpos[j];
@@ -77,57 +98,73 @@ std::vector<double> oracle(const Inputs& in, const std::vector<float>& K, const 
           continue;
         }
         double dot = 0;
-        const float* k = &K[(size_t(j) * HK + g) * D];
-        for (int e = 0; e < D; ++e) dot += double(bf16_val(q[e])) * k[e];
-        s[j] = dot / std::sqrt(128.0) + (d < REL ? double(bf16_val(in.rel[(size_t(t) * HQ + h) * REL + d])) : 0.0);
+        const float* k = &K[(size_t(j) * in.tp.hkv_local + g) * D];
+        for (int e = 0; e < D; ++e) dot += double(query[e]) * k[e];
+        s[j] = dot / std::sqrt(128.0) + (d < REL ? double(bf16_val(in.rel[(size_t(t) * heads + h) * REL + d])) : 0.0);
         mx = std::max(mx, s[j]);
       }
-      const double sink = bf16_val(in.proj[size_t(t) * PROJ_LD + SINK + h]);
+      const double sink = bf16_val(in.proj[size_t(t) * ld + sink_col + h]);
       double z = 0;
       std::vector<double> o(D, 0.0);
+      double online_max = -INFINITY;
       for (int j = 0; j < L; ++j) {
+        if (fp8_tile && j % fp8_tile == 0) {
+          const int end = std::min(j + fp8_tile, L);
+          online_max = std::max(online_max, *std::max_element(s.begin() + j, s.begin() + end));
+        }
         if (s[j] == -INFINITY) continue;
         const double p = std::exp(s[j] - mx);
         z += p;
-        const float* v = &V[(size_t(j) * HK + g) * D];
-        for (int e = 0; e < D; ++e) o[e] += p * v[e];
+        // Only the numerator passes through E4M3, using the running maximum of this key tile.
+        double pv = p;
+        if (fp8_tile) {
+          const float scaled = float(448.0 * std::exp(s[j] - online_max));
+          pv = e4m3_to_float(e4m3_bits(scaled)) * std::exp(online_max - mx) / 448.0;
+        }
+        const float* v = &V[(size_t(j) * in.tp.hkv_local + g) * D];
+        for (int e = 0; e < D; ++e) o[e] += pv * v[e];
       }
       const double lse = mx + std::log(z);
       const double factor = 1.0 / (1.0 + std::exp(sink - lse));
       for (int e = 0; e < D; ++e) {
         const double a = rbf(o[e] / z * factor);
-        const double gate = bf16_val(in.proj[size_t(t) * PROJ_LD + GATE + h * D + e]);
+        const double gate = bf16_val(in.proj[size_t(t) * ld + gate_col + h * D + e]);
         out.push_back(a / (1.0 + std::exp(-gate)));
-        index.push_back((size_t(t) * HQ + h) * D + e);
+        index.push_back((size_t(t) * heads + h) * D + e);
       }
     }
   }
   return out;
 }
 
+bool check_oracle(const char* name, const Inputs& in, const std::vector<float>& K, const std::vector<float>& V,
+                  const std::vector<int>& kpos, int window, int stride, const std::vector<uint16_t>& bits, int fp8_tile) {
+  std::vector<size_t> index;
+  const auto ref = oracle(in, K, V, kpos, window, stride, index, fp8_tile);
+  std::vector<float> got(index.size());
+  for (size_t i = 0; i < index.size(); ++i) got[i] = bf16_val(bits[index[i]]);
+  return check_close(name, got, ref, fp8_tile ? 2.5e-2 : 1.2e-2, fp8_tile ? 2.0e-3 : 2e-4);
+}
+
 bool run_attention(const char* name, const Inputs& in, const void* k_dev, const void* v_dev, bool fp8,
                    const int* kpos_dev, const int4* bounds_dev, int L, int window, const std::vector<float>& K,
                    const std::vector<float>& V, const std::vector<int>& kpos, int stride) {
-  DeviceArray<uint16_t> q(in.q), rel(in.rel), proj(in.proj), out(size_t(in.T) * HQ * D);
+  DeviceArray<uint16_t> q(in.q), rel(in.rel), proj(in.proj), out(in.q.size());
   pk::AttnParams p;
   p.q = reinterpret_cast<const __nv_bfloat16*>(q.get());
   p.k = k_dev, p.v = v_dev, p.kv_fp8 = fp8;
   p.kpos = kpos_dev, p.bounds = bounds_dev, p.L = L;
-  p.T = in.T, p.pos0 = in.pos0, p.window = window;
+  p.T = in.T, p.pos0 = in.pos0, p.window = window, p.hkv = in.tp.hkv_local;
   p.rel = reinterpret_cast<const __nv_bfloat16*>(rel.get());
-  p.proj = reinterpret_cast<const __nv_bfloat16*>(proj.get()), p.ld = PROJ_LD;
+  p.proj = reinterpret_cast<const __nv_bfloat16*>(proj.get()), p.ld = in.tp.projection_rows(true);
   p.out = reinterpret_cast<__nv_bfloat16*>(out.get());
   pk::attention(p, nullptr);
   INGINE_TEST_CUDA(cudaDeviceSynchronize());
   const auto got_bits = out.download();
-  std::vector<size_t> index;
-  const auto ref = oracle(in, K, V, kpos, window, stride, index);
-  std::vector<float> got(index.size());
-  for (size_t i = 0; i < index.size(); ++i) got[i] = bf16_val(got_bits[index[i]]);
-  // one BF16 rounding of the output (plus a rare flip of the rounded pre-gate value) and FP16/FP8 probabilities
   const char* fp8_env = std::getenv("INGINE_PREFILL_FP8_ATTN");
-  const bool fp8_mma = fp8 && window == 0 && !kpos_dev && (!fp8_env || !*fp8_env || std::atoi(fp8_env) != 0);
-  return check_close(name, got, ref, fp8_mma ? 2.5e-2 : 1.2e-2, fp8_mma ? 2.0e-3 : 2e-4);
+  const int mode = !fp8_env || !*fp8_env ? 2 : std::atoi(fp8_env);
+  const int fp8_tile = fp8 && !kpos_dev && mode ? (mode == 2 ? 64 : 128) : 0;
+  return check_oracle(name, in, K, V, kpos, window, stride, got_bits, fp8_tile);
 }
 
 bool full_case(Rng& rng, bool fp8, int pos0, int T) {
@@ -156,6 +193,171 @@ bool full_case(Rng& rng, bool fp8, int pos0, int T) {
   char name[96];
   std::snprintf(name, sizeof name, "full %s pos0=%d T=%d", fp8 ? "fp8" : "bf16", pos0, T);
   return run_attention(name, in, kd.get(), vd.get(), fp8, nullptr, nullptr, L, 0, K, V, kpos, 1);
+}
+
+enum class RingPattern { Gathered, Wrapped, Stale, Shuffled, MultiSlab };
+
+// The device sees the same formats and positions as after ring_gather/attn_prep.
+// Evaluate sampled rows in FP64. Also check bit parity where a same-precision legacy kernel exists.
+template <bool Full, bool Fp8 = Full>
+bool tiled_bias_case(Rng& rng, int hkv, int pos0, int T, int stride, RingPattern pattern = RingPattern::Gathered) {
+  const bool stale = pattern == RingPattern::Stale;
+  const int heads = hkv * 3, L = (Full ? pos0 : W) + T;
+  Inputs in = make_inputs(rng, T, pos0, hkv, false);
+  std::vector<int> kpos(L);
+  for (int j = 0; j < L; ++j) kpos[j] = Full ? j : std::max(-1, pos0 - W + j);
+  const char* pattern_name = "";
+  if (stale) {
+    pattern_name = " stale";
+    kpos[5] = pos0 + 5;  // distant valid slot forces multiple bias slabs in one explicit key tile
+  } else if (pattern == RingPattern::Wrapped) {
+    pattern_name = " wrapped";
+    std::rotate(kpos.begin(), kpos.begin() + W - pos0 % W, kpos.begin() + W);
+  } else if (pattern == RingPattern::Shuffled) {
+    // Preserve min, max and valid count while permuting keys between the two warp loads.
+    pattern_name = " shuffled";
+    std::swap(kpos[65], kpos[126]);
+  } else if (pattern == RingPattern::MultiSlab) {
+    // Every key in tile 1 is visible, spanning 253 distances. Tile 2 is prefetched during its refills.
+    pattern_name = " multi-slab";
+    for (int j = 0; j < 64; ++j) kpos[64 + j] = pos0 - 512 + 4 * j;
+    kpos[160] = -1;
+    kpos[161] = INT_MAX;
+    kpos[162] = 0;
+  }
+
+  using Word = std::conditional_t<Fp8, uint8_t, uint16_t>;
+  std::vector<float> K(size_t(L) * hkv * D), V(K.size());
+  std::vector<Word> kb(K.size()), vb(K.size());
+  for (size_t i = 0; i < K.size(); ++i) {
+    if constexpr (Fp8) {
+      kb[i] = uint8_t((rng.next() & 0x9f) + 0x20);  // finite E4M3 codes, both signs
+      vb[i] = uint8_t((rng.next() & 0x9f) + 0x20);
+      K[i] = e4m3_to_float(kb[i]);
+      V[i] = e4m3_to_float(vb[i]);
+    } else {
+      kb[i] = bf16_bits(float(rng.uniform(-2, 2)));
+      vb[i] = __half_as_ushort(__float2half(float(rng.uniform(-2, 2))));
+      K[i] = bf16_val(kb[i]);
+      V[i] = __half2float(__ushort_as_half(vb[i]));
+    }
+  }
+  std::vector<uint16_t> relq(size_t(T) * heads * D_REL);
+  std::vector<float> weights(D_REL * REL);
+  for (auto& x : relq) x = bf16_bits(float(int(rng.next() % 33) - 16) / 16);
+  // Pack rounds these FP32 inputs to dyadic weights. Their 16-term dots are exact before the BF16 store.
+  for (auto& x : weights) x = float(int(rng.next() % 33) - 16) * (1.001f / 16);
+
+  if constexpr (Full) {
+    // Head zero gives key zero a large, observable contribution as its distance passes 1023, 1024 and 1025.
+    for (int t = 0; t < T; ++t) {
+      auto* q = in.q.data() + size_t(t) * heads * D;
+      auto* r = relq.data() + size_t(t) * heads * D_REL;
+      std::fill_n(q, D, 0);
+      std::fill_n(r, D_REL, 0);
+      q[0] = r[0] = bf16_bits(1.f);
+    }
+    weights[REL - 1] = -4.f;
+    for (int j = 0; j < L; ++j) {
+      const size_t i = size_t(j) * hkv * D;
+      K[i] = j == 0 ? 96.f : 0.f;
+      V[i] = j == 0 ? 8.f : 0.f;
+      kb[i] = e4m3_bits(K[i]);
+      vb[i] = e4m3_bits(V[i]);
+    }
+  }
+  if constexpr (!Full && Fp8) {
+    if (stale) {
+      for (int t = 0; t < T; ++t) {
+        auto* q = in.q.data() + size_t(t) * heads * D;
+        std::fill_n(q, D, 0);
+        q[0] = bf16_bits(1.f);
+      }
+      const size_t key = size_t(5) * hkv * D;
+      K[key] = 96.f;
+      V[key] = 8.f;
+      kb[key] = e4m3_bits(K[key]);
+      vb[key] = e4m3_bits(V[key]);
+    }
+  }
+  for (int t = 0; t < T; t += stride) {
+    for (int h = 0; h < heads; ++h) {
+      const size_t row = size_t(t) * heads + h;
+      for (int d = 0; d < REL; ++d) {
+        double dot = 0;
+        for (int j = 0; j < D_REL; ++j)
+          dot += double(bf16_val(relq[row * D_REL + j])) * rbf(weights[j * REL + d]);
+        in.rel[row * REL + d] = bf16_bits(float(dot));
+      }
+    }
+  }
+
+  DeviceArray<Word> k(kb), v(vb);
+  DeviceArray<uint16_t> q(in.q), proj(in.proj), rq(relq), packed(D_REL * REL);
+  DeviceArray<float> w(weights);
+  DeviceArray<int> positions(kpos);
+  DeviceArray<int4> bounds((L + 63) / 64);
+  DeviceArray<uint16_t> reference(in.q.size()), out(in.q.size());
+  pk::AttnParams p;
+  p.hkv = hkv, p.T = T, p.pos0 = pos0, p.L = L, p.window = Full ? 0 : W;
+  p.k = k.get(), p.v = v.get(), p.kv_fp8 = Fp8, p.v_fp16 = !Fp8;
+  p.q = reinterpret_cast<const __nv_bfloat16*>(q.get());
+  p.proj = reinterpret_cast<const __nv_bfloat16*>(proj.get()), p.ld = in.tp.projection_rows(true);
+  p.out = reinterpret_cast<__nv_bfloat16*>(reference.get());
+  const auto* query = reinterpret_cast<const __nv_bfloat16*>(rq.get());
+  auto* packed_weights = reinterpret_cast<__nv_bfloat16*>(packed.get());
+  pk::pack_rel_proj(w.get(), packed_weights, nullptr);
+  if constexpr (Full) {
+    DeviceArray<uint16_t> logits(size_t(T) * heads * REL);
+    auto* bias = reinterpret_cast<__nv_bfloat16*>(logits.get());
+    pk::rel_logits(query, w.get(), T, bias, nullptr, heads);
+    p.rel = bias;
+    pk::attention(p, nullptr);
+    INGINE_TEST_CUDA(cudaDeviceSynchronize());
+    p.rel = nullptr;
+  } else {
+    p.kpos = positions.get(), p.bounds = bounds.get();
+    pk::key_tile_bounds(p.kpos, L, bounds.get(), nullptr);
+    if constexpr (Fp8) {
+      const auto actual = bounds.download();
+      for (int j0 = 0; j0 < L; j0 += pk::kAttnKeyTile) {
+        int lo = INT_MAX, hi = INT_MIN, valid = 0;
+        bool ordered = true;
+        for (int j = j0; j < std::min(L, j0 + pk::kAttnKeyTile); ++j) {
+          if (kpos[j] < 0) continue;
+          lo = std::min(lo, kpos[j]), hi = std::max(hi, kpos[j]);
+          ++valid;
+          ordered &= int64_t(kpos[j]) == int64_t(kpos[j0]) + j - j0;
+        }
+        const int4 b = actual[j0 / pk::kAttnKeyTile];
+        INGINE_CHECK(b.x == lo && b.y == hi && b.w == (valid > 0));
+        INGINE_CHECK(b.z == (valid == pk::kAttnKeyTile ? (ordered ? 2 : 1) : 0));
+      }
+    }
+    p.rel_query = query, p.rel_proj = packed_weights;
+    ScopedEnv legacy(Fp8 ? "INGINE_PREFILL_SLIDING_FP8_OPT" : "INGINE_PREFILL_SLIDING_64", "0");
+    pk::attention(p, nullptr);
+  }
+  p.rel_query = query, p.rel_proj = packed_weights;
+  p.out = reinterpret_cast<__nv_bfloat16*>(out.get());
+  // Exercise the default dispatch on the empty ring and the explicit override on populated rings.
+  ScopedEnv sliding("INGINE_PREFILL_SLIDING_64", pos0 == 0 ? nullptr : "1");
+  ScopedEnv optimized("INGINE_PREFILL_SLIDING_FP8_OPT", "1");
+  pk::attention(p, nullptr);
+  INGINE_TEST_CUDA(cudaDeviceSynchronize());
+  const auto bits = out.download();
+  char name[120];
+  std::snprintf(name, sizeof name, "%s BR64 hkv=%d pos0=%d T=%d%s", Full ? "FP8 full" : (Fp8 ? "FP8 sliding" : "sliding"),
+                hkv, pos0, T, pattern_name);
+  bool ok = check_oracle(name, in, K, V, kpos, p.window, stride, bits, Fp8 ? 64 : 0);
+  const auto ref = reference.download();
+  const auto mismatch = std::mismatch(bits.begin(), bits.end(), ref.begin());
+  if (mismatch.first != bits.end()) {
+    std::printf("FAIL %s parity at %zu: got %04x expected %04x\n", name, size_t(mismatch.first - bits.begin()),
+                unsigned(*mismatch.first), unsigned(*mismatch.second));
+    ok = false;
+  }
+  return ok;
 }
 
 void kv12_case(Rng& rng, int hkv) {
@@ -308,6 +510,25 @@ bool sliding_case(Rng& rng, int pos0, int T, bool stale, int stride) {
 }  // namespace
 
 int main() {
+  // Parse through the public dispatcher before CUDA initialization, including on CPU-only build hosts.
+  constexpr struct { const char* mode; bool valid; } cases[] = {
+      {nullptr, true}, {"", true}, {"auto", true}, {"0", true}, {"1", true}, {"2", false}, {"01", false}, {"yes", false}};
+  for (const auto& [mode, valid] : cases) {
+    ScopedEnv sliding("INGINE_PREFILL_SLIDING_64", "auto");
+    ScopedEnv opt("INGINE_PREFILL_SLIDING_FP8_OPT", mode);
+    try {
+      pk::attention({}, nullptr);
+      INGINE_CHECK(false);
+    } catch (const std::invalid_argument& e) {
+      const std::string_view message(e.what());
+      INGINE_CHECK(valid ? message == "prefill attention: missing argument" :
+                           message.starts_with("INGINE_PREFILL_SLIDING_FP8_OPT "));
+    }
+  }
+  for (const char* mode : {"0", "1"}) {
+    ScopedEnv fp8("INGINE_PREFILL_FP8_ATTN", mode);
+    INGINE_CHECK(!pk::full_attn_rel_supported(true, false, false));
+  }
   if (skip_without_gpu()) return kSkip;
   Rng rng(1234);
   bool ok = true;
@@ -319,6 +540,31 @@ int main() {
   ok &= sliding_case(rng, 0, 50, false, 1);
   ok &= sliding_case(rng, 700, 300, false, 3);
   ok &= sliding_case(rng, 5000, 1100, true, 7);
+  {
+    ScopedEnv fp8("INGINE_PREFILL_FP8_ATTN", "2");
+    INGINE_CHECK(pk::full_attn_rel_supported(true, false, false));
+    INGINE_CHECK(!pk::full_attn_rel_supported(false, false, false));
+    INGINE_CHECK(!pk::full_attn_rel_supported(true, true, false));
+    INGINE_CHECK(!pk::full_attn_rel_supported(true, false, true));
+    Rng sliding_rng(4064), parity_rng(4564);
+    for (int hkv : {HK, HK / 2}) {
+      ok &= tiled_bias_case<true>(rng, hkv, 0, 71, 1);
+      ok &= tiled_bias_case<true>(rng, hkv, 1000, 100, 1);
+      ok &= tiled_bias_case<true>(rng, hkv, 2048, 129, 8);
+      ok &= tiled_bias_case<false>(rng, hkv, 0, 50, 1);
+      ok &= tiled_bias_case<false>(rng, hkv, 700, 73, 3);
+      ok &= tiled_bias_case<false>(rng, hkv, 5000, 97, 4);
+      ok &= tiled_bias_case<false>(rng, hkv, 5000, 1057, 32, RingPattern::Stale);
+      ok &= tiled_bias_case<false, true>(sliding_rng, hkv, 0, 50, 1);
+      ok &= tiled_bias_case<false, true>(sliding_rng, hkv, 700, 73, 3);
+      ok &= tiled_bias_case<false, true>(sliding_rng, hkv, 5000, 97, 4);
+      ok &= tiled_bias_case<false, true>(parity_rng, hkv, 5000, 43, 8, RingPattern::Wrapped);
+      ok &= tiled_bias_case<false, true>(parity_rng, hkv, 2048, 512, 32);
+      ok &= tiled_bias_case<false, true>(parity_rng, hkv, 2048, 43, 8, RingPattern::Shuffled);
+      ok &= tiled_bias_case<false, true>(parity_rng, hkv, 131072, 43, 8, RingPattern::MultiSlab);
+      ok &= tiled_bias_case<false, true>(sliding_rng, hkv, 5000, 1057, 32, RingPattern::Stale);
+    }
+  }
   std::printf("%s\n", ok ? "ALL PASS" : "SOME FAILED");
   return ok ? 0 : 1;
 }
