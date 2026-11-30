@@ -211,6 +211,7 @@ __device__ __forceinline__ unsigned width_index(const Widths& widths, int m) {
 }
 
 __device__ int choose_width(const float* conf, float threshold, const Widths& widths, int slots) {
+  if (!conf || widths.n < 1 || widths.n > kMaxDecodeWidth) return widths.w[0];
   int lead = 0;
   while (lead < slots && conf[lead] > threshold) ++lead;
   for (int i = 0; i < widths.n; ++i)
@@ -219,7 +220,7 @@ __device__ int choose_width(const float* conf, float threshold, const Widths& wi
 }
 
 __device__ int choose_width_dp(const float* conf, const Widths& widths, const DpWidthPolicy& dp, int slots) {
-  if (widths.n < 1 || widths.n > kMaxDecodeWidth) return widths.w[0];
+  if (!conf || widths.n < 1 || widths.n > kMaxDecodeWidth) return widths.w[0];
   float expected[kMaxDecodeWidth + 1];
   expected[1] = 1.f;
   float survival = 1.f;

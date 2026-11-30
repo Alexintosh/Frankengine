@@ -456,7 +456,10 @@ void dp_width_policy_reference() {
   check({4, {-1, 2, 8, 9}}, dp, 0);
   check({2, {-1, 9}}, dp, 0);
   check({}, dp, 0);
-  verify_proposal(nullptr, ids.data, threshold, {9, {2}}, 0, proposal.data, stream, dp);
+  verify_proposal(nullptr, ids.data, threshold, {17, {2}}, 0, proposal.data, stream, dp);
+  INGINE_TEST_CUDA(cudaStreamSynchronize(stream));
+  INGINE_CHECK(proposal.download().front().width == 2);
+  verify_proposal(nullptr, ids.data, threshold, {1, {2}}, 0, proposal.data, stream, dp);
   INGINE_TEST_CUDA(cudaStreamSynchronize(stream));
   INGINE_CHECK(proposal.download().front().width == 2);
   // Cancellation must also work before any drafts or confidence are available.
