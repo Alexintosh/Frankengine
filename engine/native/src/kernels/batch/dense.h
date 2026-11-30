@@ -126,6 +126,7 @@ class TunedGemm {
   void settle_deferred_timings() {
     if (deferred_timings_) collect_timings();
   }
+  int sm_count() const noexcept { return sms_; }
   bool capturing() const noexcept { return capturing_; }
 
   // the M an algorithm group is measured at (M rounded up: 8, 16, 32, 48, 64, 96, ..., 256, 320, ..., multiples of

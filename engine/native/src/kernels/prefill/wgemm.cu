@@ -152,41 +152,6 @@ __device__ __forceinline__ uint32_t cvt_e2m1x8(const float (&v)[8]) {
   return r;
 }
 
-__device__ __forceinline__ uint32_t cvt_e4m3x4(float v0, float v1, float v2, float v3) {
-  const __nv_fp8x2_storage_t lo = __nv_cvt_float2_to_fp8x2(make_float2(v0, v1), __NV_SATFINITE, __NV_E4M3);
-  const __nv_fp8x2_storage_t hi = __nv_cvt_float2_to_fp8x2(make_float2(v2, v3), __NV_SATFINITE, __NV_E4M3);
-  return uint32_t(lo) | (uint32_t(hi) << 16);
-}
-
-__device__ __forceinline__ int mx_exp(float amax) {
-  if (!(amax > 0.f)) return -127;
-  int ex;
-  const float m = frexpf(__fdiv_rn(amax, 448.f), &ex);
-  return max(m == 0.5f ? ex - 1 : ex, -127);
-}
-
-__device__ __forceinline__ float mx_inv(int e) { return __int_as_float((127 - e) << 23); }
-
-template <int TidB>
-__device__ __forceinline__ void mma_nvfp4(float (&d)[4], const unsigned (&a)[4], unsigned b0, unsigned b1,
-                                          unsigned sfa, unsigned sfb) {
-  asm volatile(
-      "mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::4X.f32.e2m1.e2m1.f32.ue4m3 "
-      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {0, 0}, %11, {0, %12};\n"
-      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb), "n"(TidB));
-}
-
-template <int ByteId, int TidB>
-__device__ __forceinline__ void mma_mxfp8(float (&d)[4], const unsigned (&a)[4], unsigned b0, unsigned b1,
-                                          unsigned sfa, unsigned sfb) {
-  asm volatile(
-      "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0 "
-      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {%12, 0}, %11, {%12, %13};\n"
-      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb), "n"(ByteId), "n"(TidB));
-}
-
 __device__ __forceinline__ int swz_w128(int r, int c16) { return (r << 7) + ((c16 ^ (r & 7)) << 4); }
 __device__ __forceinline__ int swz_a32(int r, int c16) { return (r << 5) + ((c16 ^ ((r >> 2) & 1)) << 4); }
 __device__ __forceinline__ int swz_a64(int r, int c16) { return (r << 6) + ((c16 ^ ((r >> 1) & 3)) << 4); }
@@ -1204,15 +1169,8 @@ void launch_rows(GemmArgs g, int a_rows, int T, cudaStream_t stream) {
   } else if (use_native) {
     g.tile_group = configured_tile_group();
   }
-  if (use_native && g.a) {
-    if constexpr (FMT == FMT_NVFP4) {
-      constexpr int threads = (K / 16 + 31) / 32 * 32;
-      quantize_nvfp4_rows_kernel<K><<<a_rows, threads, 0, stream>>>(g.a, g.w.a_codes, g.w.a_scales, g.w.a_factors);
-    } else {
-      constexpr int threads = (K / 32 + 31) / 32 * 32;
-      quantize_mxfp8_rows_kernel<K><<<a_rows, threads, 0, stream>>>(g.a, g.w.a_codes, g.w.a_scales);
-    }
-  }
+  if (use_native && g.a)
+    quantize_moe_rows(reinterpret_cast<const __nv_bfloat16*>(g.a), a_rows, K, FMT, g.w, stream);
   launch_row_tiles<FMT, MODE, K, I>(g, tr, moe_max_tiles(T, tr), use_native, stream);
 }
 
@@ -1245,6 +1203,25 @@ void launch_gate_up(const MoeExperts& e, const GemmArgs& g, int T, cudaStream_t 
 }
 
 }  // namespace
+
+void quantize_moe_rows(const __nv_bfloat16* src, int rows, int width, int fmt, const MoeWork& work,
+                       cudaStream_t stream) {
+  auto launch = [&]<int K>() {
+    const auto* bits = reinterpret_cast<const uint16_t*>(src);
+    if (fmt == FMT_NVFP4)
+      quantize_nvfp4_rows_kernel<K><<<rows, ((K / 16 + 31) / 32) * 32, 0, stream>>>(
+          bits, work.a_codes, work.a_scales, work.a_factors);
+    else
+      quantize_mxfp8_rows_kernel<K><<<rows, ((K / 32 + 31) / 32) * 32, 0, stream>>>(
+          bits, work.a_codes, work.a_scales);
+  };
+  switch (width) {
+    case kHidden: launch.template operator()<kHidden>(); break;
+    case kInter: launch.template operator()<kInter>(); break;
+    case kInter / 2: launch.template operator()<kInter / 2>(); break;
+    default: throw std::invalid_argument("unsupported MoE quantization width");
+  }
+}
 
 bool moe_fused_combine_enabled(bool tp) {
   configured_combine_gn();  // Validate launch settings before allocating prefill scratch.

@@ -39,6 +39,8 @@ class BatchTimeline {
         capture == cudaStreamCaptureStatusActive ? cudaEventRecordExternal : cudaEventRecordDefault;
     CUDA_CHECK(cudaEventRecordWithFlags(events_[used_++], s, flags));
   }
+  std::size_t marker_count() const { return used_; }
+  void resume_after_prefix(std::size_t markers) { used_ = markers; }
   void collect(std::map<std::string, double>& ms, bool skipped_head) const {
     // A cached graph re-records these same external events. Drain this launch before reading them.
     CUDA_CHECK(cudaStreamSynchronize(stream_));
@@ -61,7 +63,14 @@ struct BatchProfile {
   struct Phase {
     std::map<std::string, std::map<std::string, double>> ms;
     std::map<std::string, int> graph_hits, graph_misses, graph_bypassed;
-    struct Call { std::string body; int n, rows, head_rows; };
+    struct Call {
+      std::string body;
+      int n, rows, head_rows, executed_head_rows;
+      const char* moe_backend = nullptr;
+      int moe_tile = 0, native_weight_rows = 0;
+    };
+    int propose_captures = 0, propose_first_sightings = 0, propose_cap_bypasses = 0, propose_padded_rows = 0;
+    double propose_capture_ms = 0.;
     std::vector<Call> calls;
     struct Step { int n, target_rows, accepted_drafts; };
     std::vector<Step> steps;
@@ -92,10 +101,10 @@ struct BatchProfile {
     timeline.collect(phases[phase].ms[name], skipped_head);
     sample_memory();
   }
-  void body(const BatchTimeline& timeline, const char* name, int n, int rows, int head_rows, bool eligible, bool cache_hit) {
+  void body(const BatchTimeline& timeline, const char* name, int n, int rows, int head_rows, bool eligible, bool cache_hit, int executed_head_rows = -1) {
     collect(timeline, name, head_rows == 0);
     auto& p = phases[phase];
-    p.calls.push_back({name, n, rows, head_rows});
+    p.calls.push_back({name, n, rows, head_rows, executed_head_rows < 0 ? head_rows : executed_head_rows});
     if (!eligible) ++p.graph_bypassed[name];
     else if (cache_hit) ++p.graph_hits[name];
     else ++p.graph_misses[name];

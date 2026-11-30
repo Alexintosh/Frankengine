@@ -47,7 +47,7 @@ void quantize_fp8_rows(const __nv_bfloat16* x, int ldx, int M, int K, uint8_t* q
 // C[M, N] (row-major, ldc, bf16 or fp32) = (A_q[M, K] * a_scale[M]) . (B_q[N, K] * b_scale[N])^T.
 void fp8_dense_gemm(const uint8_t* A_q, const float* a_scale, int lda,
                     const void* B_q, const float* b_scale, int ldb,
-                    void* C, int ldc, bool c_fp32, int M, int N, int K, cudaStream_t stream);
+                    void* C, int ldc, bool c_fp32, int M, int N, int K, cudaStream_t stream, int sm_count = 48);
 
 // ------------------------------------------------------------------------------------------- attention
 
@@ -181,6 +181,9 @@ void gate_apply(const float* h, const float* msg, const float* f, const float* g
                 __nv_bfloat16* out, cudaStream_t stream);
 void gate_apply_bf16(const float* h, const float* msg, const __nv_bfloat16* f, const __nv_bfloat16* g,
                      const float* norm_w, int T, __nv_bfloat16* out, cudaStream_t stream);
+void gate_fg_apply_bf16(GateRowsBf16 rows, int G, const __nv_bfloat16* g16, const __nv_bfloat16* w_forget,
+                        const __nv_bfloat16* w_gain, const float* norm_w, int T, __nv_bfloat16* out,
+                        int sm_count, cudaStream_t stream);
 // Fused BF16 Tensor Core forget/gain projection + tanh gate + RMSNorm (eliminates fpre/gpre DRAM round-trip):
 // g16 [T, 64] bf16, w_forget/w_gain [H, 64] bf16, h/msg [T, H] bf16, norm_w [H] fp32 -> out [T, H] bf16.
 void gate_fg_apply_bf16(const __nv_bfloat16* g16, const __nv_bfloat16* w_forget, const __nv_bfloat16* w_gain,
@@ -206,6 +209,9 @@ struct MoeWork {
   int tile_rows = 0;          // per-call override; zero uses the Prefiller policy
   bool force_native = false;  // BatchDecoder has an independent, opt-in numerical policy
 };
+void quantize_moe_rows(const __nv_bfloat16* src, int rows, int width, int fmt, const MoeWork& work,
+                       cudaStream_t stream);
+
 // Validates the MoE launch settings. Auto enables fused combine on TP=2.
 // INGINE_PREFILL_MOE_GROUP_T groups native non-combine row tiles for L2 reuse:
 // auto/empty = 8, 0/1 = row-major, 2..64 = explicit group size.

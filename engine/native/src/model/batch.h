@@ -175,6 +175,8 @@ class BatchDecoder {
   bool batch_fp8_dense_ = false;
   bool batch_pico12_gemm_ = false;
   bool batch_gate_fuse_ = false;
+  bool batch_native_moe_ = false;
+  int native_rows_ = 128;
   bool batch_tc_moe_ = false, batch_fused_combine_ = false;
   int batch_tc_tile_ = 0, batch_tc_min_t_ = 1;
   std::uint8_t *a_codes_ = nullptr, *a_scales_ = nullptr;

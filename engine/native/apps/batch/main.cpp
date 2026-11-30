@@ -358,15 +358,27 @@ int main(int argc, char** argv) {
           phase_report["graph_hits"] = phase.graph_hits;
           phase_report["graph_misses"] = phase.graph_misses;
           phase_report["graph_bypassed"] = phase.graph_bypassed;
+          phase_report["dflash2_captures"] = phase.propose_captures;
+          phase_report["dflash2_capture_ms"] = phase.propose_capture_ms;
+          phase_report["dflash2_first_sightings"] = phase.propose_first_sightings;
+          phase_report["dflash2_cache_cap_bypasses"] = phase.propose_cap_bypasses;
+          phase_report["dflash2_padded_rows"] = phase.propose_padded_rows;
           phase_report["proposed_drafts"] = phase.proposed_drafts;
           for (const auto& step : phase.steps)
             phase_report["target_steps"].push_back({{"n", step.n}, {"T", step.target_rows},
                                                     {"accepted_drafts", step.accepted_drafts}});
           phase_report["verified_drafts"] = phase.verified_drafts;
           phase_report["accepted_drafts"] = phase.accepted_drafts;
-          for (const auto& call : phase.calls)
+          for (const auto& call : phase.calls) {
             phase_report["calls"].push_back({{"body", call.body}, {"n", call.n}, {"T", call.rows},
-                                             {"head_rows", call.head_rows}});
+                                             {"head_rows", call.head_rows}, {"executed_head_rows", call.executed_head_rows}});
+            if (call.moe_backend) {
+              auto& entry = phase_report["calls"].back();
+              entry["moe_backend"] = call.moe_backend;
+              entry["moe_tile"] = call.moe_tile;
+              if (call.native_weight_rows) entry["native_weight_rows"] = call.native_weight_rows;
+            }
+          }
           if (phase.active_experts.count) {
             auto range = [](const m::BatchProfile::Phase::Range& r) -> nlohmann::json {
               return {{"min", r.min}, {"mean", r.sum / r.count}, {"max", r.max}, {"visits", r.count}};

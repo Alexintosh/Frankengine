@@ -9,7 +9,10 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <numeric>
+#include <string_view>
+#include <cstring>
 
 namespace {
 using namespace ingine;
@@ -50,7 +53,13 @@ void commit_rounding_example() {
 struct Prediction {
   std::vector<int> tokens, ids, picked;
   std::vector<float> confidence, probabilities;
-  bool operator==(const Prediction&) const = default;
+  bool operator==(const Prediction& rhs) const {
+    auto bits_equal = [](const auto& a, const auto& b) {
+      return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+    };
+    return tokens == rhs.tokens && ids == rhs.ids && picked == rhs.picked &&
+           bits_equal(confidence, rhs.confidence) && bits_equal(probabilities, rhs.probabilities);
+  }
 };
 struct Result {
   std::vector<Prediction> drafts;
@@ -104,6 +113,85 @@ Result collect(const std::filesystem::path& dir, const Weights& w, const __nv_bf
   return r;
 }
 
+// Alternate between the two row buckets at n=5. Every key after warmup is
+// reused with new metadata, including changes in the live softmax split width.
+Result replay_schedule(const std::filesystem::path& dir, const Weights& w, const __nv_bfloat16* taps,
+                       cudaStream_t stream, bool graph, bool fused, bool shortlist, bool fp8_kv) {
+  constexpr int n = 5, filled = 2;
+  ScopedEnv gr("INGINE_BATCH_DFLASH2_GRAPH", graph ? "1" : "0");
+  ScopedEnv ops("INGINE_BATCH_DFLASH2_FUSED_OPS", fused ? "1" : "0");
+  ScopedEnv sel("INGINE_BATCH_DFLASH2_FUSED_SELECTOR", fused ? "0" : "1");
+  ScopedEnv sl("INGINE_BATCH_DFLASH2_SHORTLIST", shortlist ? "1" : "0");
+  ScopedEnv cm("INGINE_BATCH_DFLASH2_FUSED_COMMIT", "0");
+  BatchProfile profile;
+  BatchDFlash2 draft(dir, w, n, n, stream, BatchDFlash2::Precision::MXFP8, fp8_kv, nullptr, nullptr, &profile);
+  const int count = 256;
+  for (int i = 0; i < W; i += count) {
+    const int64_t start = W - 3 + i;
+    draft.commit(1, &filled, &start, &count, taps);
+  }
+  Result result;
+  for (int key = 0; key < 2; ++key) {
+    auto ring = draft.slot_ring(filled, key != 0);
+    result.rings[key] = read(ring.data(), ring.size(), stream);
+  }
+  constexpr int totals[] = {31, 33, 32, 35, 31, 34, 32, 33, 31, 35, 32, 34, 31, 33, 32, 35};
+  constexpr int keys[] = {2047, 2048, 2049, 2055, 1025, 1300, 2049, 2047};
+  constexpr int rounds = 3 * std::size(totals);
+  int expected_padding = 0;
+  for (int round = 0; round < rounds; ++round) {
+    const int rows = totals[round % std::size(totals)];
+    const int cap = rows <= 32 ? 32 : n * G;
+    expected_padding += cap - rows;
+    std::array<int, n> active, budgets, anchors;
+    std::array<int64_t, n> pos;
+    std::array<float, n> temps;
+    for (int i = 0; i < n; ++i) {
+      active[i] = (i + round) % n;
+      pos[i] = active[i] == filled ? W - 3 + keys[round % std::size(keys)] - BatchDFlash2::BLOCK : i + round;
+      budgets[i] = G;
+      anchors[i] = 811 + 7 * round + i;
+      temps[i] = (round + i) % 3 ? .65f + .01f * i : 0.f;
+    }
+    budgets[round % n] -= n * G - rows;
+    const auto scratch = batch_dflash2_detail::ProposeScratch::inspect(draft);
+    if (graph) {
+      // Invalid sequence IDs and NaNs make stale tail consumption observable.
+      auto poison = [&](auto span) { INGINE_TEST_CUDA(cudaMemsetAsync(span.data(), 0xff, span.size_bytes(), stream)); };
+      poison(scratch.metadata);
+      poison(scratch.partial_ml);
+      poison(scratch.partial_o);
+      poison(scratch.hidden);
+    }
+    const auto out = draft.propose(n, active.data(), anchors.data(), pos.data(), budgets.data(), temps.data(),
+                                   193 + round);
+    result.drafts.push_back({read(out.tokens, n * G, stream), read(out.support_ids, n * G * 16, stream),
+                             read(out.support_picked, n * G, stream), read(out.conf, n * G, stream),
+                             read(out.support_probs, n * G * 16, stream)});
+    if (graph) {
+      if (cap > rows) {
+        auto tail = read(scratch.hidden.data() + rows * HIDDEN, (cap - rows) * HIDDEN, stream);
+        for (auto value : tail) INGINE_CHECK(std::bit_cast<uint16_t>(value) == 0);
+      }
+    }
+    auto& p = result.drafts.back();
+    for (int i = 0; i < n; ++i) for (int e = budgets[i]; e < G; ++e) {
+      int r = i * G + e;
+      INGINE_CHECK(p.tokens[r] == 0 && p.confidence[r] == 0 && p.picked[r] == 0);
+      for (int j = 0; j < 16; ++j)
+        INGINE_CHECK(p.ids[16 * r + j] == -1 && p.probabilities[16 * r + j] == 0.f);
+    }
+  }
+  if (graph) {
+    auto& phase = profile.phases[profile.phase];
+    INGINE_CHECK(phase.propose_captures == 2 && phase.propose_first_sightings == 2);
+    const int hits = phase.graph_hits["dflash2"];
+    INGINE_CHECK(hits == rounds - 4 && hits * 10 > rounds * 9);
+    INGINE_CHECK(phase.propose_padded_rows == expected_padding);
+  }
+  return result;
+}
+
 void compare_commit(const Result& ref, const Result& packed) {
   size_t differences = 0;
   for (int seq = 0; seq < 2; ++seq) for (int kind = 0; kind < 2; ++kind) {
@@ -128,7 +216,30 @@ void compare_commit(const Result& ref, const Result& packed) {
 }
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  if (argc == 2 && std::string_view(argv[1]) == "--shapes") {
+    using batch_dflash2_detail::propose_shape;
+    for (int n = 1; n <= 128; ++n) {
+      int target = std::clamp((128 + n - 1) / n, 1, 32);
+      for (int k = 8; k <= W + 7; ++k) {
+        const auto eager = propose_shape(n, n, k, false), graph = propose_shape(n, n, k, true);
+        int live = 32;
+        while (live * target < k) live += 32;
+        int bucket = 128;
+        while (bucket < k) bucket = std::min(2 * bucket, W + 7);
+        INGINE_CHECK(graph.live_chunk_keys == live && eager.live_chunk_keys == live);
+        INGINE_CHECK(eager.chunk_capacity == (k + live - 1) / live);
+        INGINE_CHECK(graph.chunk_capacity == std::min(target, (bucket + 31) / 32));
+        INGINE_CHECK(eager.chunk_capacity <= graph.chunk_capacity && graph.chunk_capacity <= 32);
+      }
+      for (int r = n; r <= G * n; ++r) {
+        const int cap = propose_shape(n, r, 8, true).row_capacity;
+        INGINE_CHECK(cap == std::min(G * n, ((r + 31) / 32) * 32));
+        INGINE_CHECK(r <= cap && cap - r <= 31 && (r <= 32) == (cap <= 32));
+      }
+    }
+    return 0;
+  }
   if (skip_without_gpu()) return kSkip;
   commit_rounding_example();
   const char* target_env = std::getenv("INGINE_MODEL_DIR"), *draft_env = std::getenv("INKLING_DFLASH2_DIR");
@@ -167,5 +278,10 @@ int main() {
   const auto packed = collect(dir, w, device.get(), s, true, true, false, true, true);
   compare_commit(baseline, packed);
   INGINE_CHECK(collect(dir, w, device.get(), s, true, true, true, true, true).drafts == packed.drafts);
+  for (bool fused : {false, true}) {
+    const auto eager = replay_schedule(dir, w, device.get(), s, false, fused, fused, !fused);
+    const auto replay = replay_schedule(dir, w, device.get(), s, true, fused, fused, !fused);
+    INGINE_CHECK(eager.drafts == replay.drafts && eager.rings == replay.rings);
+  }
   INGINE_TEST_CUDA(cudaStreamDestroy(s));
 }

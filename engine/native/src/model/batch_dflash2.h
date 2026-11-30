@@ -3,6 +3,7 @@
 #pragma once
 
 #include "kernels/head/nvfp4_head.h"
+#include "kernels/draft/dflash2_selector.h"
 #include "model/model_data.h"
 
 #include <cuda_bf16.h>
@@ -13,6 +14,30 @@
 #include <filesystem>
 #include <memory>
 #include <span>
+
+namespace ingine::model { class BatchDFlash2; }
+
+namespace ingine::model::batch_dflash2_detail {
+struct ProposeShape {
+  int row_capacity, chunk_capacity, live_chunk_keys;
+};
+ProposeShape propose_shape(int n, int rows, int max_keys, bool bucketed);
+
+// Device spans used by the replay fixture to detect stale reads and unwritten padding.
+struct ProposeScratch {
+  std::span<int> metadata;
+  std::span<float> partial_o, partial_ml;
+  std::span<__nv_bfloat16> hidden;
+  static ProposeScratch inspect(BatchDFlash2& draft);
+};
+std::size_t selector_lattice_elements(int total_rows);
+void launch_selector(int n, int total_rows, const std::int32_t* ids, const float* unary,
+                     const __nv_bfloat16* projected, const __nv_bfloat16* pred, const __nv_bfloat16* succ,
+                     const std::int32_t* anchors, const std::int32_t* row_map, const std::int32_t* prop_off,
+                     const std::int32_t* prop_cnt, const float* temps, const std::uint64_t* seed, bool cumulative,
+                     float* lattice, std::int32_t* tokens, float* confidence, kernels::draft::DFlash2Support support,
+                     cudaStream_t stream, const int* live_rows = nullptr);
+}  // namespace ingine::model::batch_dflash2_detail
 
 namespace ingine::model {
 
@@ -93,6 +118,7 @@ class BatchDFlash2 {
   static bool default_kv_fp8();
 
  private:
+  friend struct batch_dflash2_detail::ProposeScratch;
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

@@ -212,7 +212,24 @@ BatchDecoder::BatchDecoder(const Weights& w, const Ablation& abl, BatchState& st
   if (tp_ && !tp_->agree(tc, stream_))
     throw std::invalid_argument("BatchDecoder: TP ranks disagree on INGINE_BATCH_TC_MOE");
   if (tc != 0 && tc != 1) throw std::invalid_argument("INGINE_BATCH_TC_MOE must be 0 or 1");
+  const char* native_env = std::getenv("INGINE_BATCH_MOE_NATIVE");
+  const int native = !native_env || !*native_env || std::strcmp(native_env, "0") == 0 ? 0 :
+                     std::strcmp(native_env, "1") == 0 ? 1 : -1;
+  if (tp_ && !tp_->agree(native, stream_))
+    throw std::invalid_argument("BatchDecoder: TP ranks disagree on INGINE_BATCH_MOE_NATIVE");
+  if (native < 0) throw std::invalid_argument("INGINE_BATCH_MOE_NATIVE must be 0 or 1");
+  batch_native_moe_ = native == 1;
   batch_tc_moe_ = tc == 1;
+  if (batch_native_moe_ || batch_tc_moe_) {
+    const bool supported = kb::native_moe_supported();
+    if ((tp_ && !tp_->agree(int(supported), stream_)) || !supported)
+      throw std::runtime_error("native batch MoE requires compiled SM120+ kernels on every device");
+  }
+  if (batch_native_moe_) {
+    native_rows_ = setting("INGINE_BATCH_MOE_NATIVE_ROWS", 128, [](int r) { return r == 64 || r == 128; });
+    if ((tp_ && !tp_->agree(native_rows_, stream_)) || native_rows_ < 0)
+      throw std::invalid_argument("native batch MoE requires matching 64 or 128 rows");
+  }
   if (batch_tc_moe_) {
     batch_tc_tile_ = setting("INGINE_BATCH_TC_MOE_TILE", 0, [](int x) { return x == 32 || x == 128; });
     batch_tc_min_t_ = setting("INGINE_BATCH_TC_MOE_MIN_T", 1, [](int x) { return x > 0; });
@@ -223,11 +240,13 @@ BatchDecoder::BatchDecoder(const Weights& w, const Ablation& abl, BatchState& st
     const int fused = tp_ ? 0 : setting("INGINE_BATCH_FUSED_COMBINE", 0, toggle);
     if (fused != 0 && fused != 1) throw std::invalid_argument("INGINE_BATCH_FUSED_COMBINE must be 0 or 1");
     batch_fused_combine_ = fused == 1;
+    cursors_ = i32(EXPERTS);
+    if (batch_fused_combine_) down_acc_ = f32(N * H);
+  }
+  if (batch_native_moe_ || batch_tc_moe_) {
     a_codes_ = static_cast<std::uint8_t*>(alloc(std::max(N * H, N * TOP_K * layout_.I_local)));
     a_scales_ = static_cast<std::uint8_t*>(alloc(std::max(N * (H / 16), N * TOP_K * ((layout_.I_local / 16 + 3) / 4 * 4))));
     a_factors_ = f32(N * TOP_K);
-    cursors_ = i32(EXPERTS);
-    if (batch_fused_combine_) down_acc_ = f32(N * H);
   }
   const int tile_capacity = std::max(kb::moe_tiles_capacity(int(N)), pk::moe_tiles_capacity(int(N)));
   tiles_ = static_cast<int4*>(alloc(std::size_t(tile_capacity) * sizeof(int4)));
@@ -568,9 +587,13 @@ std::span<const std::int32_t> BatchDecoder::enqueue(int n, const std::int32_t* m
 
   if (profile_) {
     profile_->body(profile_->decoder, "decoder", n, T, head_rows, can_graph, graph_hit);
+    const bool tc = batch_tc_moe_ && T >= batch_tc_min_t_;
+    const int tr = tc ? (batch_tc_tile_ ? batch_tc_tile_ : T <= 512 ? 32 : 128) : kb::moe_tile_rows(T);
+    auto& call = profile_->phases[profile_->phase].calls.back();
+    call.moe_backend = tc ? "prefill_tc" : batch_native_moe_ ? "batch_native" : "batch";
+    call.moe_tile = tr;
+    call.native_weight_rows = !tc && batch_native_moe_ ? native_rows_ : 0;
     if (route_profile_.data()) {
-      const int tr = batch_tc_moe_ && T >= batch_tc_min_t_ ?
-          (batch_tc_tile_ ? batch_tc_tile_ : T <= 512 ? 32 : 128) : kb::moe_tile_rows(T);
       auto& phase = profile_->phases[profile_->phase];
       for (int v = 0; v < st_.loopcd.visits(); ++v) {
         const int* counts = static_cast<const int*>(route_profile_.data()) + v * EXPERTS;
@@ -618,6 +641,10 @@ void BatchDecoder::run_body(int n, int T, int M, bool verify, std::uint64_t seed
   const float* mlp_dirs = f32p(abl_.mlp_dirs);
   const float* mlp_w = f32p(abl_.mlp_w);
   const State s0 = st_.view(0);
+
+  const bool prefill_tc = batch_tc_moe_ && T >= batch_tc_min_t_;
+  const bool batch_native = batch_native_moe_ && !prefill_tc;
+  const int tile = prefill_tc ? (batch_tc_tile_ ? batch_tc_tile_ : T <= 512 ? 32 : 128) : kb::moe_tile_rows(T);
 
   auto mix = [&](const std::vector<const float*>& blocks, const float* base, const float* write, const float* abl_r,
                  const float* abl_w, float* partial_out, const float* queries, int Q, const float* norm_w,
@@ -668,11 +695,7 @@ void BatchDecoder::run_body(int n, int T, int M, bool verify, std::uint64_t seed
                         const Tensor& gain16, const float* norm_w, __nv_bfloat16* out) {
     pk::gate_inputs_bf16(rows, G, T, gin_, s);
     gate_down(G, down);
-    for (int g = 0; g < G; ++g) {
-      const std::size_t weight_offset = std::size_t(g) * H * GATE_RANK;
-      pk::gate_fg_apply_bf16(g16_ + g * TG, bf16p(forget16) + weight_offset, bf16p(gain16) + weight_offset,
-                            rows.h[g], rows.msg[g], norm_w + std::size_t(g) * H, T, out + g * slab, s);
-    }
+    pk::gate_fg_apply_bf16(rows, G, g16_, bf16p(forget16), bf16p(gain16), norm_w, T, out, gemm_->sm_count(), s);
   };
 
   if (profile_) profile_->decoder.begin(s, "other");
@@ -846,7 +869,7 @@ void BatchDecoder::run_body(int n, int T, int M, bool verify, std::uint64_t seed
       auto project = [&](int input, int offset, int rows) {
         pk::fp8_dense_gemm(xin_fp8_q_ + input * slab, xin_fp8_s_ + std::size_t(input) * T, H,
                            wp + std::size_t(offset) * H, wp_scale + offset, H, proj16_ + offset, R, false,
-                           T, rows, H, s);
+                           T, rows, H, s, gemm_->sm_count());
       };
       if (single) {
         project(0, 0, R);
@@ -954,7 +977,7 @@ void BatchDecoder::run_body(int n, int T, int M, bool verify, std::uint64_t seed
     if (batch_fp8_dense_ && layer.wo.fp8()) {
       pk::quantize_fp8_rows(attn_out_, q, T, q, attn_fp8_q_, attn_fp8_s_, s);
       pk::fp8_dense_gemm(attn_fp8_q_, attn_fp8_s_, q, layer.wo.w.data, f32p(layer.wo.scale), q, wo_prod, H, wo_fp32,
-                         T, H, q, s);
+                         T, H, q, s, gemm_->sm_count());
     } else if (batch_pico12_gemm_ && layer.wo.is_pico12) {
       kb::pico12_gemm(attn_out_, q, layer.wo.w.data, *layer.wo.matrix().pico12, 0, wo_prod, H, wo_fp32, T, H, q, s);
     } else {
@@ -993,35 +1016,41 @@ void BatchDecoder::run_body(int n, int T, int M, bool verify, std::uint64_t seed
     if (profile_) profile_->decoder.mark(s, "moe");
     // ---- routed experts (model._moe_grouped) + post-MLP conv (each slot's state)
     gemm_->run(xm_, H, bf16p(layer.router_bf16), H, router_logits_, EXPERTS, true, T, EXPERTS, H, s);
-    const bool native = batch_tc_moe_ && T >= batch_tc_min_t_;
-    const int tile = batch_tc_tile_ ? batch_tc_tile_ : (T <= 512 ? 32 : 128);
     const pk::MoeWork work{counts_, tiles_n_, tiles_, pair_token_, pair_dst_, a_codes_, a_scales_,
-                           a_factors_, cursors_, tile, native};
+                           a_factors_, cursors_, tile, prefill_tc};
     const Experts& ex = layer.experts;
     const pk::MoeExperts me{ex.fmt == ExpertFormat::NVFP4 ? 0 : 1, ex.w13.data, ex.w13_scale.data,
                             f32p(ex.w13_factor), ex.w2.data, ex.w2_scale.data, f32p(ex.w2_factor), layout_.I_local};
     const __nv_bfloat16* down_input = act_;
-    if (native) {
+    if (prefill_tc) {
       CUDA_CHECK(cudaMemsetAsync(counts_, 0, EXPERTS * sizeof(int), s));
       pk::moe_topk(router_logits_, f32p(layer.router_bias), T, idx_, wts_, counts_, s);
       pk::moe_route(idx_, T, work, s);
       down_input = pk::moe_gate_up_for_down(me, xm_, T, work, act_, s);
+    } else if (batch_native) {
+      const auto input = kb::native_input_work(me.fmt, T, work, act_);
+      pk::quantize_moe_rows(xm_, T, H, me.fmt, input, s);
+      kb::moe_select(router_logits_, f32p(layer.router_bias), T, idx_, wts_, work, s);
+      kb::native_gate_up(me, T, tile, native_rows_, input, work, act_, s);
+      if (me.fmt == 0) pk::quantize_moe_rows(act_, T * TOP_K, me.inter, me.fmt, work, s);
     } else {
       kb::moe_select(router_logits_, f32p(layer.router_bias), T, idx_, wts_, work, s);
       kb::moe_gate_up(me, xm_, T, work, act_, s);
     }
     __nv_bfloat16* const moe_dst = verify ? hist_mlp_ + std::size_t(v) * slab : moe_sum_;
     if (tp_) {
-      if (native) pk::moe_down_partial(me, down_input, T, work, down_partial_, s);
+      if (batch_native) kb::native_down(me, T, tile, native_rows_, work, nullptr, down_partial_, s);
+      else if (prefill_tc) pk::moe_down_partial(me, down_input, T, work, down_partial_, s);
       else kb::moe_down_partial(me, act_, T, work, down_partial_, s);
       const bool moe_fp32 = !tp_->bf16_wire(2 * v + 1);
       pk::moe_combine_partial(down_partial_, wts_, T, moe_fp32 ? partial_ : nullptr, moe_fp32 ? nullptr : moe_dst, s);
       tp_->reduce(partial_, moe_dst, std::size_t(T) * H, TpSchedule::Prefill, 2 * v + 1, s);
       if (moe_fp32) tp_narrow_hidden(partial_, moe_dst, std::size_t(T) * H, s);
-    } else if (native && batch_fused_combine_) {
+    } else if (prefill_tc && batch_fused_combine_) {
       pk::moe_down_combine(me, down_input, T, work, wts_, down_acc_, moe_dst, s);
     } else {
-      if (native) pk::moe_down(me, down_input, T, work, down_, s);
+      if (batch_native) kb::native_down(me, T, tile, native_rows_, work, down_, nullptr, s);
+      else if (prefill_tc) pk::moe_down(me, down_input, T, work, down_, s);
       else kb::moe_down(me, act_, T, work, down_, s);
       pk::moe_combine(down_, wts_, T, moe_dst, s);
     }

@@ -34,4 +34,14 @@ void moe_down(const prefill::MoeExperts& e, const __nv_bfloat16* act, int T, con
 void moe_down_partial(const prefill::MoeExperts& e, const __nv_bfloat16* act, int T, const prefill::MoeWork& w,
                       float* down_f32, cudaStream_t stream);
 
+// The token-ordered quantization runs before the topk/route PDL chain. On MXFP8,
+// act backs the input codes while work.a_codes receives the fused pair-ordered intermediate.
+bool native_moe_supported();
+prefill::MoeWork native_input_work(int fmt, int T, prefill::MoeWork work, __nv_bfloat16* act);
+void native_gate_up(const prefill::MoeExperts& e, int T, int tt, int rows, const prefill::MoeWork& input,
+                    const prefill::MoeWork& work, __nv_bfloat16* act, cudaStream_t stream);
+// NVFP4 requires quantize_moe_rows(act, 8*T, inter, ...) between gate/up and down.
+void native_down(const prefill::MoeExperts& e, int T, int tt, int rows, const prefill::MoeWork& work,
+                 __nv_bfloat16* down, float* partial, cudaStream_t stream);
+
 }  // namespace ingine::kernels::batch
