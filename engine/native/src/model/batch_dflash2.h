@@ -1,5 +1,5 @@
 // Batched DFlash2 drafter: 5-layer block-diffusion drafter (block=8, GAMMA=7, sliding window W=2048)
-// supporting c=1..32+ concurrent sequences with per-slot FP8/BF16 KV rings, clone_slot, and TP=2 sharded NVFP4 head.
+// supporting c=1..32+ concurrent sequences with per-slot FP8/BF16 KV rings, clone_slot, and TP-sharded NVFP4 head.
 #pragma once
 
 #include "kernels/head/nvfp4_head.h"
@@ -53,7 +53,7 @@ class BatchDFlash2Head {
   BatchDFlash2Head(const BatchDFlash2Head&) = delete;
   BatchDFlash2Head& operator=(const BatchDFlash2Head&) = delete;
 
-  // Rank 0 passes `hidden` [n * 7, H]; rank 1 passes nullptr.
+  // Rank 0 passes `hidden` [n * 7, H]; workers pass nullptr.
   void run(int n, const __nv_bfloat16* hidden = nullptr);
   // Both ranks pass the same compacted row count.
   void run_rows(int total_rows, const __nv_bfloat16* hidden = nullptr);
@@ -79,7 +79,7 @@ class BatchDFlash2 {
   // checkpoint: directory containing DFlash2 model.safetensors.
   // w: target model Weights (provides embed, embed_norm, and optionally unembed_nvfp4).
   // head_override: optional full NVFP4 head if w.unembed_nvfp4 is not available (TP=1 without --head-nvfp4).
-  // sharded_head: optional TP=2 sharded head (when non-null, takes precedence over w.unembed_nvfp4 / head_override).
+  // sharded_head: optional TP-sharded head (when non-null, takes precedence over w.unembed_nvfp4 / head_override).
   BatchDFlash2(const std::filesystem::path& checkpoint, const Weights& w, int slots, int max_seqs,
                cudaStream_t stream, Precision precision = Precision::MXFP8, bool kv_fp8 = true,
                const kernels::head::Nvfp4Matrix* head_override = nullptr,

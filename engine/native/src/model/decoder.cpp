@@ -116,6 +116,9 @@ void Decoder::decode_impl(Buffers& b, const std::int64_t* pos, bool history, cud
   const int m = b.m;
   if (m < 1 || (!slots && m > max_decode_width_))
     throw std::invalid_argument("decode width exceeds the configured workspace");
+  const int max_expert_width = std::max(layout.expert_slice(true).packed, layout.expert_slice(false).packed);
+  if (!simulation_ && b.act.ne[0] < max_expert_width)
+    throw std::invalid_argument("Decoder: b.act too narrow for packed expert slice");
   const int H = HIDDEN;
   const bool pdl = pdl_;
   const bool fuse_mlp = !simulation_ && !profile && m >= 2 && m <= 8 && fuse_mlp_prologue_enabled();
@@ -301,7 +304,7 @@ void Decoder::decode_impl(Buffers& b, const std::int64_t* pos, bool history, cud
       const DeviceBuffer& seg = layer.full ? full_segments_ : segments_[single ? 0 : 1];
       stage(VerifyStage::Wproj, v, false);
       dense::proj(bf16m(b.xin), m, layer.wproj.matrix(), static_cast<const int*>(seg.p), num_segs(layer.full),
-                  f32m(proj_out), pdl, stream);
+                  f32m(proj_out), pdl, stream, R);
       stage(VerifyStage::Wproj, v, true);
       // b.hist_k/hist_v[v] (K and V segments of proj_out) are copied by the MLP-side mix below
       attn::DecodeArgs a;
@@ -407,10 +410,12 @@ void Decoder::decode_impl(Buffers& b, const std::int64_t* pos, bool history, cud
       simulation_->mlp(layer, b, v, history, reduction, stream);
     } else {
       const Experts& ex = layer.experts;
-      const moe::Format fmt = ex.fmt == ExpertFormat::NVFP4 ? moe::Format::NVFP4 : moe::Format::MXFP8;
+      const bool nvfp4 = ex.fmt == ExpertFormat::NVFP4;
+      const moe::Format fmt = nvfp4 ? moe::Format::NVFP4 : moe::Format::MXFP8;
+      const int I_layer = layout.expert_slice(nvfp4).packed;
       stage(VerifyStage::MoeUp, v, false);
       moe::moe_up(bf16m(b.xm), m, static_cast<const int*>(b.idx.data), ex.w13.data, ex.w13_scale.data,
-                  f32p(ex.w13_factor), fmt, bf16m(b.act), pdl, stream, layout.I_local);
+                  f32p(ex.w13_factor), fmt, bf16m(b.act), pdl, stream, I_layer);
       stage(VerifyStage::MoeUp, v, true);
       float* hist = history ? f32m(b.hist_mlp) + std::size_t(v) * slab : nullptr;
       if (tp_ || slots) {
@@ -419,7 +424,7 @@ void Decoder::decode_impl(Buffers& b, const std::int64_t* pos, bool history, cud
         auto* raw16 = bf16 ? bf16m(b.xf) : nullptr;
         stage(VerifyStage::MoeDown, v, false);
         moe::moe_down_partial(bf16m(b.act), m, ptr<int>(b.idx), f32p(b.wts), ex.w2.data, ex.w2_scale.data,
-                              f32p(ex.w2_factor), fmt, layout.I_local, raw16, raw, nullptr, pdl, stream,
+                              f32p(ex.w2_factor), fmt, I_layer, raw16, raw, nullptr, pdl, stream,
                               static_cast<float*>(down_workspace_.p));
         stage(VerifyStage::MoeDown, v, true);
         reduce_conv(raw, raw16, v, dense::ConvKind::Mlp, layer.mlp_conv, st.conv_mlp_at(v), f32m(b.y2), hist);

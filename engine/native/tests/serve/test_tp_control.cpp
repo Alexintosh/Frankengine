@@ -84,24 +84,62 @@ void check(bool ok, const char* message) {
   if (!ok) throw std::runtime_error(message);
 }
 
-void round_trip() {
+void configure_loopback() {
+  TpControl reservation(socket(AF_INET, SOCK_STREAM, 0));
+  sockaddr_in address{};
+  address.sin_family = AF_INET;
+  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  auto* endpoint = reinterpret_cast<sockaddr*>(&address);
+  socklen_t len = sizeof(address);
+  check(bind(reservation.fd(), endpoint, len) == 0, "could not reserve a TP control port");
+  check(getsockname(reservation.fd(), endpoint, &len) == 0, "could not read TP control port");
+  const auto port = std::to_string(ntohs(address.sin_port));
+  check(setenv("INKLING_SERVE_CTRL_HOST", "127.0.0.1", 1) == 0, "could not set TP control host");
+  check(setenv("INKLING_SERVE_CTRL_PORT", port.c_str(), 1) == 0, "could not set TP control port");
+}
+
+void stdio_round_trip() {
   int fds[2];
   check(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0, "socketpair failed");
-  auto control = std::make_unique<TpControl>(fds[0]);
+  TpControl root(fds[0], fds[0]), worker(fds[1], fds[1]);
+  close(fds[0]);
+  close(fds[1]);
+  root.send_frame("stdio request");
+  check(worker.receive_frame() == "stdio request", "stdio worker missed the frame");
+  worker.send_frame("stdio reply");
+  check(root.receive_frame() == "stdio reply", "stdio root missed the reply");
+}
+
+void round_trip(int world_size) {
+  configure_loopback();
+  using ingine::serve::connect_tp_control;
+  auto connect = [&](int rank) {
+    return world_size == 2 ? connect_tp_control(rank) : connect_tp_control(rank, world_size);
+  };
+
+  struct Worker {
+    RecordingGenerator generator;
+    std::exception_ptr error;
+  };
+  std::vector<Worker> workers(world_size - 1);
+  std::vector<std::jthread> threads;
+  threads.reserve(workers.size());
+  for (int rank = 1; rank < world_size; ++rank) {
+    threads.emplace_back([&, rank] {
+      auto& worker = workers[rank - 1];
+      try {
+        auto socket = connect(rank);
+        ingine::serve::run_tp_worker(worker.generator, *socket);
+      } catch (...) {
+        worker.error = std::current_exception();
+      }
+    });
+  }
+
+  auto control = connect(0);
   TpControl* wire = control.get();
-  TpControl worker_socket(fds[1]);
   auto root = std::make_unique<RecordingGenerator>();
   RecordingGenerator* local = root.get();
-  RecordingGenerator worker;
-  std::exception_ptr worker_error;
-  std::jthread thread([&] {
-    try {
-      ingine::serve::run_tp_worker(worker, worker_socket);
-    } catch (...) {
-      worker_error = std::current_exception();
-    }
-  });
-
   std::vector<PrefillCall> local_calls;
   std::vector<std::pair<std::string, bool>> local_thinking;
   {
@@ -146,18 +184,22 @@ void round_trip() {
     local_thinking.emplace_back("generate", true);
   }
 
-  thread.join();
-  if (worker_error) std::rethrow_exception(worker_error);
-  check(worker.calls.size() == 2 && worker.calls == local_calls, "worker short-prefill inputs differ from rank 0");
-  check(!worker.calls.back().inputs.front().thinking_enabled, "short prefill dropped thinking=false");
-  check(worker.thinking == local_thinking, "worker thinking flags differ from rank 0");
+  for (auto& thread : threads) thread.join();
+  for (const auto& worker : workers) {
+    if (worker.error) std::rethrow_exception(worker.error);
+    check(worker.generator.calls.size() == 2 && worker.generator.calls == local_calls,
+          "worker short-prefill inputs differ from rank 0");
+    check(!worker.generator.calls.back().inputs.front().thinking_enabled, "short prefill dropped thinking=false");
+    check(worker.generator.thinking == local_thinking, "worker thinking flags differ from rank 0");
+  }
 }
 
 }  // namespace
 
 int main() {
   try {
-    round_trip();
+    stdio_round_trip();
+    for (const int world_size : {2, 4, 8}) round_trip(world_size);
   } catch (const std::exception& error) {
     std::fprintf(stderr, "%s\n", error.what());
     return 1;

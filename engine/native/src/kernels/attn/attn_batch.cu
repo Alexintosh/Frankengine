@@ -50,6 +50,8 @@
 #include "kernels/attn/attn_batch.h"
 
 #include "kernels/attn/attn_impl.cuh"
+#include "model/tp_layout.h"
+#include "kernels/attn/split_kv.h"
 #include "kernels/common/l2.cuh"
 
 #include "core/device.h"
@@ -71,7 +73,7 @@ constexpr int NT = 128;              // threads per block (4 warps); warp w owns
 constexpr int PSTR = D + 4;          // workspace partial row: o (D), then (max, sum)
 constexpr int CNT = 16;              // workspace counters per sequence: [g] the head's splits, [HKV] its heads
 constexpr int SPLIT_KEYS = 256;      // fewest cached keys per split
-constexpr int MAX_SPLITS = 48;       // the merge's per-partial scratch fits the tile stages
+constexpr int MAX_SPLITS = split_kv::max_splits;       // the merge's per-partial scratch fits the tile stages
 constexpr int BLOCKS_PER_SM = 4;     // resident blocks per SM (shared memory) = what the splits fill
 
 // shared memory layout (bytes), per M and cache type
@@ -157,10 +159,11 @@ __global__ void __launch_bounds__(NT, 4) attn_batch_kernel(const Params p) {
     constexpr int OFF_GATE_L = HQ_L * D;
     constexpr int OFF_REL_L = 2 * HQ_L * D;
     constexpr int OFF_SINK_L = OFF_REL_L + HQ_L * DREL;
-    constexpr int OFF_K_L = OFF_SINK_L + HQ_L;
-    constexpr int OFF_V_L = OFF_K_L + HKV_L * D;
-    constexpr int OFF_KDYN_L = OFF_V_L + HKV_L * D;
-    constexpr int OFF_VDYN_L = OFF_KDYN_L + HKV_L * 4;
+    constexpr model::TpLayout layout(HKV / HKV_L);
+    const int OFF_K_L = p.proj16 ? layout.weight_offset(model::SEG_K) : layout.activation_offset(model::SEG_K);
+    const int OFF_V_L = OFF_K_L + CONV_C_L;
+    const int OFF_KDYN_L = OFF_V_L + CONV_C_L;
+    const int OFF_VDYN_L = OFF_KDYN_L + HKV_L * 4;
     static_assert(FULL || !Q4, "quantized caches are full-layer only");
     static_assert(!F8 || !Q4);
     static_assert(!KV12 || (FULL && !F8 && !Q4));
@@ -234,11 +237,15 @@ __global__ void __launch_bounds__(NT, 4) attn_batch_kernel(const Params p) {
     auto pj1 = [&](size_t off) { return p16 ? bf(__ldcg(proj16_z + off)) : __ldcg(proj_z + off); };
     auto pj2 = [&](size_t off) {  // off even
         if (!p16) return __ldcg(reinterpret_cast<const float2*>(proj_z + off));
+        if constexpr (HKV_L == 1)
+            return make_float2(pj1(off), pj1(off + 1));
         const unsigned u = __ldcg(reinterpret_cast<const unsigned*>(proj16_z + off));
         return make_float2(bf(u & 0xffffu), bf(u >> 16));
     };
     auto pj4 = [&](size_t off) {  // off a multiple of 4
         if (!p16) return __ldcg(reinterpret_cast<const float4*>(proj_z + off));
+        if constexpr (HKV_L <= 2)
+            return make_float4(pj1(off), pj1(off + 1), pj1(off + 2), pj1(off + 3));
         const uint2 u = __ldcg(reinterpret_cast<const uint2*>(proj16_z + off));
         return make_float4(bf(u.x & 0xffffu), bf(u.x >> 16), bf(u.y & 0xffffu), bf(u.y >> 16));
     };
@@ -857,21 +864,49 @@ __global__ void __launch_bounds__(NT, 4) attn_batch_kernel(const Params p) {
         load_ov(0);
         // the partials' (max, sum) to shared memory (the stages are free), then per row the merged (max, sum)
         // and each partial's weight exp2(max_q - max)
-        float2* const mlq = reinterpret_cast<float2*>(smem);  // [rb][nact]
-        float* const wq = reinterpret_cast<float*>(mlq + rb * nact);  // [rb][nact]
-        float2* const rml = reinterpret_cast<float2*>(wq + rb * nact + (rb * nact) % 2);  // [rb]
-        for (int i = tid; i < rb * nact; i += NT)
-            mlq[i] = __ldcg(reinterpret_cast<const float2*>(part_h + (size_t(i % nact) * ROWS + i / nact) * PSTR + D));
-        __syncthreads();
-        for (int row = tid; row < rb; row += NT) {
-            float mx = NEG_INIT, l = 0.f;
-            for (int q = 0; q < nact; ++q) mx = fmaxf(mx, mlq[row * nact + q].x);
-            for (int q = 0; q < nact; ++q) {
-                const float f = exp2f(mlq[row * nact + q].x - mx);
-                wq[row * nact + q] = f;
-                l += mlq[row * nact + q].y * f;
+        float* wq;
+        float2* rml;
+        if constexpr (HKV_L < 4) {
+            // With up to 192 splits, keep only the weights in the retired tile arena.
+            // Each warp reads one row's statistics and broadcasts its common maximum.
+            static_assert(ROWS * split_kv::capacity(HKV_L) * sizeof(float) + ROWS * sizeof(float2) + 8 <= L::FLAG);
+            wq = reinterpret_cast<float*>(smem);
+            rml = reinterpret_cast<float2*>(wq + rb * nact + (rb * nact) % 2);
+            for (int row = warp; row < rb; row += NT / 32) {
+                auto stats = [&](int q) {
+                    return __ldcg(reinterpret_cast<const float2*>(part_h + (size_t(q) * ROWS + row) * PSTR + D));
+                };
+                float mx = NEG_INIT;
+                for (int q = lane; q < nact; q += 32) mx = fmaxf(mx, stats(q).x);
+#pragma unroll
+                for (int d = 16; d; d >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, d));
+                float sum = 0.f;
+                for (int q = lane; q < nact; q += 32) {
+                    const float2 ml = stats(q);
+                    const float f = exp2f(ml.x - mx);
+                    wq[row * nact + q] = f;
+                    sum += ml.y * f;
+                }
+                sum = wsum(sum);
+                if (lane == 0) rml[row] = make_float2(mx, sum);
             }
-            rml[row] = make_float2(mx, l);
+        } else {
+            float2* const mlq = reinterpret_cast<float2*>(smem);  // [rb][nact]
+            wq = reinterpret_cast<float*>(mlq + rb * nact);  // [rb][nact]
+            rml = reinterpret_cast<float2*>(wq + rb * nact + (rb * nact) % 2);  // [rb]
+            for (int i = tid; i < rb * nact; i += NT)
+                mlq[i] = __ldcg(reinterpret_cast<const float2*>(part_h + (size_t(i % nact) * ROWS + i / nact) * PSTR + D));
+            __syncthreads();
+            for (int row = tid; row < rb; row += NT) {
+                float mx = NEG_INIT, l = 0.f;
+                for (int q = 0; q < nact; ++q) mx = fmaxf(mx, mlq[row * nact + q].x);
+                for (int q = 0; q < nact; ++q) {
+                    const float f = exp2f(mlq[row * nact + q].x - mx);
+                    wq[row * nact + q] = f;
+                    l += mlq[row * nact + q].y * f;
+                }
+                rml[row] = make_float2(mx, l);
+            }
         }
         __syncthreads();
         for (int q0 = 0; q0 < nact; q0 += QU) {
@@ -972,11 +1007,11 @@ int sm_count() {
 
 // splits per (sequence, KV head) without the cache-size cap: as many as keep every block resident at once
 Kernel select(int hkv, int M, bool full, bool f8, bool q4, bool kv12, bool rag) {
-    return hkv == 4 ? select_hkv<4>(M, full, f8, q4, kv12, rag) : select_hkv<8>(M, full, f8, q4, kv12, rag);
+    return dispatch_heads(hkv, [&]<int H>() { return select_hkv<H>(M, full, f8, q4, kv12, rag); });
 }
 
 int max_splits(int batch, int hkv) {
-    return std::clamp(BLOCKS_PER_SM * sm_count() / (hkv * batch), 1, MAX_SPLITS);
+    return std::clamp(BLOCKS_PER_SM * sm_count() / (hkv * batch), 1, split_kv::capacity(hkv));
 }
 
 constexpr size_t round256(size_t n) { return (n + 255) / 256 * 256; }
@@ -986,6 +1021,8 @@ size_t ws_part_bytes(int M, size_t units, int hkv) { return units * hkv * GQA * 
 
 }  // namespace
 int batched_splits(int batch, std::int64_t cache_rows, int hkv) {
+    check_heads(hkv);
+    require(batch >= 1 && batch <= 65535, "invalid batch size");
     const std::int64_t cap = std::max<std::int64_t>(1, (cache_rows + SPLIT_KEYS - 1) / SPLIT_KEYS);
     return int(std::min<std::int64_t>(max_splits(batch, hkv), cap));
 }
@@ -993,15 +1030,14 @@ int batched_splits(int batch, std::int64_t cache_rows, int hkv) {
 std::size_t batched_workspace_bytes(int max_m, int max_batch, int hkv) {
     require(max_m >= 1 && max_m <= MAXM, "max_m must be in 1..8");
     require(max_batch >= 1 && max_batch <= 65535, "max_batch must be in 1..65535");
-    require(hkv == 8 || hkv == 4, "hkv must be 8 or 4");
+    check_heads(hkv);
     const size_t units = std::max<size_t>(size_t(BLOCKS_PER_SM) * sm_count() / hkv, max_batch);
-    return ws_counter_bytes(max_batch) + ws_nkv_bytes(max_m, max_batch, hkv) + ws_part_bytes(max_m, units, hkv);
+    return ws_counter_bytes(max_batch) + ws_nkv_bytes(max_m, max_batch, hkv) + round256(ws_part_bytes(max_m, units, hkv));
 }
 
 void attn_decode_batched(const DecodeArgs& a, cudaStream_t stream) {
     check_args(a);
     const bool full = a.window == 0;
-    require(a.hkv == 8 || a.hkv == 4, "hkv must be 8 or 4");
     const int M = a.M, S = batched_splits(a.batch, a.cache_rows, a.hkv);
     const size_t cb = ws_counter_bytes(a.batch), nb = ws_nkv_bytes(M, a.batch, a.hkv);
     const size_t pb = ws_part_bytes(M, size_t(a.batch) * S, a.hkv);
@@ -1013,7 +1049,8 @@ void attn_decode_batched(const DecodeArgs& a, cudaStream_t stream) {
     p.proj = a.proj;
     p.proj16 = a.proj16;
     p.conv_write = a.conv_write;
-    p.R = (full ? R_FULL : R_SLIDING) * a.hkv / HKV;
+    const model::TpLayout layout(HKV / a.hkv);
+    p.R = a.proj16 ? layout.projection_rows(full) : layout.projection_stride(full);
     p.cap = a.cache_rows;
     p.log_scaling = a.log_scaling;
     p.q_scale = a.q_scale;

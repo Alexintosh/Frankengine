@@ -53,7 +53,7 @@ template <int FMT, int K, int TT, int ROWS_>
 struct Cfg {
   static constexpr int ROWS = ROWS_, NT = 2 * ROWS_;
   static constexpr int CODE_ROW = FMT == FMT_NVFP4 ? K / 2 : K;    // checkpoint bytes per weight row
-  static constexpr int SCALE_ROW = FMT == FMT_NVFP4 ? K / 16 : K / 32;
+  static constexpr int SCALE_ROW = FMT == FMT_NVFP4 ? K / 16 : (K + 31) / 32;
   static constexpr int WK = FMT == FMT_NVFP4 ? 2 * WB : WB;        // k per chunk (step)
   static constexpr int KC = (K + WK - 1) / WK;                     // chunks (NVFP4 K = 1152: the last one half)
   static constexpr int KTAIL = K % WK;                             // k of a partial last chunk (0: none)
@@ -62,7 +62,7 @@ struct Cfg {
   static constexpr int W_SLOT = ROWS * WB, A_SLOT = TT * WK * 2;
   static constexpr int OFF_A = 2 * W_SLOT;
   static constexpr int SMEM = OFF_A + 2 * A_SLOT;
-  static_assert(KTAIL % 64 == 0 && TT * ACH % NT == 0 && SMEM <= 101376);
+  static_assert(KTAIL % 16 == 0 && TT * ACH % NT == 0 && SMEM <= 101376);
 };
 
 struct Args {
@@ -160,9 +160,9 @@ __global__ void __launch_bounds__(2 * ROWS_) expert_kernel(const Args g) {
   using C = Cfg<FMT, K, TT, ROWS_>;
   constexpr int KC = C::KC, WK = C::WK, ACH = C::ACH, AI = C::AI, ROWS = C::ROWS, NT = C::NT;
   constexpr int NE = MODE == Mode::Up ? 2 * I_LOCAL : kHidden;
-  constexpr int NBLK = NE / ROWS;
+  constexpr int NBLK = (NE + ROWS - 1) / ROWS;
   constexpr int HS = WK / 64;  // 64-k steps per chunk
-  static_assert(NE % ROWS == 0);
+  static_assert(NE % 2 == 0);
   extern __shared__ __align__(128) unsigned char smem[];
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, gq = lane >> 2, c = lane & 3;
   const int row0 = warp * 16 + 2 * gq;  // this thread's weight rows row0 + k2 = A row gq + 8 k2 of the warp's tile
@@ -181,20 +181,27 @@ __global__ void __launch_bounds__(2 * ROWS_) expert_kernel(const Args g) {
   }
 
   const uint64_t pol = l2::policy<l2::Evict::first>();
-  ChunkScales<FMT> sc_next[2];  // scales of the chunk in flight
+  ChunkScales<FMT> sc_next[2]{};  // scales of the chunk in flight
   uint32_t sc[2];               // scales of the chunk in use: NVFP4 byte j = this thread's block of 64-k step j
 
   // chunk q into slot s: codes and this thread's scales (registers)
   auto load_w = [&](int q, int s) {
-    const uint8_t* codes = g.codes + (int64_t(it.e) * NE + it.n0) * C::CODE_ROW + q * WB;
+    const uint8_t* codes = g.codes + (int64_t(it.e) * NE + it.n0) * C::CODE_ROW;
     unsigned char* ws = smem + s * C::W_SLOT;
 #pragma unroll
     for (int i = 0; i < ROWS * (WB / 16) / NT; ++i) {
       const int id = tid + i * NT, row = id / (WB / 16), ch = id % (WB / 16);
-      if (C::CODE_ROW % WB == 0 || q * WB + ch * 16 < C::CODE_ROW)
-        l2::cp_async16<l2::Evict::first>(ws + w_off<FMT>(row, ch), codes + int64_t(row) * C::CODE_ROW + ch * 16, pol);
+      const int offset = q * WB + ch * 16;
+      const bool live = it.n0 + row < NE;
+      if constexpr (NE % ROWS == 0 && K % 64 == 0) {
+        if (offset < C::CODE_ROW)
+          l2::cp_async16<l2::Evict::first>(ws + w_off<FMT>(row, ch), codes + int64_t(row) * C::CODE_ROW + offset, pol);
+      } else {
+        prefill::detail::stage_sector<C::CODE_ROW>(ws + w_off<FMT>(row, ch), codes + int64_t(live ? row : 0) * C::CODE_ROW,
+                                                  offset, live);
+      }
     }
-    const uint8_t* srow = g.scales + (int64_t(it.e) * NE + it.n0 + row0) * C::SCALE_ROW;
+    const uint8_t* srow = g.scales + (int64_t(it.e) * NE + it.n0 + (it.n0 + row0 < NE ? row0 : 0)) * C::SCALE_ROW;
 #pragma unroll
     for (int k2 = 0; k2 < 2; ++k2) {
       if constexpr (FMT == FMT_NVFP4) {
@@ -202,12 +209,19 @@ __global__ void __launch_bounds__(2 * ROWS_) expert_kernel(const Args g) {
           const uint2* p = reinterpret_cast<const uint2*>(srow + k2 * C::SCALE_ROW + q * 16);
           sc_next[k2].lo = __ldg(p);
           if (C::SCALE_ROW % 16 == 0 || q * 16 + 8 < C::SCALE_ROW) sc_next[k2].hi = __ldg(p + 1);
-        } else {
+        } else if constexpr (C::SCALE_ROW % 4 == 0) {
           const uint32_t* p = reinterpret_cast<const uint32_t*>(srow + k2 * C::SCALE_ROW + q * 16);
           const int b = q * 16;
           sc_next[k2].lo = make_uint2(__ldg(p), b + 4 < C::SCALE_ROW ? __ldg(p + 1) : 0u);
           if (b + 8 < C::SCALE_ROW)
             sc_next[k2].hi = make_uint2(__ldg(p + 2), b + 12 < C::SCALE_ROW ? __ldg(p + 3) : 0u);
+        } else {
+          const auto* row = srow + k2 * C::SCALE_ROW;
+          const int b = q * 16;
+          sc_next[k2].lo = make_uint2(prefill::detail::scale_word<C::SCALE_ROW>(row, b),
+                                      prefill::detail::scale_word<C::SCALE_ROW>(row, b + 4));
+          sc_next[k2].hi = make_uint2(prefill::detail::scale_word<C::SCALE_ROW>(row, b + 8),
+                                      prefill::detail::scale_word<C::SCALE_ROW>(row, b + 12));
         }
       } else {
         if constexpr (C::SCALE_ROW % 4 == 0) {
@@ -230,8 +244,13 @@ __global__ void __launch_bounds__(2 * ROWS_) expert_kernel(const Args g) {
 #pragma unroll
     for (int i = 0; i < AI; ++i) {
       const int r = (tid + i * NT) / ACH, ch = (tid + i * NT) % ACH;
-      if (it.arow[i] >= 0 && (C::KTAIL == 0 || q < KC - 1 || ch < C::KTAIL / 8))
-        prefill::cp_async16(as + a_off<WK>(r, ch), g.a + size_t(it.arow[i]) * K + q * WK + ch * 8);
+      const int offset = q * WK + ch * 8;
+      const bool live = it.arow[i] >= 0 && offset < K;
+      if constexpr (K % 64 == 0) {
+        if (live) prefill::cp_async16(as + a_off<WK>(r, ch), g.a + size_t(it.arow[i]) * K + offset);
+      } else {
+        prefill::cp_async16(as + a_off<WK>(r, ch), live ? g.a + size_t(it.arow[i]) * K + offset : g.a, live ? 16 : 0);
+      }
     }
   };
   // the chunk in flight becomes the chunk in use: NVFP4 keeps byte c of each 4-byte group (its 16-k blocks)
@@ -286,7 +305,7 @@ __global__ void __launch_bounds__(2 * ROWS_) expert_kernel(const Args g) {
       prefill::cp_commit();
       const unsigned char* W = smem + slot * C::W_SLOT;
       const unsigned char* A = smem + C::OFF_A + slot * C::A_SLOT;
-      const int hn = C::KTAIL && q == KC - 1 ? C::KTAIL / 64 : HS;  // 64-k steps in this chunk
+      const int hn = C::KTAIL && q == KC - 1 ? (C::KTAIL + 63) / 64 : HS;  // 64-k steps in this chunk
 
       // codes (NVFP4 8 bytes, MXFP8 16) and block scale of 64-k step h for this thread's rows
       auto fetch = [&](int h, uint32_t (&rw)[2][4], uint32_t (&sv)[2]) {
@@ -365,6 +384,7 @@ __global__ void __launch_bounds__(2 * ROWS_) expert_kernel(const Args g) {
           const float gt = prefill::round_bf16(c0), u = prefill::round_bf16(c1);
           const float sig = 1.f / (1.f + expf(-gt));
           const float v = __fmul_rn(__fmul_rn(softcap(gt, 4.f), sig), softcap(u, 25.f));
+          if (it.n0 + row0 >= NE) continue;
           g.out[size_t(it.pb + tok) * I_LOCAL + (it.n0 + row0) / 2] = prefill::f2bf_bits(v);
         } else if constexpr (OUT_F32) {
           const int dst = g.w.pair_dst[it.pb + tok];
@@ -501,7 +521,7 @@ void launch(const Args& g, int T, cudaStream_t stream) {
   if (attr != cudaSuccess) throw std::runtime_error("batch moe: shared memory attribute failed");
   const int tiles = (T * kTopK + TT - 1) / TT + kExperts;
   cudaLaunchConfig_t cfg{};
-  cfg.gridDim = dim3(unsigned(tiles * (NE / ROWS)));
+  cfg.gridDim = dim3(unsigned(tiles * ((NE + ROWS - 1) / ROWS)));
   cfg.blockDim = dim3(C::NT);
   cfg.dynamicSmemBytes = C::SMEM;
   cfg.stream = stream;
@@ -563,44 +583,29 @@ void moe_select(const float* logits, const float* bias, int T, int* idx, float* 
 void moe_gate_up(const prefill::MoeExperts& e, const __nv_bfloat16* x, int T, const MoeWork& w, __nv_bfloat16* act,
                  cudaStream_t stream) {
   const Args g = expert_args(e.w13, e.w13_scale, e.w13_factor, x, w, act);
-  if (e.inter == kInter) {
-    if (e.fmt == 0) dispatch<FMT_NVFP4, Mode::Up, kHidden, kInter>(g, T, stream);
-    else dispatch<FMT_MXFP8, Mode::Up, kHidden, kInter>(g, T, stream);
-  } else if (e.inter == kInter / 2) {
-    if (e.fmt == 0) dispatch<FMT_NVFP4, Mode::Up, kHidden, kInter / 2>(g, T, stream);
-    else dispatch<FMT_MXFP8, Mode::Up, kHidden, kInter / 2>(g, T, stream);
-  } else {
-    throw std::invalid_argument("batch moe_gate_up: unsupported inter");
-  }
+  prefill::detail::expert_width(e.inter, [&]<int I>() {
+    if (e.fmt == FMT_NVFP4) dispatch<FMT_NVFP4, Mode::Up, kHidden, I>(g, T, stream);
+    else dispatch<FMT_MXFP8, Mode::Up, kHidden, I>(g, T, stream);
+  });
 }
 
 void moe_down(const prefill::MoeExperts& e, const __nv_bfloat16* act, int T, const MoeWork& w, __nv_bfloat16* down,
               cudaStream_t stream) {
   const Args g = expert_args(e.w2, e.w2_scale, e.w2_factor, act, w, down);
-  if (e.inter == kInter) {
-    if (e.fmt == 0) dispatch<FMT_NVFP4, Mode::Down, kInter, kInter, false>(g, T, stream);
-    else dispatch<FMT_MXFP8, Mode::Down, kInter, kInter, false>(g, T, stream);
-  } else if (e.inter == kInter / 2) {
-    if (e.fmt == 0) dispatch<FMT_NVFP4, Mode::Down, kInter / 2, kInter / 2, false>(g, T, stream);
-    else dispatch<FMT_MXFP8, Mode::Down, kInter / 2, kInter / 2, false>(g, T, stream);
-  } else {
-    throw std::invalid_argument("batch moe_down: unsupported inter");
-  }
+  prefill::detail::expert_width(e.inter, [&]<int I>() {
+    if (e.fmt == FMT_NVFP4) dispatch<FMT_NVFP4, Mode::Down, I, I, false>(g, T, stream);
+    else dispatch<FMT_MXFP8, Mode::Down, I, I, false>(g, T, stream);
+  });
 }
 
 void moe_down_partial(const prefill::MoeExperts& e, const __nv_bfloat16* act, int T, const MoeWork& w,
                       float* down_f32, cudaStream_t stream) {
   Args g = expert_args(e.w2, e.w2_scale, e.w2_factor, act, w, nullptr);
   g.out_f32 = down_f32;
-  if (e.inter == kInter) {
-    if (e.fmt == 0) dispatch<FMT_NVFP4, Mode::Down, kInter, kInter, true>(g, T, stream);
-    else dispatch<FMT_MXFP8, Mode::Down, kInter, kInter, true>(g, T, stream);
-  } else if (e.inter == kInter / 2) {
-    if (e.fmt == 0) dispatch<FMT_NVFP4, Mode::Down, kInter / 2, kInter / 2, true>(g, T, stream);
-    else dispatch<FMT_MXFP8, Mode::Down, kInter / 2, kInter / 2, true>(g, T, stream);
-  } else {
-    throw std::invalid_argument("batch moe_down_partial: unsupported inter");
-  }
+  prefill::detail::expert_width(e.inter, [&]<int I>() {
+    if (e.fmt == FMT_NVFP4) dispatch<FMT_NVFP4, Mode::Down, I, I, true>(g, T, stream);
+    else dispatch<FMT_MXFP8, Mode::Down, I, I, true>(g, T, stream);
+  });
 }
 
 namespace {
@@ -627,20 +632,20 @@ __global__ void __launch_bounds__(Rows * 2) native_expert_kernel(NativeArgs g) {
   constexpr bool nv = Fmt == FMT_NVFP4;
   constexpr int K = Up ? kHidden : I, N = Up ? 2 * I : kHidden;
   constexpr int NT = 2 * Rows, code_stride = nv ? K / 2 : K;
-  constexpr int ws = nv ? K / 16 : K / 32, as = (ws + 3) / 4 * 4;
+  constexpr int ws = nv ? K / 16 : (K + 31) / 32, as = nv ? ws : (ws + 3) / 4 * 4;
   constexpr int scale_bytes = nv ? 16 : 4;
   constexpr int slot_bytes = (Rows + TT) * 128 + TT * scale_bytes;
   constexpr int chunks = (code_stride + 127) / 128;
-  static_assert(N % Rows == 0 && K % 64 == 0);
+  constexpr int ntiles = (N + Rows - 1) / Rows;
   extern __shared__ __align__(128) uint8_t storage[];
   const int tid = threadIdx.x, lane = tid & 31, c = lane & 3, q = lane / 4;
   const int row = (tid / 32) * 16 + 2 * q;
   asm volatile("griddepcontrol.wait;" ::: "memory");
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-  const int tile_id = blockIdx.x / (N / Rows);
+  const int tile_id = blockIdx.x / ntiles;
   if (tile_id >= *g.input.tiles_n) return;
   const int4 tile = g.input.tiles[tile_id];
-  const int base = (blockIdx.x % (N / Rows)) * Rows;
+  const int base = (blockIdx.x % ntiles) * Rows;
   const size_t first = size_t(tile.x) * N + base;
   auto source_row = [&](int t) { return Up ? g.input.pair_token[tile.y + t] : tile.y + t; };
 
@@ -648,16 +653,16 @@ __global__ void __launch_bounds__(Rows * 2) native_expert_kernel(NativeArgs g) {
     uint8_t* slot = storage + (chunk & 1) * slot_bytes;
     for (int piece = tid; piece < Rows * 8; piece += NT) {
       const int r = piece / 8, sector = piece % 8, offset = chunk * 128 + sector * 16;
-      const bool valid = offset < code_stride;
-      prefill::cp_async16(slot + native_offset<true>(r, sector),
-          g.codes + (first + r) * code_stride + (valid ? offset : 0), valid ? 16 : 0);
+      const bool live = base + r < N;
+      prefill::detail::stage_sector<code_stride>(slot + native_offset<true>(r, sector),
+          g.codes + (first + (live ? r : 0)) * code_stride, offset, live);
     }
     uint8_t* tokens = slot + Rows * 128;
     for (int piece = tid; piece < TT * 8; piece += NT) {
       const int t = piece / 8, sector = piece % 8, offset = chunk * 128 + sector * 16;
-      const bool valid = t < tile.z && offset < code_stride;
-      const size_t src = valid ? size_t(source_row(t)) * code_stride + offset : 0;
-      prefill::cp_async16(tokens + native_offset<false>(t, sector), g.input.a_codes + src, valid ? 16 : 0);
+      const bool live = t < tile.z;
+      const size_t src = live ? size_t(source_row(t)) * code_stride : 0;
+      prefill::detail::stage_sector<code_stride>(tokens + native_offset<false>(t, sector), g.input.a_codes + src, offset, live);
     }
     for (int piece = tid; piece < TT * scale_bytes; piece += NT) {
       const int t = piece / scale_bytes, k = chunk * scale_bytes + piece % scale_bytes;
@@ -683,11 +688,11 @@ __global__ void __launch_bounds__(Rows * 2) native_expert_kernel(NativeArgs g) {
         for (int j = 0; j < 4; ++j)
           a[j] = *reinterpret_cast<const unsigned*>(weights + native_offset<true>(row + (j & 1), 2 * h + j / 2) + c * 4);
         unsigned sw = 0, sx = 0;
-        if (c < 2) {
-          // MX scale rows at K=576 are 18 bytes wide. Only read the live byte.
-          const uint8_t* p = g.scales + (first + row + c) * ws + chunk * scale_bytes + h * (nv ? 4 : 1);
-          if constexpr (nv) sw = *reinterpret_cast<const unsigned*>(p);
-          else sw = *p;
+        if (c < 2 && base + row + c < N) {
+          const uint8_t* p = g.scales + (first + row + c) * ws;
+          const int off = chunk * scale_bytes + h * (nv ? 4 : 1);
+          if constexpr (nv) sw = prefill::detail::scale_word<ws>(p, off);
+          else sw = p[off];
         }
         if (c < NB) {
           const uint8_t* p = tokens + TT * 128 + (8 * c + q) * scale_bytes + h * (nv ? 4 : 1);
@@ -723,7 +728,9 @@ __global__ void __launch_bounds__(Rows * 2) native_expert_kernel(NativeArgs g) {
           const float gate = prefill::round_bf16(lo), up = prefill::round_bf16(hi);
           const float sig = 1.f / (1.f + __expf(-gate));
           const float value = __fmul_rn(__fmul_rn(native_softcap(gate, 4.f), sig), native_softcap(up, 25.f));
-          if constexpr (nv) g.out[size_t(pair) * I + (base + row) / 2] = __float2bfloat16_rn(value);
+          if constexpr (nv) {
+            if (base + row < N) g.out[size_t(pair) * I + (base + row) / 2] = __float2bfloat16_rn(value);
+          }
           else activated[t * (Rows / 2) + row / 2] = prefill::f2bf_bits(value);
         } else {
           const size_t offset = size_t(g.input.pair_dst[pair]) * kHidden + base + row;
@@ -735,6 +742,8 @@ __global__ void __launch_bounds__(Rows * 2) native_expert_kernel(NativeArgs g) {
     if constexpr (Up && !nv) {
       __syncthreads();
       constexpr int cols = Rows / 2;
+      constexpr int nb = (I + 31) / 32;
+      constexpr int scale_stride = ((nb + 3) / 4) * 4;
       for (int i = tid * 4; i < tile.z * cols; i += NT * 4) {
         const uint2 v = *reinterpret_cast<const uint2*>(activated + i);
         const float a = prefill::bf_lo(v.x), b = prefill::bf_hi(v.x), c0 = prefill::bf_lo(v.y), d = prefill::bf_hi(v.y);
@@ -745,9 +754,19 @@ __global__ void __launch_bounds__(Rows * 2) native_expert_kernel(NativeArgs g) {
         const int ex = prefill::mx_exp(mx);
         const float inv = prefill::mx_inv(ex);
         const int pair = tile.y + i / cols, col = base / 2 + i % cols;
+        if (col >= I) continue;
         *reinterpret_cast<unsigned*>(g.mx_codes + size_t(pair) * I + col) =
             prefill::cvt_e4m3x4(a * inv, b * inv, c0 * inv, d * inv);
-        if ((lane & 7) == 0) g.mx_scales[size_t(pair) * ((I / 32 + 3) / 4 * 4) + col / 32] = uint8_t(ex + 127);
+        if ((lane & 7) == 0) {
+          uint8_t* sc_row = g.mx_scales + size_t(pair) * scale_stride;
+          const int b_idx = col / 32;
+          sc_row[b_idx] = uint8_t(ex + 127);
+          if constexpr (scale_stride > nb) {
+            if (b_idx == nb - 1) {
+              for (int p = nb; p < scale_stride; ++p) sc_row[p] = 0;
+            }
+          }
+        }
       }
     }
   };
@@ -762,14 +781,14 @@ __global__ void __launch_bounds__(Rows * 2) native_expert_kernel(NativeArgs g) {
 
 template <bool Up, bool F32>
 void launch_native_expert(const prefill::MoeExperts& e, int T, int tt, int rows, const NativeArgs& g, cudaStream_t stream) {
-  if ((tt != 16 && tt != 32) || (rows != 64 && rows != 128) || (e.inter != kInter && e.inter != kInter / 2))
+  if ((tt != 16 && tt != 32) || (rows != 64 && rows != 128))
     throw std::invalid_argument("unsupported native batch MoE tile or width");
   cudaLaunchAttribute pdl = pdl_attribute();
   cudaLaunchConfig_t config{};
   config.attrs = &pdl;
   config.numAttrs = 1;
   config.stream = stream;
-  config.gridDim = dim3(((T * kTopK + tt - 1) / tt + kExperts) * ((Up ? 2 * e.inter : kHidden) / rows));
+  config.gridDim = dim3(((T * kTopK + tt - 1) / tt + kExperts) * (((Up ? 2 * e.inter : kHidden) + rows - 1) / rows));
   config.blockDim = dim3(rows * 2);
   config.dynamicSmemBytes = 2 * ((rows + tt) * 128 + tt * (e.fmt == 0 ? 16 : 4));
   auto dispatch = [&]<int Fmt, int I>() {
@@ -782,10 +801,10 @@ void launch_native_expert(const prefill::MoeExperts& e, int T, int tt, int rows,
     else if (rows == 64) launch.template operator()<32, 64>();
     else launch.template operator()<32, 128>();
   };
-  if (e.fmt == 0 && e.inter == kInter) dispatch.template operator()<0, kInter>();
-  else if (e.fmt == 0) dispatch.template operator()<0, kInter / 2>();
-  else if (e.inter == kInter) dispatch.template operator()<1, kInter>();
-  else dispatch.template operator()<1, kInter / 2>();
+  prefill::detail::expert_width(e.inter, [&]<int I>() {
+    if (e.fmt == FMT_NVFP4) dispatch.template operator()<FMT_NVFP4, I>();
+    else dispatch.template operator()<FMT_MXFP8, I>();
+  });
 }
 
 }  // namespace
@@ -804,7 +823,7 @@ bool native_moe_supported() {
 
 prefill::MoeWork native_input_work(int fmt, int T, prefill::MoeWork work, __nv_bfloat16* act) {
   if (fmt == FMT_MXFP8) {
-    static_assert(kTopK * (kInter / 2) * sizeof(*act) >= kHidden + kHidden / 32);
+    // The caller supplies T * (kHidden + kHidden / 32) bytes of token input scratch.
     work.a_codes = reinterpret_cast<uint8_t*>(act);
     work.a_scales = work.a_codes + size_t(T) * kHidden;
   }

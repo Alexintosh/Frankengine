@@ -588,9 +588,9 @@ std::size_t workspace_bytes_batched(int max_m, int max_batch, int hkv) {
 }
 
 std::size_t workspace_bytes(int max_m, int hkv) {
-    require(hkv == 8 || hkv == 4, "hkv must be 8 or 4");
+    detail::check_heads(hkv);
     require(max_m >= 1 && max_m <= WIDE_MAXM, "max_m must be in 1..16");
-    return split_kv::bytes(max_m, split_kv::max_splits, hkv);
+    return split_kv::bytes(max_m, split_kv::capacity(hkv), hkv);
 }
 
 int max_active_clusters(int M, int window) {
@@ -626,7 +626,7 @@ void attn_decode(const DecodeArgs& a, cudaStream_t stream) {
     int device;
     CUDA_CHECK(cudaGetDevice(&device));
     const int cs = M > MAXM ? 8 : attn_cluster_size(device);
-    require(a.hkv == 8 || a.hkv == 4, "hkv must be 8 or 4");
+    detail::check_heads(a.hkv);
     const int splits = full ? full_splits(device, a.hkv, cs) : 0;
     const int cluster = splits ? NO_CLUSTER : cs;
     const size_t required = splits ? split_kv::bytes(M, splits, a.hkv) : split_kv::partial_end(M, cs, a.hkv);
@@ -660,19 +660,19 @@ void attn_decode(const DecodeArgs& a, cudaStream_t stream) {
         if (a.cache_q4) return select<true, false, HKV, true>(M, cluster, device);
         return a.cache_fp8 ? select<true, true, HKV>(M, cluster, device) : select<true, false, HKV>(M, cluster, device);
     };
-    const Kernel k = a.hkv == 8 ? select_heads.operator()<8>() : select_heads.operator()<4>();
+    const Kernel k = detail::dispatch_heads(a.hkv, select_heads);
     if (splits) {
         CUDA_CHECK(pdl::launch_dependent({dim3(splits, a.hkv), dim3(NT), k.smem, stream}, k.fn, p));
         // No PDL launch attribute on the reduction: require completion of the entire scan grid.
         const dim3 grid(M * GQA, a.hkv);
         auto reduce = [&]<int HKV>() {
-            if (splits == split_kv::small_splits)
-                reduce_split_kv<HKV, split_kv::small_splits><<<grid, D, 0, stream>>>(p);
+            constexpr int small = split_kv::small_splits * split_kv::split_factor(HKV);
+            if (splits == small)
+                reduce_split_kv<HKV, small><<<grid, D, 0, stream>>>(p);
             else
-                reduce_split_kv<HKV, split_kv::max_splits><<<grid, D, 0, stream>>>(p);
+                reduce_split_kv<HKV, split_kv::capacity(HKV)><<<grid, D, 0, stream>>>(p);
         };
-        if (a.hkv == 8) reduce.operator()<8>();
-        else reduce.operator()<4>();
+        detail::dispatch_heads(a.hkv, reduce);
         CUDA_CHECK(cudaGetLastError());
         return;
     }
@@ -707,7 +707,7 @@ void launch_batch(BatchParams p, int batch, cudaStream_t stream, int device) {
 void attn_decode_batch(const DecodeArgs& a, const BatchAttnSlot* slots, int batch, cudaStream_t stream) {
     const bool full = a.window == 0;
     require(batch >= 1 && batch <= MAXM && a.M == 1, "expected 1..8 independent M=1 rows");
-    require(a.hkv == 8 || a.hkv == 4, "hkv must be 8 or 4");
+    detail::check_heads(a.hkv);
     require(slots && a.proj && a.q_scale && a.r_scale && a.rel_proj && a.k_conv && a.v_conv &&
                 a.workspace && a.out,
             "null batch argument");
@@ -744,13 +744,10 @@ void attn_decode_batch(const DecodeArgs& a, const BatchAttnSlot* slots, int batc
         else if (a.cache_fp8) launch_batch<CS, true, true, Hkv>(packet, batch, stream, device);
         else launch_batch<CS, true, false, Hkv>(packet, batch, stream, device);
     };
-    if (a.hkv == 8) {
-        if (cs == 16) launch.operator()<16, 8>();
-        else launch.operator()<8, 8>();
-    } else {
-        if (cs == 16) launch.operator()<16, 4>();
-        else launch.operator()<8, 4>();
-    }
+    detail::dispatch_heads(a.hkv, [&]<int Hkv>() {
+        if (cs == 16) launch.operator()<16, Hkv>();
+        else launch.operator()<8, Hkv>();
+    });
 }
 
 }  // namespace ingine::kernels::attn

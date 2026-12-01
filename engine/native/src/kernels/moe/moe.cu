@@ -142,7 +142,7 @@ template <int FMT>
 struct Layout {
     // bytes per row of codes / scales for a matrix with K columns
     static constexpr int code_bytes(int K) { return FMT == 0 ? K / 2 : K; }
-    static constexpr int scale_bytes(int K) { return FMT == 0 ? K / 16 : K / 32; }
+    static constexpr int scale_bytes(int K) { return FMT == 0 ? K / 16 : (K + 31) / 32; }
 };
 
 template <int FMT>
@@ -200,19 +200,42 @@ template <int FMT, int K>
 __device__ __forceinline__ void load_w(Frag<FMT>& f, const uint8_t* codes, const uint8_t* scales, int c,
                                        float factor, std::uint64_t pol) {
     constexpr int CB = Layout<FMT>::code_bytes(K), SB = Layout<FMT>::scale_bytes(K);
-    f.r0 = load_chunk<FMT>(codes, scales, c, pol);
-    f.r1 = load_chunk<FMT>(codes + 8 * CB, scales + 8 * SB, c, pol);
+    auto chunk = [&](const uint8_t* row, const uint8_t* scale) {
+        if constexpr (K % 32 == 0) {
+            return load_chunk<FMT>(row, scale, c, pol);
+        } else {
+            // A 144-channel NVFP4 row is 72 bytes. Odd rows and its final half chunk
+            // only guarantee 8-byte code alignment and single-byte scale alignment.
+            const bool upper = 32 * c + 16 < K;
+            Chunk<FMT> ch{};
+            if constexpr (FMT == 0) {
+                const auto* words = reinterpret_cast<const uint2*>(row + c * 16);
+                const uint2 lo = __ldg(words);
+                const uint2 hi = upper ? __ldg(words + 1) : make_uint2(0, 0);
+                ch.q = make_uint4(lo.x, lo.y, hi.x, hi.y);
+                ch.s = ld_scale1(scale + 2 * c, pol);
+                if (upper) ch.s |= uint16_t(ld_scale1(scale + 2 * c + 1, pol)) << 8;
+            } else {
+                ch.q0 = ld_stream(row + c * 32, pol);
+                if (upper) ch.q1 = ld_stream(row + c * 32 + 16, pol);
+                ch.s = ld_scale1(scale + c, pol);
+            }
+            return ch;
+        }
+    };
+    f.r0 = chunk(codes, scales);
+    f.r1 = chunk(codes + 8 * CB, scales + 8 * SB);
     f.factor = factor;
 }
 
 // Activations: `xrow` is the lane's token activation row (K bf16) or nullptr (zero column).
-template <int FMT>
+template <int K, int FMT>
 __device__ __forceinline__ void load_x(Frag<FMT>& f, const __nv_bfloat16* xrow, int c) {
     if (xrow) {
         const uint8_t* xp = reinterpret_cast<const uint8_t*>(xrow + 32 * c);
 #pragma unroll
         for (int v = 0; v < 4; ++v) {
-            const uint4 q = ld_dep(xp + 16 * v);
+            const uint4 q = K % 32 == 0 || 32 * c + 8 * v < K ? ld_dep(xp + 16 * v) : make_uint4(0, 0, 0, 0);
             f.x[4 * v] = q.x, f.x[4 * v + 1] = q.y, f.x[4 * v + 2] = q.z, f.x[4 * v + 3] = q.w;
         }
     } else {
@@ -274,7 +297,7 @@ moe_up_kernel(const __nv_bfloat16* __restrict__ x, const int* __restrict__ idx, 
     Frag<FMT> f;
     load_w<FMT, K>(f, w + row * CB, ws + row * SB, 4 * warp + t, FMT == 0 ? wfactor[e] : 1.f,
                    l2::policy<WEIGHT_L2>());
-    load_x(f, on ? x + static_cast<size_t>(g) * K : nullptr, 4 * warp + t);
+    load_x<K>(f, on ? x + static_cast<size_t>(g) * K : nullptr, 4 * warp + t);
     float d[4] = {0.f, 0.f, 0.f, 0.f};
     mma_frag(f, d);
 
@@ -362,9 +385,8 @@ moe_down_kernel(const __nv_bfloat16* __restrict__ act, const int* __restrict__ i
         return kmask ? act + (static_cast<size_t>(g) * TOPK + (__ffs(kmask) - 1)) * K : nullptr;
     };
     const std::uint64_t wpol = l2::policy<WEIGHT_L2>();
-    // On TP=2 the last warp has two live chunks. Zero the other lanes before MMA;
-    // both code/scale and activation addressing use the compact, unpadded row.
-    const bool valid_chunk = c < K / 32;
+    // Lanes beyond the final weight chunk contribute zero to the warp MMA.
+    const bool valid_chunk = c < (K + 31) / 32;
     auto load = [&](int u, Frag<FMT>& f) {
         if constexpr (K % 128 != 0) {
             if (!valid_chunk) {
@@ -381,12 +403,12 @@ moe_down_kernel(const __nv_bfloat16* __restrict__ act, const int* __restrict__ i
     Frag<FMT> nxt;
     if (p < U) load(p, nxt);
     pdl_wait();
-    if (p < U) load_x(nxt, valid_chunk ? xrow(p) : nullptr, c);
+    if (p < U) load_x<K>(nxt, valid_chunk ? xrow(p) : nullptr, c);
 #pragma unroll 1
     for (int base = 0; base < U; base += DOWN_PAR) {
         const Frag<FMT> cur = nxt;
         const int u = base + p;
-        if (u + DOWN_PAR < U) load(u + DOWN_PAR, nxt), load_x(nxt, valid_chunk ? xrow(u + DOWN_PAR) : nullptr, c);  // next round
+        if (u + DOWN_PAR < U) load(u + DOWN_PAR, nxt), load_x<K>(nxt, valid_chunk ? xrow(u + DOWN_PAR) : nullptr, c);  // next round
         float d[4] = {0.f, 0.f, 0.f, 0.f};
         if (u < U) mma_frag(cur, d);
 #pragma unroll
@@ -409,8 +431,8 @@ moe_down_kernel(const __nv_bfloat16* __restrict__ act, const int* __restrict__ i
     }
     pdl_trigger();  // only the short epilogue remains; dependents still wait for our completion
 
-    if (threadIdx.x < TILE * M) {
-        const int r = threadIdx.x & (TILE - 1), n = threadIdx.x / TILE;
+    for (int i = threadIdx.x; i < TILE * M; i += blockDim.x) {
+        const int r = i % TILE, n = i / TILE;
         float s = 0.f;
 #pragma unroll
         for (int k = 0; k < TOPK; ++k) {
@@ -459,11 +481,10 @@ moe_down_kernel(const __nv_bfloat16* __restrict__ act, const int* __restrict__ i
 
 // Independent expert/tile work supplies more resident blocks than the
 // 144-channel-tile kernel. Store only the selected token/expert pairs.
-template <int FMT>
-__global__ void __launch_bounds__(down_groups<I / 2> * 32)
+template <int FMT, int K>
+__global__ void __launch_bounds__(down_groups<K> * 32)
 moe_down_experts(const __nv_bfloat16* act, const int* idx, const uint8_t* w, const uint8_t* ws,
                  const float* wfactor, int M, float* dots) {
-    constexpr int K = I / 2;
     constexpr int Groups = down_groups<K>;
     constexpr int CB = Layout<FMT>::code_bytes(K), SB = Layout<FMT>::scale_bytes(K);
     __shared__ float part[Groups][32][4];
@@ -480,7 +501,7 @@ moe_down_experts(const __nv_bfloat16* act, const int* idx, const uint8_t* w, con
     if (__ffsll(static_cast<long long>(mask)) - 1 != slot) return;
 
     const int c = 4 * warp + t;
-    const bool valid = c < K / 32;
+    const bool valid = c < (K + 31) / 32;
     const unsigned token_slots = g < M ? unsigned(mask >> (8 * g)) & 0xffu : 0u;
     const auto* x = token_slots && valid
         ? act + (g * TOPK + __ffs(token_slots) - 1) * K : nullptr;
@@ -489,7 +510,7 @@ moe_down_experts(const __nv_bfloat16* act, const int* idx, const uint8_t* w, con
     if (valid)
         load_w<FMT, K>(f, w + row * CB, ws + row * SB, c, FMT == 0 ? wfactor[e] : 1.f,
                        l2::policy<WEIGHT_L2>());
-    load_x(f, x, c);
+    load_x<K>(f, x, c);
     float d[4]{};
     mma_frag(f, d);
 #pragma unroll
@@ -507,8 +528,8 @@ moe_down_experts(const __nv_bfloat16* act, const int* idx, const uint8_t* w, con
         tile[g + 8][2 * t + 1] = sum[3];
     }
     __syncthreads();
-    const int n = threadIdx.x / TILE, r = threadIdx.x % TILE;
-    if (n < M) {
+    for (int i = threadIdx.x; i < M * TILE; i += blockDim.x) {
+        const int n = i / TILE, r = i % TILE;
         unsigned slots = unsigned(mask >> (8 * n)) & 0xffu;
         while (slots) {
             const int k = __ffs(slots) - 1;
@@ -566,9 +587,9 @@ __device__ __forceinline__ void wide_tile(
     for (int half = 0; half < 2; ++half) {
         const int n = half * 8 + g;
         const unsigned slots = mask.row(n);
-        const auto* row = slots && c < K / 32
+        const auto* row = slots && c < (K + 31) / 32
             ? x + size_t(Up ? n : n * TOPK + __ffs(slots) - 1) * K : nullptr;
-        load_x(f, row, c);
+        load_x<K>(f, row, c);
         float d[4]{};
         mma_frag(f, d);
 #pragma unroll
@@ -595,7 +616,7 @@ __device__ __forceinline__ void wide_weights(Frag<FMT>& f, int expert, int tile,
     constexpr int CB = Layout<FMT>::code_bytes(K), SB = Layout<FMT>::scale_bytes(K);
     const int g = (threadIdx.x & 31) >> 2;
     const size_t row = size_t(expert) * rows + tile * TILE + g;
-    if (c < K / 32)
+    if (c < (K + 31) / 32)
         load_w<FMT, K>(f, w + row * CB, ws + row * SB, c, FMT == 0 ? factor[expert] : 1.f,
                        l2::policy<WEIGHT_L2>());
 }
@@ -677,7 +698,7 @@ moe_down_wide(const __nv_bfloat16* act, const int* idx, const float* wts,
         }
         if (tid == 0) count = u;
     }
-    if (tid < M * TOPK) weights[tid] = ld_dep(wts + tid);
+    for (int i = tid; i < M * TOPK; i += blockDim.x) weights[i] = ld_dep(wts + i);
     for (int i = tid; i < M * TILE; i += blockDim.x) sbuf[i / TILE][i % TILE] = 0.f;
     __syncthreads();
 
@@ -823,27 +844,27 @@ void moe_down_partial(const __nv_bfloat16* act, int M, const int* idx, const flo
     require(act && idx && wts && w2 && w2_scale && (out_bf16 || out_f32 || expert_dots), "moe_down_partial: null argument");
     require(fmt == Format::MXFP8 || w2_factor, "NVFP4 experts need a factor tensor");
     const bool nv = fmt == Format::NVFP4;
-    if (intermediate == I / 2 && M >= 2 && workspace) {
-        auto* dots = expert_dots ? expert_dots : workspace;
-        if (M > MAXM) {
-            launch(nv ? moe_wide_experts<0, I / 2, false> : moe_wide_experts<1, I / 2, false>,
-                   dim3(H / TILE, M * TOPK), down_groups<I / 2> * 32, pdl, stream, act, idx,
-                   static_cast<const uint8_t*>(w2), static_cast<const uint8_t*>(w2_scale),
-                   nv ? w2_factor : nullptr, M, H, nullptr, dots);
-        } else {
-            launch(nv ? moe_down_experts<0> : moe_down_experts<1>, dim3(H / TILE, M * TOPK),
-                   down_groups<I / 2> * 32, pdl, stream, act, idx, static_cast<const uint8_t*>(w2),
-                   static_cast<const uint8_t*>(w2_scale), nv ? w2_factor : nullptr, M, dots);
-        }
-        if (out_f32 || out_bf16) {
-            constexpr int threads = 128;
-            moe_down_combine<<<dim3((H / 4 + threads - 1) / threads, M), threads, 0, stream>>>(
-                reinterpret_cast<const float4*>(dots), wts, reinterpret_cast<float4*>(out_f32), out_bf16);
-            CUDA_CHECK(cudaGetLastError());
-        }
-        return;
-    }
     auto go = [&]<int K>() {
+        if (K != I && M >= 2 && workspace) {
+            auto* dots = expert_dots ? expert_dots : workspace;
+            if (M > MAXM) {
+                launch(nv ? moe_wide_experts<0, K, false> : moe_wide_experts<1, K, false>,
+                       dim3(H / TILE, M * TOPK), down_groups<K> * 32, pdl, stream, act, idx,
+                       static_cast<const uint8_t*>(w2), static_cast<const uint8_t*>(w2_scale),
+                       nv ? w2_factor : nullptr, M, H, nullptr, dots);
+            } else {
+                launch(nv ? moe_down_experts<0, K> : moe_down_experts<1, K>, dim3(H / TILE, M * TOPK),
+                       down_groups<K> * 32, pdl, stream, act, idx, static_cast<const uint8_t*>(w2),
+                       static_cast<const uint8_t*>(w2_scale), nv ? w2_factor : nullptr, M, dots);
+            }
+            if (out_f32 || out_bf16) {
+                constexpr int threads = 128;
+                moe_down_combine<<<dim3((H / 4 + threads - 1) / threads, M), threads, 0, stream>>>(
+                    reinterpret_cast<const float4*>(dots), wts, reinterpret_cast<float4*>(out_f32), out_bf16);
+                CUDA_CHECK(cudaGetLastError());
+            }
+            return;
+        }
         if (M > MAXM) {
             launch(nv ? moe_down_wide<0, K, true> : moe_down_wide<1, K, true>, dim3(H / TILE),
                    down_groups<K> * 32, pdl, stream, act, idx, wts, static_cast<const uint8_t*>(w2),
@@ -857,7 +878,11 @@ void moe_down_partial(const __nv_bfloat16* act, int M, const int* idx, const flo
     };
     if (intermediate == I / 2) go.operator()<I / 2>();
     else if (intermediate == I) go.operator()<I>();
-    else require(false, "moe_down_partial: width must be 576 or 1152");
+    else if (intermediate == 288) go.operator()<288>();
+    else if (intermediate == 160) go.operator()<160>();
+    else if (intermediate == 144) go.operator()<144>();
+    else if (intermediate == 128) go.operator()<128>();
+    else require(false, "moe_down_partial: unsupported intermediate width");
 }
 
 }  // namespace ingine::kernels::moe

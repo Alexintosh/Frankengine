@@ -2,12 +2,24 @@
 // b*M+M-1 belong to sequence b), every sequence in its own request slot.
 #pragma once
 
+#include "kernels/batch/dense.h"
+
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include <cstdint>
 
 namespace ingine::kernels::batch {
+
+struct TpVocabBounds {
+  std::int32_t begin[8];
+  std::int32_t end[8];
+};
+
+// One rank-major partial per row. Bounds are embedded in the captured launch.
+void head_reject_merge_tpN(const RejectShardPartial* gathered, TpVocabBounds bounds, int tp_size,
+                           const float* temps, std::uint64_t seed, const std::uint64_t* d_seed,
+                           const RejectSpec& reject, int rows, std::int32_t* out, cudaStream_t stream);
 
 // model.static_conv per sequence, with the arithmetic of prefill::static_conv: sequence b's rows [rows[b],
 // rows[b+1]) of x continue slot slots[b]'s conv state (fp32 [3, C] at state + slots[b] * slot_stride, oldest row

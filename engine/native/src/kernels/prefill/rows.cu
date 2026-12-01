@@ -41,6 +41,20 @@ __device__ __forceinline__ void load_bf16x4(const uint16_t* p, float (&f)[4]) {
   f[0] = bf_lo(u.x), f[1] = bf_hi(u.x), f[2] = bf_lo(u.y), f[3] = bf_hi(u.y);
 }
 
+// Handles compact TP=4 (4-byte aligned K/V/row stride) and TP=8 (2-byte aligned odd K/V/row stride) rows.
+__device__ __forceinline__ void load_bf16x4_any(const uint16_t* p, float (&f)[4]) {
+  const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+  if ((addr & 7u) == 0) {
+    load_bf16x4(p, f);
+  } else if ((addr & 3u) == 0) {
+    const uint32_t u0 = *reinterpret_cast<const uint32_t*>(p);
+    const uint32_t u1 = *reinterpret_cast<const uint32_t*>(p + 2);
+    f[0] = bf_lo(u0), f[1] = bf_hi(u0), f[2] = bf_lo(u1), f[3] = bf_hi(u1);
+  } else {
+    f[0] = bf2f(p[0]), f[1] = bf2f(p[1]), f[2] = bf2f(p[2]), f[3] = bf2f(p[3]);
+  }
+}
+
 __device__ __forceinline__ void store_bf16x4(uint16_t* p, const float (&f)[4]) {
   *reinterpret_cast<uint2*>(p) = make_uint2(pack_bf16x2(f[0], f[1]), pack_bf16x2(f[2], f[3]));
 }
@@ -66,7 +80,7 @@ __global__ void __launch_bounds__(256) attn_prep_kernel(const AttnPrepParams p) 
   for (int h = warp; h < Heads; h += 8) {
     const int d = lane * 4;
     float x[4];
-    load_bf16x4(row + h * kHeadDim + d, x);
+    load_bf16x4_any(row + h * kHeadDim + d, x);
     const float4 sc = *reinterpret_cast<const float4*>(p.q_scale + h * kHeadDim + d);
     x[0] *= sc.x, x[1] *= sc.y, x[2] *= sc.z, x[3] *= sc.w;
     const float f = clip_factor(warp_sum(x[0] * x[0] + x[1] * x[1] + x[2] * x[2] + x[3] * x[3]), qk_clip);
@@ -104,7 +118,7 @@ __global__ void __launch_bounds__(256) attn_prep_kernel(const AttnPrepParams p) 
     for (int j = 0; j < 4; ++j) {
       const int src = t - 3 + j;
       if (src >= 0) {
-        load_bf16x4(reinterpret_cast<const uint16_t*>(p.proj) + size_t(src) * p.ld + off + c, ext[j]);
+        load_bf16x4_any(reinterpret_cast<const uint16_t*>(p.proj) + size_t(src) * p.ld + off + c, ext[j]);
       } else {
         const float4 s4 = *reinterpret_cast<const float4*>(state + (3 + src) * KvDim + c);
         ext[j][0] = s4.x, ext[j][1] = s4.y, ext[j][2] = s4.z, ext[j][3] = s4.w;
@@ -906,12 +920,14 @@ void attn_prep(const AttnPrepParams& p, cudaStream_t stream) {
   };
   if (p.hkv == kKvHeads) dispatch.template operator()<kKvHeads>();
   else if (p.hkv == kKvHeads / 2) dispatch.template operator()<kKvHeads / 2>();
+  else if (p.hkv == kKvHeads / 4) dispatch.template operator()<kKvHeads / 4>();
+  else if (p.hkv == kKvHeads / 8) dispatch.template operator()<kKvHeads / 8>();
   else throw std::invalid_argument("attn_prep: unsupported KV head count");
 }
 
 void rel_logits(const __nv_bfloat16* rel, const float* rel_proj, int T, __nv_bfloat16* out, cudaStream_t stream,
                 int heads) {
-  if (heads != kHeads && heads != kHeads / 2)
+  if (heads != kHeads && heads != kHeads / 2 && heads != kHeads / 4 && heads != kHeads / 8)
     throw std::invalid_argument("rel_logits: unsupported head count");
   const int M = T * heads;
   const dim3 grid(kRelExtent / 64, (M + 255) / 256);

@@ -243,8 +243,8 @@ fp8_gemm_128x128_kernel(const uint8_t* __restrict__ A, const float* __restrict__
 #pragma unroll
   for (int ni = 0; ni < 8; ++ni) {
     const int c0 = n0 + wn * 64 + ni * 8 + t4 * 2;
-    if (c0 + 1 < N) sb[ni] = __ldg(reinterpret_cast<const float2*>(b_scale + c0));
-    else sb[ni] = make_float2(c0 < N ? __ldg(b_scale + c0) : 0.f, 0.f);
+    if (c0 + 1 < N && (reinterpret_cast<uintptr_t>(b_scale + c0) & 7) == 0) sb[ni] = __ldg(reinterpret_cast<const float2*>(b_scale + c0));
+    else sb[ni] = make_float2(c0 < N ? __ldg(b_scale + c0) : 0.f, c0 + 1 < N ? __ldg(b_scale + c0 + 1) : 0.f);
   }
 #pragma unroll
   for (int mi = 0; mi < 2; ++mi) {
@@ -487,7 +487,7 @@ void launch_fp8_dense_gemm(const uint8_t* A, const float* a_scale, int lda,
 }  // namespace
 
 void quantize_fp8_rows(const __nv_bfloat16* x, int ldx, int M, int K, uint8_t* q, float* scale, cudaStream_t stream) {
-  if (M <= 0 || K <= 0 || K % 8 != 0 || ldx < K)
+  if (M <= 0 || K <= 0 || K % 8 != 0 || ldx < K || ldx % 8 != 0)
     throw std::invalid_argument("quantize_fp8_rows: invalid shape");
   const auto* src = reinterpret_cast<const uint16_t*>(x);
   if (K <= 4096)
@@ -499,7 +499,7 @@ void quantize_fp8_rows(const __nv_bfloat16* x, int ldx, int M, int K, uint8_t* q
 void fp8_dense_gemm(const uint8_t* A_q, const float* a_scale, int lda,
                     const void* B_q, const float* b_scale, int ldb,
                     void* C, int ldc, bool c_fp32, int M, int N, int K, cudaStream_t stream, int sm_count) {
-  if (M <= 0 || N <= 0 || K <= 0 || K % 64 != 0 || lda % 16 != 0 || ldb % 16 != 0 || sm_count <= 0)
+  if (M <= 0 || N <= 0 || K <= 0 || ldc < N || K % 64 != 0 || lda % 16 != 0 || ldb % 16 != 0 || sm_count <= 0)
     throw std::invalid_argument("fp8_dense_gemm: unsupported shape or alignment");
   static const bool legacy = [] {
     const char* value = std::getenv("INGINE_FP8_GEMM_LEGACY");

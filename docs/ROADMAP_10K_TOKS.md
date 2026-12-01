@@ -6,7 +6,7 @@
 
 > **Central North Star (Goal B):** **`10,000 tok/s` single-stream (`c = 1`, `<= 100 us/token`)** on `thinkingmachines/Inkling-2-Mini` (`30B-A3.6B` Looped MoE, 48 layer visits/token) running on **`8x B200 NVLink 5`** (or higher-bandwidth fabric), grounded in real measurements from **`1x DGX Spark (GB10)`**, **`2x DGX Spark (TP=2 RoCEv2)`**, and **`1x RTX PRO 6000 Blackwell (96 GB)`**.
 >
-> **Last updated:** 2026-11-30 (`main@efddfd9` - Step 1 merged: `S3.2` `BLOCK=16`, `S0.3b` PDL hoisting, `S0.3c` `PromptLookupIndex`)
+> **Last updated:** 2026-12-01 (Step 3 merged: `S2.1` `TP in {1, 2, 4, 8}` + `S2.2` `NvlsBackend` / `P2PBackend` / `loopback` pre-flight verified on GB10 at `$0` B200 cost)
 
 ---
 
@@ -31,7 +31,7 @@ Always separate **single-stream latency throughput (Central North Star)** from *
 | **Stage 0 (`T_fixed` & `sm_120a` `c=1`)** | **`[DONE - Merged @ efddfd9]`** | `S0.1/0.2/0.3` R1-R3 + `DRAFT-01..04` + `S0.3b` PDL hoisting (`-35..-36 us/verify`, `0` variance) + `S0.3c` `PromptLookupIndex` (`+1.9%` copy, `0` regr.) merged. `1x PRO 6000`: `ALL 73` `438.3` geo, `Thinking c=1` `455.0`, Code `c=1` **`732.5 tok/s`**. | Optional: single-weight-read `M=16` `gemv`/`gates` + `S0.4` solo `M=15` warp-GEMV top-16. |
 | **Prefill & Batch (`Wave 3 + 4 + 4.5`)** | **`[DONE - Merged @ 6536cdd]`** | Lossless prefill **`37,524 tok/s`** (`1x PRO 6000`) & **`6,667 tok/s`** (`1x GB10`, beats TensorFold v3 across `8K..128K`); Wave 3B/3C `BatchDFlash2` `58%` graph hit, **`4,106 tok/s`** (`c=64`). Accelerates `S3.1` rollout collection `~2x`. | Follow-up batch item: bucketize `BatchDecoder` graphs (`81/115` bypasses at `c=64`). |
 | **Stage 1 (`1x B200` `sm_100a` `tcgen05`)** | **`[PARTIAL: S1.2 DONE, S1.1 TODO]`** | `S1.2` `BatchDFlash2` graph bucketing merged (`6536cdd`). | **`S1.1` (`$0` prep -> `1x B200`):** Port `wgemm`, `batch/moe`, `fp8_gemm`, `head_sample` to `sm_100a` `tcgen05.mma`. |
-| **Stage 2 (`8x B200` `TP=8` + `NvlsBackend`)** | **`[TODO - #1 $0 PRE-FLIGHT]`** | `tp_comm::CommBackend` abstraction live; `TP=2` `80 B/row` `RejectShardPartial` & `64 B VerifyProposal` verified (`EXP-043`, `efddfd9`). | **`S2.1` (`TP=4/8` layout + `N`-way merge + L20-23 MXFP8 `I=144` or `TP=8/EP=8`) & `S2.2` (`NvlsBackend` `multimem`)** - next `$0` pre-flight sprint! |
+| **Stage 2 (`8x B200` `TP=8` + `NvlsBackend`)** | **`[PRE-FLIGHT DONE - GB10 Verified]`** | **`S2.1` (`TP in {1, 2, 4, 8}` across kernels, `TpRuntime`, `Decoder`, `Prefiller`, `BatchDecoder`, `DFlash2`, `TpControl`, uneven `200,058` vocab, `L20-23` MXFP8 `160/128` split, odd TP=8 projection rows) & `S2.2` (`NvlsBackend` `multimem` + `P2PBackend` + `loopback`, optional `libibverbs`, `sm_100a`/`sm_121a`) implemented and verified on GB10 (`compute-sanitizer` 0 errors, `$0` B200 cost)!** | **Live `8x B200` bring-up:** benchmark `NvlsBackend` AR latency (`< 2.5 us`), `TP=8` `c=1` round time (`<= 0.80 ms`), and `33/33` golden parity. |
 | **Stage 3 (`DFlash2-G15`, `BLOCK=16`)** | **`[ENGINE S3.2 DONE @ efddfd9; S3.1 PILOT MERGED]`** | **`S3.2` engine `BLOCK=16` (`--spec-widths wide16`, `240`-edge selector, `M=16` `attn`/`moe`/`dense`/`head` live on `Inkling-2-Mini`, `+40 MB` VRAM, `0` spills) MERGED!** `Looped2LDFlash2` pilot merged (`30a662f`). | **`S3.1` (`1x B200`, ~6-10h):** Full `15M-30M` token `tv_accept` distillation (`lr=2e-4..5e-4`, `15K-30K` steps) to prove `alpha+1 >= 8.5`. |
 | **Stage 4 (`Persistent Loop-Core Megakernel`)** | **`[TODO - 8x B200 Sprint]`** | Roofline & microsecond budget locked (`120 us -> < 40 us` visit overhead). | **`S4.1`:** Persistent `sm_100a` megakernel for `layers 6..17 x 3` with inline `multimem` NVLS reductions. |
 
@@ -147,17 +147,16 @@ Every stage has an objective **Go/No-Go gate** on cheaper hardware before spendi
 
 ---
 
-### Stage 2 - `8x B200` `TP=8` + `NvlsBackend` (`NVLink 5 SHARP`) `[TODO - #1 $0 PRE-FLIGHT PRIORITY]`
-*Both `S2.1` and `S2.2` can be designed, implemented, and unit-tested offline/on `2x Spark` at `$0` B200 rental cost!*
+### Stage 2 - `8x B200` `TP=8` + `NvlsBackend` (`NVLink 5 SHARP`) `[PRE-FLIGHT DONE - Ready for 8x B200]`
+*Both `S2.1` and `S2.2` have been implemented and verified on GB10 (`sm_121a` + `sm_100a` PTX build, `compute-sanitizer --tool memcheck` 0 errors) at `$0` B200 rental cost.*
 
-- **`S2.1` (`[TODO]` - `$0` Pre-Flight) - Generalize `TpLayout` & Collectives to `TP in {1, 2, 4, 8}`:**
-  - Generalize `model/tp_layout.h`, `model/tp_runtime.cpp`, `model/batch.cpp`, `model/dflash2.cu`, and `head_reject_merge_tpN` (`N`-way merge of `80 B/row` `RejectShardPartial` = `8 x 80 B x 16 = 10 KB` total!).
-  - Handle `L20-23` MXFP8 `I_local = 144` (not divisible by 32) cleanly via Option A (`I_local = 160` padded or NVFP4 L20-23) or Option B (`TP=8` Attention + `EP=8` MoE).
-  - Replace `TpControl` 1-worker pipe with an `N-1` broadcast controller (or MPI/NCCL bootstrap).
-- **`S2.2` (`[TODO]` - `$0` Pre-Flight) - `NvlsBackend` behind `tp_comm::CommBackend`:**
-  - Implement NVLink 5 `multimem.ld_reduce` / `multimem.st` (CUDA VMM `CU_MEM_HANDLE_TYPE_FABRIC` multicast objects) with in-kernel spin barriers - **zero CPU proxy, `< 2.5 us` per AllReduce**!
-  - Use `NVLS` for `96x` target AllReduces, `10x` sharded `DFlash2` AllReduces, and `RejectShardPartial` allgather.
-- **Stage 2 Gate (on `8x B200` with existing `Gamma = 7` `DFlash2`):**
+- **`S2.1` (`[PRE-FLIGHT DONE]` - GB10 Verified) - Generalize `TpLayout`, Kernels & Runtime to `TP in {1, 2, 4, 8}`:**
+  - Generalized `attn`, `attn_batch`, `prefill/attention`, `prefill/rows`, `prefill/fp8_gemm`, `prefill/gemm`, `batch/dense` (`TunedGemm`), `dense/gemv` (`output_stride`), `moe`, `prefill/wgemm`, `batch/moe`, and `head_reject_merge_tpN` (`TpVocabBounds`) across `hkv in {8, 4, 2, 1}` and expert widths `{1152, 576, 288, 160, 144, 128}` (including TP=8 `L20-23` MXFP8 `160/128` split, NVFP4 `144->160` pad, uneven `200,058` vocab shards, and odd TP=8 projection offsets `SEG_K=819`, `R=1075/1083`).
+  - Generalized `TpRuntime`, `Decoder`, `Prefiller`, `BatchDecoder`, `DFlash2`, `BatchDrafter`, CLI apps (`serve`, `bench`, `batch`, `validate`), and `TpControl` TCP fan-out (`1/3/7` workers with handshake and timeout, preserving Dual-Spark `TP=2` stdio compatibility).
+- **`S2.2` (`[PRE-FLIGHT DONE]` - GB10 Verified) - `NvlsBackend` + `P2PBackend` + `loopback` behind `tp_comm::CommBackend`:**
+  - Implemented CUDA VMM `cuMulticast*` + `multimem.ld_reduce` / `multimem.st` (`NvlsBackend`), `P2PBackend` with Unix-socket `SCM_RIGHTS` bootstrap (stale-socket recovery, coordinated `auto` fallback to P2P, eager kernel preload for `CUDA_MODULE_LOADING=LAZY`), single-GPU multi-rank `loopback`, and optional `libibverbs` build.
+  - Verified `test_intra_node_bootstrap` (no `libcuda.so` dependency) and `test_comm_tpN` (`TP in {1, 2, 4, 8}`, eager + 3 CUDA Graph replays, `compute-sanitizer --tool memcheck` 0 errors) on GB10 (`sm_121a` + `sm_100a`).
+- **Stage 2 Gate (live `8x B200` bring-up with existing `Gamma = 7` `DFlash2`):**
   - `c = 1` round time **`<= 0.80 ms`**, single-stream Code/Refactor **`>= 6,000-7,000 tok/s`**, `33/33` golden & `30/30` guard PASS.
 
 ---

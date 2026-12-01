@@ -1,6 +1,7 @@
 #include "common/test_util.h"
-#include "kernels/batch/dense.h"
+#include "kernels/batch/batch.h"
 #include "kernels/common/pico12.cuh"
+#include "model/tp_layout.h"
 
 #include <algorithm>
 #include <array>
@@ -29,6 +30,23 @@ struct PackedShard {
     INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
   }
 };
+
+void check_kv_history(int tp, bool full, cudaStream_t stream) {
+  constexpr int rows = 3;
+  const ingine::model::TpLayout layout(tp);
+  const int ld = layout.projection_rows(full), width = layout.kv_dim_local;
+  const int k = layout.weight_offset(ingine::model::SEG_K), v = layout.weight_offset(ingine::model::SEG_V);
+  std::vector<__nv_bfloat16> src(rows * ld);
+  for (size_t i = 0; i < src.size(); ++i) src[i] = float_to_bf16(float((i * 17) % 251));
+  DeviceArray<__nv_bfloat16> input(src), hist_k(rows * width), hist_v(rows * width);
+  batch::keep_kv(input.get(), ld, rows, k, v, hist_k.get(), hist_v.get(), stream, width);
+  INGINE_TEST_CUDA(cudaStreamSynchronize(stream));
+  const auto keys = hist_k.download(), values = hist_v.download();
+  for (int r = 0; r < rows; ++r) {
+    INGINE_CHECK(std::memcmp(keys.data() + r * width, src.data() + r * ld + k, width * sizeof(src[0])) == 0);
+    INGINE_CHECK(std::memcmp(values.data() + r * width, src.data() + r * ld + v, width * sizeof(src[0])) == 0);
+  }
+}
 
 // Compaction can cross both dispatch boundaries. Pin the reduction order (all raw FP32 logits)
 // as well as the sampled ID, including positive temperatures on nonconsecutive original rows.
@@ -82,7 +100,7 @@ void check_compact_head(Format format, int rows, cudaStream_t stream) {
   }
 }
 
-void check_shards(Format format, int rows, int split, cudaStream_t stream) {
+void check_shards(Format format, int rows, int split, cudaStream_t stream, int ranks = 2) {
   std::vector<__nv_bfloat16> weights(V * H, float_to_bf16(0.f));
   std::vector<uint8_t> codes(V * (H / 2));
   constexpr std::array dots{0.f, 1.f, 2.f, 3.f, -1.f, -2.f, -3.f};
@@ -98,8 +116,14 @@ void check_shards(Format format, int rows, int split, cudaStream_t stream) {
     codes[v * (H / 2)] |= 5 << 4;
   }
   const DeviceArray<__nv_bfloat16> bf16_weights(weights);
-  const PackedShard packed_full(weights.data(), V), packed_left(weights.data(), split),
-      packed_right(weights.data() + split * H, V - split);
+  const PackedShard packed_full(weights.data(), V);
+  batch::TpVocabBounds bounds{};
+  std::vector<PackedShard> packed;
+  for (int k = 0; k < ranks; ++k) {
+    bounds.begin[k] = k ? bounds.end[k - 1] : 0;
+    bounds.end[k] = split + (V - split) * k / (ranks - 1);
+    packed.emplace_back(weights.data() + bounds.begin[k] * H, bounds.end[k] - bounds.begin[k]);
+  }
   const DeviceArray<uint8_t> nvfp4_codes(codes), nvfp4_scales(std::vector<uint8_t>(V * (H / 16), 0x38));
 
   std::vector<__nv_bfloat16> activations(rows * H, float_to_bf16(0.f));
@@ -114,6 +138,11 @@ void check_shards(Format format, int rows, int split, cudaStream_t stream) {
     ids[r * K + 1] = split;
     picked[r] = 0;
     probs[r * K] = 1.f;
+  }
+  for (int r = 6; r < rows; ++r) {
+    const int boundary = bounds.begin[1 + (r - 6) % (ranks - 1)];
+    ids[r * K] = boundary - 1;
+    ids[r * K + 1] = boundary;
   }
   picked[3] = 1;
   probs[3 * K + 1] = 0x1p-20f;
@@ -132,7 +161,7 @@ void check_shards(Format format, int rows, int split, cudaStream_t stream) {
   const DeviceArray<uint8_t> d_active(active);
   DeviceArray<uint64_t> d_seed(1);
   DeviceArray<int32_t> full(rows), merged(rows);
-  DeviceArray<batch::RejectShardPartial> shards(2 * rows);
+  DeviceArray<batch::RejectShardPartial> shards(ranks * rows);
   const std::size_t count = format == Format::nvfp4 ? batch::head_partials_nvfp4(rows, V)
                                                   : batch::head_partials(rows, V);
   DeviceArray<int2> partials(count);
@@ -154,10 +183,10 @@ void check_shards(Format format, int rows, int split, cudaStream_t stream) {
                          out, stream, begin, nullptr, seed, pico ? &packed.host.layout : nullptr, &reject, shard_out);
     }
   };
-  auto launch_sharded = [&](const uint64_t* seed) {
-    launch(0, split, packed_left, nullptr, shards.get(), seed);
-    launch(split, V - split, packed_right, nullptr, shards.get() + rows, seed);
-    batch::head_reject_merge_tp2(shards.get(), split, d_temps.get(), 123, seed, reject, rows, merged.get(), stream);
+  auto launch_sharded = [&](uint64_t* seed) {
+    for (int k = 0; k < ranks; ++k)
+      launch(bounds.begin[k], bounds.end[k] - bounds.begin[k], packed[k], nullptr, shards.get() + k * rows, seed);
+    batch::head_reject_merge_tpN(shards.get(), bounds, ranks, d_temps.get(), 123, seed, reject, rows, merged.get(), stream);
   };
 
   launch(0, V, packed_full, full.get(), nullptr, nullptr);
@@ -172,9 +201,17 @@ void check_shards(Format format, int rows, int split, cudaStream_t stream) {
       const int i = r * K + j;
       const int id = ids[i];
       const bool scored = active[r] && temps[r] > 0.f && id >= 0;
-      INGINE_CHECK(records[r].target_scores[j] == (scored && id < split ? expected_scores[i] : kNoScore));
-      INGINE_CHECK(records[rows + r].target_scores[j] == (scored && id >= split ? expected_scores[i] : kNoScore));
+      for (int k = 0; k < ranks; ++k) {
+        const bool owner = scored && id >= bounds.begin[k] && id < bounds.end[k];
+        INGINE_CHECK(records[k * rows + r].target_scores[j] == (owner ? expected_scores[i] : kNoScore));
+      }
     }
+  }
+  if (ranks == 2) {
+    DeviceArray<int32_t> legacy(rows);
+    batch::head_reject_merge_tp2(shards.get(), split, d_temps.get(), 123, nullptr, reject, rows, legacy.get(), stream);
+    INGINE_TEST_CUDA(cudaStreamSynchronize(stream));
+    INGINE_CHECK(legacy.download() == merged.download());
   }
   if (split < K) {
     INGINE_CHECK(records[5].best_token == std::numeric_limits<int32_t>::max());
@@ -189,7 +226,7 @@ void check_shards(Format format, int rows, int split, cudaStream_t stream) {
   INGINE_TEST_CUDA(cudaStreamEndCapture(stream, &graph));
   std::size_t nodes = 0;
   INGINE_TEST_CUDA(cudaGraphGetNodes(graph, nullptr, &nodes));
-  INGINE_CHECK(nodes == 7);  // Three head passes, their reductions and the merge.
+  INGINE_CHECK(nodes == size_t(2 * (ranks + 1) + 1));  // Each head pass, its reduction, and the merge.
   INGINE_TEST_CUDA(cudaGraphInstantiate(&exec, graph, 0));
   Rng seeds(817);
   bool support_residual = false, outside_residual = false, seed_changed_token = false;
@@ -217,13 +254,16 @@ int main() {
   if (skip_without_gpu()) return kSkip;
   cudaStream_t stream;
   INGINE_TEST_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+  for (int tp : {4, 8})
+    for (bool full : {false, true}) check_kv_history(tp, full, stream);
   for (const Format format : {Format::bf16, Format::pico12, Format::nvfp4}) {
     for (int rows : {6, 17, 43}) check_compact_head(format, rows, stream);
     check_shards(format, 6, 7, stream);
     check_shards(format, 17, 137, stream);
     check_shards(format, 43, 137, stream);
+    for (int ranks : {4, 8}) check_shards(format, 17, 7, stream, ranks);
   }
   INGINE_TEST_CUDA(cudaStreamDestroy(stream));
-  std::printf("PASS: two-shard rejection sampling matches the unsharded head\n");
+  std::printf("PASS: sharded rejection sampling matches the unsharded head\n");
   return 0;
 }

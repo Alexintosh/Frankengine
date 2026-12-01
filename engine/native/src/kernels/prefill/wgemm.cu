@@ -219,7 +219,7 @@ template <int I>
 __device__ __forceinline__ void quantize_nvfp4_tile(const GemmArgs& g, uint8_t* smem, int pb, int n) {
   constexpr int warps = NT / 32;
   constexpr int lines = I * sizeof(uint16_t) / 128;
-  static_assert((I * sizeof(uint16_t)) % 128 == 0 && lines <= 32);
+  static_assert(I % 16 == 0 && lines <= 32);
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
   auto* staged = reinterpret_cast<uint4*>(smem) + warp * (I / 8);
   for (int row = warp; row < n; row += warps) {
@@ -235,7 +235,7 @@ __device__ __forceinline__ void quantize_nvfp4_tile(const GemmArgs& g, uint8_t* 
       for (int j = 0; j < 8; ++j) rmax = fmaxf(rmax, fabsf(f[j]));
     }
     __syncwarp();
-    if (g.discard_act_l2 && lane < lines) {
+    if (I % 64 == 0 && g.discard_act_l2 && lane < lines) {
       const auto* line = reinterpret_cast<const uint8_t*>(src) + lane * 128;
       asm volatile("discard.global.L2 [%0], 128;" :: "l"(line) : "memory");
     }
@@ -295,16 +295,20 @@ template <int K>
 __global__ void quantize_mxfp8_rows_kernel(const uint16_t* __restrict__ src, uint8_t* __restrict__ codes,
                                            uint8_t* __restrict__ scales) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-  constexpr int NB = K / 32;
+  constexpr int NB = (K + 31) / 32;
   constexpr int SC_STRIDE = (NB + 3) / 4 * 4;
   const int row = blockIdx.x, tid = threadIdx.x;
-  if (tid >= NB) return;
+  if (tid >= SC_STRIDE) return;
+  if (tid >= NB) {
+    scales[size_t(row) * SC_STRIDE + tid] = 0;
+    return;
+  }
   const uint16_t* p = src + size_t(row) * K + tid * 32;
   const uint4 v[4] = {
       *reinterpret_cast<const uint4*>(p),
       *reinterpret_cast<const uint4*>(p + 8),
-      *reinterpret_cast<const uint4*>(p + 16),
-      *reinterpret_cast<const uint4*>(p + 24),
+      tid * 32 + 16 < K ? *reinterpret_cast<const uint4*>(p + 16) : make_uint4(0, 0, 0, 0),
+      tid * 32 + 24 < K ? *reinterpret_cast<const uint4*>(p + 24) : make_uint4(0, 0, 0, 0),
   };
   float f[32];
   float amax = 0.f;
@@ -330,7 +334,7 @@ __global__ void quantize_mxfp8_rows_kernel(const uint16_t* __restrict__ src, uin
   q1.w = cvt_e4m3x4(f[28] * inv, f[29] * inv, f[30] * inv, f[31] * inv);
   uint8_t* dst = codes + size_t(row) * K + tid * 32;
   *reinterpret_cast<uint4*>(dst) = q0;
-  *reinterpret_cast<uint4*>(dst + 16) = q1;
+  if (tid * 32 + 16 < K) *reinterpret_cast<uint4*>(dst + 16) = q1;
   scales[size_t(row) * SC_STRIDE + tid] = uint8_t(ex + 127);
 #endif
 }
@@ -360,13 +364,13 @@ struct Nvfp4Cfg {
   static constexpr int OFF_A = WS * W_BYTES;
   static constexpr int OFF_ASC = OFF_A + AS_N * A_BYTES;
   static constexpr int SMEM = OFF_ASC + ASC_SLOTS * ASC_BYTES;
-  static_assert(K % BK == 0 && SCALE_ROW % SCALE_BYTES == 0 && SMEM <= 49152);  // <= 48 KB -> 2 CTAs/SM
+  static_assert(K % 16 == 0 && (ScaleSteps == 1 || SCALE_ROW % SCALE_BYTES == 0) && SMEM <= 49152);  // <= 48 KB -> 2 CTAs/SM
 };
 
 template <Mode MODE, int K, int TM, int TN_, int I, int ScaleSteps>
 __global__ void __launch_bounds__(NT, 2) wgemm_nvfp4_kernel(const GemmArgs g) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-  constexpr int KS = K / BK;
+  constexpr int KS = (K + BK - 1) / BK;
   constexpr int NE = MODE == Mode::Up ? 2 * I : kHidden;
   using C = Nvfp4Cfg<K, TM, TN_, ScaleSteps>;
   using Scale = typename C::Scale;
@@ -381,7 +385,7 @@ __global__ void __launch_bounds__(NT, 2) wgemm_nvfp4_kernel(const GemmArgs g) {
   const int warp_m = warp / C::WN, warp_n = warp % C::WN;
   const int m_base = warp_m * C::WM_ROWS;
 
-  constexpr int NTILES_N = NE / C::TN;
+  constexpr int NTILES_N = (NE + C::TN - 1) / C::TN;
   int tile_idx, n_tile;
   if (!gemm_tile<MODE, NTILES_N>(g, tile_idx, n_tile)) return;
   const int4 tile = g.w.tiles[tile_idx];
@@ -411,27 +415,29 @@ __global__ void __launch_bounds__(NT, 2) wgemm_nvfp4_kernel(const GemmArgs g) {
     for (int i = 0; i < W_ITERS; ++i) {
       const int id = tid + i * NT, row = id >> 3, c16 = id & 7;
       const int start = chunk * 128 + (c16 << 4);
-      const bool valid = (K % C::WK == 0) || (start < C::CODE_ROW);
-      cp_async16(ws + swz_w128(row, c16), code_tile + int64_t(row) * C::CODE_ROW + (valid ? start : 0),
-                 valid ? 16 : 0);
+      const bool live = n0 + row < NE;
+      detail::stage_sector<C::CODE_ROW>(ws + swz_w128(row, c16), code_tile + int64_t(live ? row : 0) * C::CODE_ROW,
+                                        start, live);
     }
   };
 
   auto load_a = [&](int ks) {
     uint8_t* ad = a_smem + (ks % C::AS_N) * C::A_BYTES;
     if constexpr (TM == 256) {
-      cp_async16(ad + swz_a32(a_r, 0), a_code_row + ks * 32, a_code_valid ? 16 : 0);
-      cp_async16(ad + swz_a32(a_r, 1), a_code_row + ks * 32 + 16, a_code_valid ? 16 : 0);
+      detail::stage_sector<C::CODE_ROW>(ad + swz_a32(a_r, 0), a_code_row, ks * 32, a_code_valid);
+      detail::stage_sector<C::CODE_ROW>(ad + swz_a32(a_r, 1), a_code_row, ks * 32 + 16, a_code_valid);
     } else if (a_code_active) {
       const int a_c16 = tid & 1;
-      cp_async16(ad + swz_a32(a_r, a_c16), a_code_row + ks * 32 + (a_c16 << 4), a_code_valid ? 16 : 0);
+      detail::stage_sector<C::CODE_ROW>(ad + swz_a32(a_r, a_c16), a_code_row, ks * 32 + (a_c16 << 4), a_code_valid);
     }
     // Issue one aligned scale load per row and chunk. The barrier at the head
     // of each K step publishes this slot and retires its previous readers.
     if (ks % ScaleSteps == 0 && tid < TM) {
       const int chunk = ks / ScaleSteps;
       auto* dest = reinterpret_cast<Scale*>(asc_smem) + (chunk % C::ASC_SLOTS) * TM;
-      dest[tid] = a_sc_valid ? __ldg(reinterpret_cast<const Scale*>(a_sc_row) + chunk) : Scale{};
+      if constexpr (ScaleSteps == 1)
+        dest[tid] = a_sc_valid ? detail::scale_word<C::SCALE_ROW>(a_sc_row, 4 * chunk) : 0u;
+      else dest[tid] = a_sc_valid ? __ldg(reinterpret_cast<const Scale*>(a_sc_row) + chunk) : Scale{};
     }
   };
 
@@ -457,7 +463,10 @@ __global__ void __launch_bounds__(NT, 2) wgemm_nvfp4_kernel(const GemmArgs g) {
 #pragma unroll
     for (int nt = 0; nt < WN_TILES; ++nt) {
       const auto* ptr = reinterpret_cast<const Scale*>(wsc_row + nt * 16 * C::SCALE_ROW);
-      sfb[nt] = t4 < 2 ? __ldg(ptr + chunk) : Scale{};
+      const bool live = t4 < 2 && n0 + n_base + grp + (t4 & 1) * 8 + nt * 16 < NE;
+      if constexpr (ScaleSteps == 1)
+        sfb[nt] = live ? detail::scale_word<C::SCALE_ROW>(wsc_row + nt * 16 * C::SCALE_ROW, chunk * 4) : 0u;
+      else sfb[nt] = live ? __ldg(ptr + chunk) : Scale{};
     }
   };
   Scale scales[WN_TILES];
@@ -545,6 +554,7 @@ __global__ void __launch_bounds__(NT, 2) wgemm_nvfp4_kernel(const GemmArgs g) {
   if constexpr (MODE == Mode::Up) {
     __syncthreads();
     for (int i = tid * 8; i < n * cols; i += NT * 8) {
+      if (n0 / 2 + i % cols >= I) continue;
       auto* dst = g.out + size_t(pb + i / cols) * I + n0 / 2 + i % cols;
       *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(activated + i);
     }
@@ -575,7 +585,7 @@ struct Mxfp8Cfg {
   static constexpr int WM = 8 / WN;
   static constexpr int WM_ROWS = TM / WM;
   static constexpr int CODE_ROW = K;
-  static constexpr int SCALE_ROW = K / 32;
+  static constexpr int SCALE_ROW = (K + 31) / 32;
   static constexpr int A_SCALE_STRIDE = (SCALE_ROW + 3) / 4 * 4;
   static constexpr int WK = 128;
   static constexpr int KC = (K + WK - 1) / WK;
@@ -588,13 +598,13 @@ struct Mxfp8Cfg {
   static constexpr int OFF_A = WS * W_BYTES;
   static constexpr int OFF_ASC = OFF_A + AS_M * A_BYTES;
   static constexpr int SMEM = (OFF_ASC + AS_M * ASC_BYTES + 15) / 16 * 16;
-  static_assert(K % BK == 0 && SMEM <= 49152);  // <= 48 KB -> 2 CTAs/SM
+  static_assert(K % 16 == 0 && SMEM <= 49152);  // <= 48 KB -> 2 CTAs/SM
 };
 
 template <Mode MODE, int K, int TM, int TN_, int I>
 __global__ void __launch_bounds__(NT, 2) wgemm_mxfp8_kernel(const GemmArgs g) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-  constexpr int KS = K / BK;
+  constexpr int KS = (K + BK - 1) / BK;
   constexpr int NE = MODE == Mode::Up ? 2 * I : kHidden;
   using C = Mxfp8Cfg<K, TM, TN_>;
 
@@ -608,7 +618,7 @@ __global__ void __launch_bounds__(NT, 2) wgemm_mxfp8_kernel(const GemmArgs g) {
   const int warp_m = warp / C::WN, warp_n = warp % C::WN;
   const int m_base = warp_m * C::WM_ROWS;
 
-  constexpr int NTILES_N = NE / C::TN;
+  constexpr int NTILES_N = (NE + C::TN - 1) / C::TN;
   int tile_idx, n_tile;
   if (!gemm_tile<MODE, NTILES_N>(g, tile_idx, n_tile)) return;
   const int4 tile = g.w.tiles[tile_idx];
@@ -638,9 +648,9 @@ __global__ void __launch_bounds__(NT, 2) wgemm_mxfp8_kernel(const GemmArgs g) {
     for (int i = 0; i < W_ITERS; ++i) {
       const int id = tid + i * NT, row = id >> 3, c16 = id & 7;
       const int start = chunk * 128 + (c16 << 4);
-      const bool valid = (K % C::WK == 0) || (start < C::CODE_ROW);
-      cp_async16(ws + swz_w128(row, c16), code_tile + int64_t(row) * C::CODE_ROW + (valid ? start : 0),
-                 valid ? 16 : 0);
+      const bool live = n0 + row < NE;
+      detail::stage_sector<C::CODE_ROW>(ws + swz_w128(row, c16), code_tile + int64_t(live ? row : 0) * C::CODE_ROW,
+                                        start, live);
     }
   };
 
@@ -650,14 +660,14 @@ __global__ void __launch_bounds__(NT, 2) wgemm_mxfp8_kernel(const GemmArgs g) {
     if constexpr (TM == 256) {
 #pragma unroll
       for (int c0 = 0; c0 < 4; ++c0)
-        cp_async16(ad + swz_a64(a_r, c0), a_code_row + ks * 64 + (c0 << 4), a_valid ? 16 : 0);
+        detail::stage_sector<C::CODE_ROW>(ad + swz_a64(a_r, c0), a_code_row, ks * 64 + (c0 << 4), a_valid);
     } else if constexpr (TM == 128) {
       const int c0 = tid & 1;
-      cp_async16(ad + swz_a64(a_r, c0), a_code_row + ks * 64 + (c0 << 4), a_valid ? 16 : 0);
-      cp_async16(ad + swz_a64(a_r, c0 + 2), a_code_row + ks * 64 + ((c0 + 2) << 4), a_valid ? 16 : 0);
+      detail::stage_sector<C::CODE_ROW>(ad + swz_a64(a_r, c0), a_code_row, ks * 64 + (c0 << 4), a_valid);
+      detail::stage_sector<C::CODE_ROW>(ad + swz_a64(a_r, c0 + 2), a_code_row, ks * 64 + ((c0 + 2) << 4), a_valid);
     } else if (a_active) {
       const int c0 = tid & 3;
-      cp_async16(ad + swz_a64(a_r, c0), a_code_row + ks * 64 + (c0 << 4), a_valid ? 16 : 0);
+      detail::stage_sector<C::CODE_ROW>(ad + swz_a64(a_r, c0), a_code_row, ks * 64 + (c0 << 4), a_valid);
     }
     if (tid < TM) {
       const int sc_off = (ks & ~1) * 2;
@@ -712,24 +722,29 @@ __global__ void __launch_bounds__(NT, 2) wgemm_mxfp8_kernel(const GemmArgs g) {
       const uint8_t* A = a_smem + (ks % C::AS_M) * C::A_BYTES;
       const uint8_t* Asc_sub = asc_smem + (ks % C::AS_M) * C::ASC_BYTES + sub * 2;
 
+      const bool has_hi = ks * 64 + 32 < K;
       unsigned b0[4], b1[4];
       ldmatrix_x4(b0[0], b0[1], b0[2], b0[3], smem_addr(ws + swz_w128(brow, 4 * sub + bhalf)));
-      ldmatrix_x4(b1[0], b1[1], b1[2], b1[3], smem_addr(ws + swz_w128(brow, 4 * sub + 2 + bhalf)));
-      const unsigned sfb = (t4 < 2) ? uint32_t(__ldg(reinterpret_cast<const uint16_t*>(wsc_row + ks * 2))) : 0u;
+      if (has_hi) ldmatrix_x4(b1[0], b1[1], b1[2], b1[3], smem_addr(ws + swz_w128(brow, 4 * sub + 2 + bhalf)));
+      const unsigned sfb = t4 < 2 && n0 + warp_n * 16 + grp + t4 * 8 < NE
+                               ? detail::scale_word<C::SCALE_ROW, 2>(wsc_row, ks * 2) : 0u;
 
       auto run_mma = [&]<int MT>() {
 #pragma unroll
         for (int mt = 0; mt < MT; ++mt) {
           const int mr = m_base + mt * 16;
-          unsigned a0[4], a1[4];
+          unsigned a0[4];
           ldmatrix_x4(a0[0], a0[1], a0[2], a0[3], smem_addr(A + swz_a64(mr + (lane & 15), lane >> 4)));
-          ldmatrix_x4(a1[0], a1[1], a1[2], a1[3], smem_addr(A + swz_a64(mr + (lane & 15), 2 + (lane >> 4))));
           const unsigned sfa =
               (t4 < 2) ? uint32_t(*reinterpret_cast<const uint16_t*>(Asc_sub + (mr + grp + t4 * 8) * 4)) : 0u;
           mma_mxfp8<0, 0>(acc[mt][0], a0, b0[0], b0[1], sfa, sfb);
           mma_mxfp8<0, 1>(acc[mt][1], a0, b0[2], b0[3], sfa, sfb);
-          mma_mxfp8<1, 0>(acc[mt][0], a1, b1[0], b1[1], sfa, sfb);
-          mma_mxfp8<1, 1>(acc[mt][1], a1, b1[2], b1[3], sfa, sfb);
+          if (has_hi) {
+            unsigned a1[4];
+            ldmatrix_x4(a1[0], a1[1], a1[2], a1[3], smem_addr(A + swz_a64(mr + (lane & 15), 2 + (lane >> 4))));
+            mma_mxfp8<1, 0>(acc[mt][0], a1, b1[0], b1[1], sfa, sfb);
+            mma_mxfp8<1, 1>(acc[mt][1], a1, b1[2], b1[3], sfa, sfb);
+          }
         }
       };
       switch (mact) {
@@ -779,7 +794,7 @@ __global__ void __launch_bounds__(NT, 2) wgemm_mxfp8_kernel(const GemmArgs g) {
           const float v = __fmul_rn(__fmul_rn(softcap(gt, 4.f), sig), softcap(u, 25.f));
           const uint16_t bits = f2bf_bits(v);
           if (g.mx_codes) activated[row * cols + cl / 2] = bits;
-          else g.out[size_t(pb + row) * I + (n0 + cl) / 2] = bits;
+          else if (n0 + cl < NE) g.out[size_t(pb + row) * I + (n0 + cl) / 2] = bits;
         } else {
           store_down<MODE>(g, pb + row, n0 + cl, c0, c1);
         }
@@ -791,7 +806,8 @@ __global__ void __launch_bounds__(NT, 2) wgemm_mxfp8_kernel(const GemmArgs g) {
       __syncthreads();
       // Eight lanes own one contiguous block of 32 BF16-rounded SwiGLU values.
       // Each group is entirely active, including the final partial expert tile.
-      constexpr int scale_stride = ((I / 32 + 3) / 4) * 4;
+      constexpr int nb = (I + 31) / 32;
+      constexpr int scale_stride = ((nb + 3) / 4) * 4;
       for (int i = tid * 4; i < n * cols; i += NT * 4) {
         const uint2 v = *reinterpret_cast<const uint2*>(activated + i);
         const float a = bf_lo(v.x), b = bf_hi(v.x), c = bf_lo(v.y), d = bf_hi(v.y);
@@ -803,9 +819,19 @@ __global__ void __launch_bounds__(NT, 2) wgemm_mxfp8_kernel(const GemmArgs g) {
         const int ex = mx_exp(amax);
         const float inv = mx_inv(ex);
         const int pair = pb + i / cols, col = n0 / 2 + i % cols;
+        if (col >= I) continue;
         *reinterpret_cast<uint32_t*>(g.mx_codes + size_t(pair) * I + col) =
             cvt_e4m3x4(a * inv, b * inv, c * inv, d * inv);
-        if ((lane & 7) == 0) g.mx_scales[size_t(pair) * scale_stride + col / 32] = uint8_t(ex + 127);
+        if ((lane & 7) == 0) {
+          uint8_t* sc_row = g.mx_scales + size_t(pair) * scale_stride;
+          const int b_idx = col / 32;
+          sc_row[b_idx] = uint8_t(ex + 127);
+          if constexpr (scale_stride > nb) {
+            if (b_idx == nb - 1) {
+              for (int p = nb; p < scale_stride; ++p) sc_row[p] = 0;
+            }
+          }
+        }
       }
     }
   }
@@ -819,7 +845,7 @@ template <int FMT, int K, int TM>
 struct Bf16Cfg {
   static constexpr int TN = TN_DEFAULT;
   static constexpr int CODE_ROW = FMT == FMT_NVFP4 ? K / 2 : K;
-  static constexpr int SCALE_ROW = FMT == FMT_NVFP4 ? K / 16 : K / 32;
+  static constexpr int SCALE_ROW = FMT == FMT_NVFP4 ? K / 16 : (K + 31) / 32;
   static constexpr int WK = FMT == FMT_NVFP4 ? 128 : 64;
   static constexpr int R = WK / BK;
   static constexpr int KC = (K + WK - 1) / WK;
@@ -829,11 +855,12 @@ struct Bf16Cfg {
   static constexpr int WSTRIDE = WCODE + 16;
   static constexpr int W_BYTES = TN * WSTRIDE;
   static constexpr int A_BYTES = TM * BK * 2;
-  static constexpr int SC_BYTES = TN * SCALE_ROW;
+  static constexpr int SC_STRIDE = (SCALE_ROW + 3) / 4 * 4;
+  static constexpr int SC_BYTES = TN * SC_STRIDE;
   static constexpr int OFF_W = AS_BF16 * A_BYTES, OFF_SC = OFF_W + WS * W_BYTES;
   static constexpr int OFF_LUT = (OFF_SC + SC_BYTES + 15) / 16 * 16;
   static constexpr int SMEM = OFF_LUT + 64;
-  static_assert(K % BK == 0 && SMEM <= 101376);
+  static_assert(K % 16 == 0 && SMEM <= 101376);
 };
 
 template <int MT, int TM, class After>
@@ -857,7 +884,7 @@ __device__ __forceinline__ void mma_step_bf16(float (&acc)[TM / 16][2][4], const
 
 template <int FMT, Mode MODE, int K, int TM, int I>
 __global__ void __launch_bounds__(NT, 1) wgemm_bf16_kernel(const GemmArgs g) {
-  constexpr int KS = K / BK;
+  constexpr int KS = (K + BK - 1) / BK;
   constexpr int NE = MODE == Mode::Up ? 2 * I : kHidden;
   using C = Bf16Cfg<FMT, K, TM>;
   extern __shared__ __align__(128) unsigned char smem[];
@@ -867,7 +894,7 @@ __global__ void __launch_bounds__(NT, 1) wgemm_bf16_kernel(const GemmArgs g) {
   float* lut = reinterpret_cast<float*>(smem + C::OFF_LUT);
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
 
-  constexpr int NTILES_N = NE / C::TN;
+  constexpr int NTILES_N = (NE + C::TN - 1) / C::TN;
   int tile_idx, n_tile;
   if (!gemm_tile<MODE, NTILES_N>(g, tile_idx, n_tile)) return;
   const int4 tile = g.w.tiles[tile_idx];
@@ -894,7 +921,9 @@ __global__ void __launch_bounds__(NT, 1) wgemm_bf16_kernel(const GemmArgs g) {
 #pragma unroll
     for (int i = 0; i < TM / 32; ++i) {
       const int r = (tid >> 3) + 32 * i, c = tid & 7;
-      cp_async16(A + swz<KCH>(r, c), arow[i] + ks * BK + c * 8, r < n ? 16 : 0);
+      const int off = ks * BK + c * 8;
+      const bool live = r < n && off < K;
+      cp_async16(A + swz<KCH>(r, c), arow[i] + (live ? off : 0), live ? 16 : 0);
     }
   };
   auto load_w = [&](int chunk) {
@@ -904,9 +933,9 @@ __global__ void __launch_bounds__(NT, 1) wgemm_bf16_kernel(const GemmArgs g) {
     for (int i = 0; i < C::TN * CPR / NT; ++i) {
       const int id = tid + i * NT, row = id / CPR, ch = id % CPR;
       const int start = chunk * C::WCODE + ch * 16;
-      const bool valid = K % C::WK == 0 || start < C::CODE_ROW;
-      cp_async16(ws + row * C::WSTRIDE + ch * 16, code_tile + int64_t(row) * C::CODE_ROW + (valid ? start : 0),
-                 valid ? 16 : 0);
+      const bool live = n0 + row < NE;
+      detail::stage_sector<C::CODE_ROW>(ws + row * C::WSTRIDE + ch * 16, code_tile + int64_t(live ? row : 0) * C::CODE_ROW,
+                                        start, live);
     }
   };
   auto issue = [&](int j) {
@@ -914,8 +943,13 @@ __global__ void __launch_bounds__(NT, 1) wgemm_bf16_kernel(const GemmArgs g) {
     cp_commit();
   };
 
-  for (int id = tid; id < C::SC_BYTES / 4; id += NT)
-    cp_async4(sc_smem + id * 4, scale_tile + (id * 4 / C::SCALE_ROW) * int64_t(C::SCALE_ROW) + (id * 4) % C::SCALE_ROW);
+  for (int id = tid; id < C::SC_BYTES / 4; id += NT) {
+    const int row = id * 4 / C::SC_STRIDE, offset = id * 4 % C::SC_STRIDE;
+    const bool live = n0 + row < NE;
+    const auto* src = scale_tile + int64_t(live ? row : 0) * C::SCALE_ROW;
+    if constexpr (C::SC_STRIDE == C::SCALE_ROW) cp_async4(sc_smem + id * 4, src + offset, live ? 4 : 0);
+    else reinterpret_cast<unsigned*>(sc_smem)[id] = live ? detail::scale_word<C::SCALE_ROW>(src, offset) : 0u;
+  }
 #pragma unroll
   for (int j = 0; j < C::WS - 1; ++j)
     if (j < C::KC) load_w(j);
@@ -936,11 +970,11 @@ __global__ void __launch_bounds__(NT, 1) wgemm_bf16_kernel(const GemmArgs g) {
     for (int nt = 0; nt < 2; ++nt) {
       const int row = warp * 16 + nt * 8 + (lane >> 2);
       if constexpr (FMT == FMT_NVFP4) {
-        const uint32_t s4 = *reinterpret_cast<const uint32_t*>(sc_smem + row * C::SCALE_ROW + ks * 4);
+        const uint32_t s4 = *reinterpret_cast<const uint32_t*>(sc_smem + row * C::SC_STRIDE + ks * 4);
         const float2 lo = e4m3x2_to_float2(uint16_t(s4 & 0xffff)), hi = e4m3x2_to_float2(uint16_t(s4 >> 16));
         sc[nt][0] = lo.x, sc[nt][1] = lo.y, sc[nt][2] = hi.x, sc[nt][3] = hi.y;
       } else {
-        const uint8_t* ms = sc_smem + row * C::SCALE_ROW + ks * 2;
+        const uint8_t* ms = sc_smem + row * C::SC_STRIDE + ks * 2;
         sc[nt][0] = sc[nt][1] = exp2f(float(ms[0]) - 127.f);
         sc[nt][2] = sc[nt][3] = exp2f(float(ms[1]) - 127.f);
       }
@@ -1023,7 +1057,7 @@ __global__ void __launch_bounds__(NT, 1) wgemm_bf16_kernel(const GemmArgs g) {
           const float gt = round_bf16(c0), u = round_bf16(c1);
           const float sig = 1.f / (1.f + __expf(-gt));
           const float v = __fmul_rn(__fmul_rn(softcap(gt, 4.f), sig), softcap(u, 25.f));
-          g.out[size_t(pb + row) * I + (n0 + cl) / 2] = f2bf_bits(v);
+          if (n0 + cl < NE) g.out[size_t(pb + row) * I + (n0 + cl) / 2] = f2bf_bits(v);
         } else {
           store_down<MODE>(g, pb + row, n0 + cl, c0, c1);
         }
@@ -1032,16 +1066,26 @@ __global__ void __launch_bounds__(NT, 1) wgemm_bf16_kernel(const GemmArgs g) {
   }
 }
 
+template <auto Kernel, int SMEM>
+void ensure_wgemm_smem(const char* what) {
+  static thread_local int configured_device = -1;
+  int device = 0;
+  if (cudaGetDevice(&device) != cudaSuccess) throw std::runtime_error(std::string(what) + ": missing device");
+  if (configured_device != device) {
+    if (cudaFuncSetAttribute(Kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) != cudaSuccess)
+      throw std::runtime_error(std::string(what) + ": shared memory attribute failed");
+    configured_device = device;
+  }
+}
+
 template <int FMT, Mode MODE, int K, int TM, int TN_, int I>
 void launch_native(const GemmArgs& g, int row_tiles, cudaStream_t stream) {
   constexpr int NE = MODE == Mode::Up ? 2 * I : kHidden;
-  const int grid = (NE / TN_) * row_tiles;
+  const int grid = ((NE + TN_ - 1) / TN_) * row_tiles;
   if constexpr (FMT == FMT_NVFP4) {
     auto launch = [&]<int ScaleSteps>() {
       constexpr int SMEM = Nvfp4Cfg<K, TM, TN_, ScaleSteps>::SMEM;
-      static const cudaError_t attr = cudaFuncSetAttribute(wgemm_nvfp4_kernel<MODE, K, TM, TN_, I, ScaleSteps>,
-                                                           cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
-      if (attr != cudaSuccess) throw std::runtime_error("prefill wgemm nvfp4: shared memory attribute failed");
+      ensure_wgemm_smem<wgemm_nvfp4_kernel<MODE, K, TM, TN_, I, ScaleSteps>, SMEM>("prefill wgemm nvfp4");
       wgemm_nvfp4_kernel<MODE, K, TM, TN_, I, ScaleSteps><<<grid, NT, SMEM, stream>>>(g);
     };
     constexpr int steps = K % 256 == 0 ? 4 : K % 128 == 0 ? 2 : 1;
@@ -1056,9 +1100,7 @@ void launch_native(const GemmArgs& g, int row_tiles, cudaStream_t stream) {
     launch.template operator()<steps>();
   } else {
     constexpr int SMEM = Mxfp8Cfg<K, TM, TN_>::SMEM;
-    static const cudaError_t attr = cudaFuncSetAttribute(wgemm_mxfp8_kernel<MODE, K, TM, TN_, I>,
-                                                         cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
-    if (attr != cudaSuccess) throw std::runtime_error("prefill wgemm mxfp8: shared memory attribute failed");
+    ensure_wgemm_smem<wgemm_mxfp8_kernel<MODE, K, TM, TN_, I>, SMEM>("prefill wgemm mxfp8");
     wgemm_mxfp8_kernel<MODE, K, TM, TN_, I><<<grid, NT, SMEM, stream>>>(g);
   }
 }
@@ -1072,18 +1114,14 @@ void launch_row_tiles(const GemmArgs& g, int tm, int row_tiles, bool use_native,
     return;
   }
   constexpr int NE = MODE == Mode::Up ? 2 * I : kHidden;
-  const dim3 grid((NE / TN_DEFAULT) * row_tiles, tm == 256 ? 2 : 1);
+  const dim3 grid(((NE + TN_DEFAULT - 1) / TN_DEFAULT) * row_tiles, tm == 256 ? 2 : 1);
   if (tm == 32) {
     constexpr int SMEM = Bf16Cfg<FMT, K, 32>::SMEM;
-    static const cudaError_t attr =
-        cudaFuncSetAttribute(wgemm_bf16_kernel<FMT, MODE, K, 32, I>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
-    if (attr != cudaSuccess) throw std::runtime_error("prefill wgemm bf16: shared memory attribute failed");
+    ensure_wgemm_smem<wgemm_bf16_kernel<FMT, MODE, K, 32, I>, SMEM>("prefill wgemm bf16");
     wgemm_bf16_kernel<FMT, MODE, K, 32, I><<<grid, NT, SMEM, stream>>>(g);
   } else {
     constexpr int SMEM = Bf16Cfg<FMT, K, 128>::SMEM;
-    static const cudaError_t attr =
-        cudaFuncSetAttribute(wgemm_bf16_kernel<FMT, MODE, K, 128, I>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
-    if (attr != cudaSuccess) throw std::runtime_error("prefill wgemm bf16: shared memory attribute failed");
+    ensure_wgemm_smem<wgemm_bf16_kernel<FMT, MODE, K, 128, I>, SMEM>("prefill wgemm bf16");
     wgemm_bf16_kernel<FMT, MODE, K, 128, I><<<grid, NT, SMEM, stream>>>(g);
   }
 }
@@ -1197,9 +1235,7 @@ void launch_gate_up(const MoeExperts& e, const GemmArgs& g, int T, cudaStream_t 
     if (e.fmt == FMT_NVFP4) launch_rows<FMT_NVFP4, Mode::Up, kHidden, I>(g, T, T, stream);
     else launch_rows<FMT_MXFP8, Mode::Up, kHidden, I>(g, T, T, stream);
   };
-  if (e.inter == kInter) dispatch.template operator()<kInter>();
-  else if (e.inter == kInter / 2) dispatch.template operator()<kInter / 2>();
-  else throw std::invalid_argument("prefill MoE: unsupported intermediate width");
+  detail::expert_width(e.inter, dispatch);
 }
 
 }  // namespace
@@ -1212,15 +1248,11 @@ void quantize_moe_rows(const __nv_bfloat16* src, int rows, int width, int fmt, c
       quantize_nvfp4_rows_kernel<K><<<rows, ((K / 16 + 31) / 32) * 32, 0, stream>>>(
           bits, work.a_codes, work.a_scales, work.a_factors);
     else
-      quantize_mxfp8_rows_kernel<K><<<rows, ((K / 32 + 31) / 32) * 32, 0, stream>>>(
+      quantize_mxfp8_rows_kernel<K><<<rows, (((K + 31) / 32 + 31) / 32) * 32, 0, stream>>>(
           bits, work.a_codes, work.a_scales);
   };
-  switch (width) {
-    case kHidden: launch.template operator()<kHidden>(); break;
-    case kInter: launch.template operator()<kInter>(); break;
-    case kInter / 2: launch.template operator()<kInter / 2>(); break;
-    default: throw std::invalid_argument("unsupported MoE quantization width");
-  }
+  if (width == kHidden) launch.template operator()<kHidden>();
+  else detail::expert_width(width, launch);
 }
 
 bool moe_fused_combine_enabled(bool tp) {
@@ -1269,7 +1301,8 @@ const __nv_bfloat16* moe_gate_up_for_down(const MoeExperts& e, const __nv_bfloat
       return nullptr;
     }
   }
-  if (!fuse || e.fmt != FMT_MXFP8 || !native_mx(w)) {
+  if (!fuse || e.fmt != FMT_MXFP8 || !native_mx(w) ||
+      kTopK * e.inter * sizeof(*act) < kHidden + kHidden / 32 || e.inter % 32 != 0) {
     moe_gate_up(e, x, T, w, act, stream);
     return act;
   }
@@ -1278,7 +1311,6 @@ const __nv_bfloat16* moe_gate_up_for_down(const MoeExperts& e, const __nv_bfloat
   g.mx_scales = w.a_scales;
   // act is otherwise dead. Fit the token-ordered gate input here so a finishing
   // CTA cannot clobber inputs of another CTA with its pair-ordered down input.
-  static_assert(kTopK * (kInter / 2) * sizeof(*act) >= kHidden + kHidden / 32);
   g.w.a_codes = reinterpret_cast<uint8_t*>(act);
   g.w.a_scales = g.w.a_codes + size_t(T) * kHidden;
   launch_gate_up(e, g, T, stream);
@@ -1289,8 +1321,10 @@ void moe_down(const MoeExperts& e, const __nv_bfloat16* act, int T, const MoeWor
               cudaStream_t stream) {
   const GemmArgs g = expert_args(e.w2, e.w2_scale, e.w2_factor, act, w, down);
   const int a_rows = T * kTopK;
-  if (e.fmt == 0) launch_rows<FMT_NVFP4, Mode::Down, kInter>(g, a_rows, T, stream);
-  else launch_rows<FMT_MXFP8, Mode::Down, kInter>(g, a_rows, T, stream);
+  detail::expert_width(e.inter, [&]<int I>() {
+    if (e.fmt == 0) launch_rows<FMT_NVFP4, Mode::Down, I, I>(g, a_rows, T, stream);
+    else launch_rows<FMT_MXFP8, Mode::Down, I, I>(g, a_rows, T, stream);
+  });
 }
 
 void moe_down_combine(const MoeExperts& e, const __nv_bfloat16* act, int T, const MoeWork& w,
@@ -1306,24 +1340,24 @@ void moe_down_combine(const MoeExperts& e, const __nv_bfloat16* act, int T, cons
 
 void moe_down_partial(const MoeExperts& e, const __nv_bfloat16* act, int T, const MoeWork& w,
                        float* down, cudaStream_t stream) {
-  constexpr int I = kInter / 2;
-  if (e.inter != I) throw std::invalid_argument("prefill MoE partial: expected a TP=2 expert shard");
   const GemmArgs g = expert_args(e.w2, e.w2_scale, e.w2_factor, act, w, reinterpret_cast<__nv_bfloat16*>(down));
   const int a_rows = T * kTopK;
-  if (e.fmt == 0) launch_rows<FMT_NVFP4, Mode::DownPartial, I>(g, a_rows, T, stream);
-  else launch_rows<FMT_MXFP8, Mode::DownPartial, I>(g, a_rows, T, stream);
+  detail::expert_width(e.inter, [&]<int I>() {
+    if (e.fmt == FMT_NVFP4) launch_rows<FMT_NVFP4, Mode::DownPartial, I, I>(g, a_rows, T, stream);
+    else launch_rows<FMT_MXFP8, Mode::DownPartial, I, I>(g, a_rows, T, stream);
+  });
 }
 
 void moe_down_partial_combine(const MoeExperts& e, const __nv_bfloat16* act, int T, const MoeWork& w,
                               const float* weights, float* acc, __nv_bfloat16* bf16_out, cudaStream_t stream) {
-  constexpr int I = kInter / 2;
-  if (e.inter != I) throw std::invalid_argument("prefill MoE partial combine: expected a TP=2 expert shard");
   if (!acc) throw std::invalid_argument("prefill MoE partial combine: acc must not be null");
   GemmArgs g = expert_args(e.w2, e.w2_scale, e.w2_factor, act, w, bf16_out);
   g.weights = weights;
   g.acc = acc;
-  if (e.fmt == FMT_NVFP4) launch_rows<FMT_NVFP4, Mode::DownPartialCombine, I>(g, T * kTopK, T, stream);
-  else launch_rows<FMT_MXFP8, Mode::DownPartialCombine, I>(g, T * kTopK, T, stream);
+  detail::expert_width(e.inter, [&]<int I>() {
+    if (e.fmt == FMT_NVFP4) launch_rows<FMT_NVFP4, Mode::DownPartialCombine, I, I>(g, T * kTopK, T, stream);
+    else launch_rows<FMT_MXFP8, Mode::DownPartialCombine, I, I>(g, T * kTopK, T, stream);
+  });
   if (bf16_out)
     fp32_to_bf16<<<T, kHidden / 4, 0, stream>>>(reinterpret_cast<const float4*>(acc),
                                                 reinterpret_cast<uint2*>(bf16_out));

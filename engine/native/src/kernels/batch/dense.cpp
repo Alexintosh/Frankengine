@@ -20,6 +20,15 @@ void cuda_check(cudaError_t e, const char* what) {
   if (e != cudaSuccess) throw std::runtime_error(std::string("batch TunedGemm: ") + what + ": " + cudaGetErrorString(e));
 }
 
+std::uint32_t c_alignment(const void* ptr, int ldc, int count, std::int64_t sc, std::size_t elem_bytes) {
+  std::uintptr_t bits = reinterpret_cast<std::uintptr_t>(ptr) | (std::size_t(ldc) * elem_bytes);
+  if (count > 1) bits |= std::size_t(sc) * elem_bytes;
+  for (std::uint32_t a = 16; a >= elem_bytes; a >>= 1) {
+    if ((bits & (a - 1)) == 0) return a;
+  }
+  return static_cast<std::uint32_t>(elem_bytes);
+}
+
 }  // namespace
 
 // a cuBLASLt algorithm
@@ -45,6 +54,9 @@ struct TunedGemm::Plan {
   Group* group = nullptr;
   std::vector<bool> valid;  // per candidate (cublasLtMatmulAlgoCheck)
   int best = -1, best_version = -1, first = -1;  // first: the first valid
+  bool staged = false;
+  int staged_ldc = 0;
+  std::int64_t staged_sc = 0;
   ~Plan() {
     if (la) cublasLtMatrixLayoutDestroy(la);
     if (lb) cublasLtMatrixLayoutDestroy(lb);
@@ -76,6 +88,7 @@ TunedGemm::~TunedGemm() {
   for (cudaEvent_t e : events_) cudaEventDestroy(e);
   for (auto& [k, p] : plans_) delete p;
   for (auto& [k, g] : groups_) delete g;
+  if (stage_) cudaFree(stage_);
   cudaFree(workspace_);
   cublasLtDestroy(handle_);
 }
@@ -104,22 +117,43 @@ void make_layouts(int M, int N, int K, int lda, int ldb, int ldc, bool c_fp32, i
 
 TunedGemm::Plan& TunedGemm::plan(const Key& key) {
   if (auto it = plans_.find(key); it != plans_.end()) return *it->second;
-  const auto [M, N, K, lda, ldb, ldc, c_fp32, count, sa, sb, sc] = key;
+  const auto [M, N, K, lda, ldb, ldc, c_fp32, count, sa, sb, sc, align_c] = key;
   auto* p = new Plan;
-  try {
-    check(cublasLtMatmulDescCreate(&p->op, CUBLAS_COMPUTE_32F, CUDA_R_32F), "desc create");
-    const cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
-    check(cublasLtMatmulDescSetAttribute(p->op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)), "transa");
-    check(cublasLtMatmulDescSetAttribute(p->op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)), "transb");
-    make_layouts(M, N, K, lda, ldb, ldc, c_fp32, count, sa, sb, sc, p->la, p->lb, p->lc);
-    p->group = &group(key, *p);
-    for (const Cand& c : p->group->cands) {
+  auto populate_valid = [&](Group* g) {
+    p->group = g;
+    p->valid.clear();
+    p->first = -1;
+    if (!g) return;
+    for (const Cand& c : g->cands) {
       cublasLtMatmulHeuristicResult_t r{};
       const bool ok = cublasLtMatmulAlgoCheck(handle_, p->op, p->la, p->lb, p->lc, p->lc, &c.algo, &r) ==
                           CUBLAS_STATUS_SUCCESS &&
                       r.workspaceSize <= kWorkspaceBytes;
       if (ok && p->first < 0) p->first = int(p->valid.size());
       p->valid.push_back(ok);
+    }
+  };
+  try {
+    check(cublasLtMatmulDescCreate(&p->op, CUBLAS_COMPUTE_32F, CUDA_R_32F), "desc create");
+    const cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
+    check(cublasLtMatmulDescSetAttribute(p->op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)), "transa");
+    check(cublasLtMatmulDescSetAttribute(p->op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)), "transb");
+    make_layouts(M, N, K, lda, ldb, ldc, c_fp32, count, sa, sb, sc, p->la, p->lb, p->lc);
+    const int staged_ldc = ((N + 7) / 8) * 8;
+    const std::int64_t staged_sc = count > 1 ? std::int64_t(M) * staged_ldc : 0;
+    const bool can_stage = align_c < 16u || ldc != staged_ldc || (count > 1 && sc != staged_sc);
+    populate_valid(group(key, *p, can_stage));
+    if (p->first < 0 && can_stage) {
+      cublasLtMatrixLayoutDestroy(p->la);
+      cublasLtMatrixLayoutDestroy(p->lb);
+      cublasLtMatrixLayoutDestroy(p->lc);
+      p->la = p->lb = p->lc = nullptr;
+      make_layouts(M, N, K, lda, ldb, staged_ldc, c_fp32, count, sa, sb, staged_sc, p->la, p->lb, p->lc);
+      const Key staged_key{M, N, K, lda, ldb, staged_ldc, c_fp32, count, sa, sb, staged_sc, 16u};
+      populate_valid(group(staged_key, *p, false));
+      p->staged = true;
+      p->staged_ldc = staged_ldc;
+      p->staged_sc = staged_sc;
     }
     if (p->first < 0) throw std::runtime_error("batch TunedGemm: no valid cuBLASLt algorithm");
   } catch (...) {
@@ -163,11 +197,11 @@ int TunedGemm::configurable(bool c_fp32) {
 // matrices scaled to the bucket's M); the configurable family's 64x64, 128x64, 128x128 and 256x64 tiles (weight
 // rows x activation rows), split to fill the GPU once when unsplit they leave half of it idle, each with the first
 // stage count of a fixed preference that it supports.
-TunedGemm::Group& TunedGemm::group(const Key& key, const Plan& p) {
-  auto [M, N, K, lda, ldb, ldc, c_fp32, count, sa, sb, sc] = key;
+TunedGemm::Group* TunedGemm::group(const Key& key, const Plan& p, bool allow_empty) {
+  auto [M, N, K, lda, ldb, ldc, c_fp32, count, sa, sb, sc, align_c] = key;
   const int Mb = bucket(M);
-  const Key gkey{Mb, N, K, lda, ldb, 0, c_fp32, count, 0, sb, 0};  // the same work for any C rows' stride
-  if (auto it = groups_.find(gkey); it != groups_.end()) return *it->second;
+  const Key gkey{Mb, N, K, lda, ldb, 0, c_fp32, count, 0, sb, 0, align_c};
+  if (auto it = groups_.find(gkey); it != groups_.end()) return it->second;
   cublasLtMatrixLayout_t la = nullptr, lb = nullptr, lc = nullptr;
   cublasLtMatmulPreference_t pref = nullptr;
   std::vector<cublasLtMatmulHeuristicResult_t> results(kCandidates);
@@ -185,13 +219,19 @@ TunedGemm::Group& TunedGemm::group(const Key& key, const Plan& p) {
       st = cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &reduction,
                                                 sizeof(reduction));
     if (st == CUBLAS_STATUS_SUCCESS)
+      st = cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES, &align_c,
+                                                sizeof(align_c));
+    if (st == CUBLAS_STATUS_SUCCESS)
+      st = cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES, &align_c,
+                                                sizeof(align_c));
+    if (st == CUBLAS_STATUS_SUCCESS)
       st = cublasLtMatmulAlgoGetHeuristic(handle_, p.op, la, lb, lc, lc, pref, kCandidates, results.data(), &found);
   } catch (...) {
     st = CUBLAS_STATUS_INTERNAL_ERROR;
   }
   auto* g = new Group;
   for (int i = 0; i < found; ++i) g->cands.push_back({results[std::size_t(i)].algo});
-  if (const int id = st == CUBLAS_STATUS_SUCCESS ? configurable(c_fp32) : -1; id >= 0) {
+  if (const int id = st == CUBLAS_STATUS_SUCCESS && found > 0 && align_c == 16u ? configurable(c_fp32) : -1; id >= 0) {
     const cudaDataType_t ct = c_fp32 ? CUDA_R_32F : CUDA_R_16BF;
     struct Tile {
       int id, rows_b, rows_a;
@@ -227,6 +267,7 @@ TunedGemm::Group& TunedGemm::group(const Key& key, const Plan& p) {
   if (lc) cublasLtMatrixLayoutDestroy(lc);
   if (st != CUBLAS_STATUS_SUCCESS || found == 0) {
     delete g;
+    if (allow_empty && st == CUBLAS_STATUS_SUCCESS) return nullptr;
     check(st, "heuristic");
     throw std::runtime_error("batch TunedGemm: no cuBLASLt algorithm");
   }
@@ -236,14 +277,16 @@ TunedGemm::Group& TunedGemm::group(const Key& key, const Plan& p) {
   g->issued.assign(n, 0);
   g->dropped.assign(n, false);
   groups_.emplace(gkey, g);
-  return *g;
+  return g;
 }
 
 void TunedGemm::run(const __nv_bfloat16* A, int lda, const __nv_bfloat16* B, int ldb, void* C, int ldc, bool c_fp32,
                     int M, int N, int K, cudaStream_t stream, const Strided& batch) {
   if (M <= 0 || N <= 0 || K <= 0 || batch.count <= 0) throw std::invalid_argument("batch TunedGemm: empty shape");
   const Strided bs = batch.count > 1 ? batch : Strided{};
-  Plan& p = plan(Key{M, N, K, lda, ldb, ldc, c_fp32, bs.count, bs.a, bs.b, bs.c});
+  const std::size_t elem_bytes = c_fp32 ? sizeof(float) : sizeof(__nv_bfloat16);
+  const std::uint32_t align_c = c_alignment(C, ldc, bs.count, bs.c, elem_bytes);
+  Plan& p = plan(Key{M, N, K, lda, ldb, ldc, c_fp32, bs.count, bs.a, bs.b, bs.c, align_c});
   Group& g = *p.group;
   const int n = int(g.cands.size());
   auto ok = [&](int i) { return bool(p.valid[i]); };
@@ -278,10 +321,34 @@ void TunedGemm::run(const __nv_bfloat16* A, int lda, const __nv_bfloat16* B, int
     pending_.push_back(t);
     cuda_check(cudaEventRecord(t.start, stream), "event record");
   }
+  void* dst = C;
+  if (p.staged) {
+    const std::size_t need = std::size_t(bs.count) * M * p.staged_ldc * elem_bytes;
+    if (need > stage_bytes_) {
+      if (stage_) {
+        cuda_check(cudaStreamSynchronize(stream), "stage sync");
+        cudaFree(stage_);
+      }
+      stage_ = nullptr;
+      stage_bytes_ = 0;
+      cuda_check(cudaMalloc(&stage_, need), "stage allocation");
+      stage_bytes_ = need;
+    }
+    dst = stage_;
+  }
   const float alpha = 1.f, beta = 0.f;
-  check(cublasLtMatmul(handle_, p.op, &alpha, B, p.la, A, p.lb, &beta, C, p.lc, C, p.lc, &g.cands[cand].algo,
+  check(cublasLtMatmul(handle_, p.op, &alpha, B, p.la, A, p.lb, &beta, dst, p.lc, dst, p.lc, &g.cands[cand].algo,
                        workspace_, kWorkspaceBytes, stream),
         "matmul");
+  if (p.staged) {
+    for (int j = 0; j < bs.count; ++j) {
+      auto* out_j = static_cast<char*>(C) + std::size_t(j) * bs.c * elem_bytes;
+      const auto* src_j = static_cast<const char*>(dst) + std::size_t(j) * p.staged_sc * elem_bytes;
+      cuda_check(cudaMemcpy2DAsync(out_j, std::size_t(ldc) * elem_bytes, src_j, std::size_t(p.staged_ldc) * elem_bytes,
+                                   std::size_t(N) * elem_bytes, M, cudaMemcpyDeviceToDevice, stream),
+                 "staged copy");
+    }
+  }
   if (timed) cuda_check(cudaEventRecord(t.stop, stream), "event record");
 }
 

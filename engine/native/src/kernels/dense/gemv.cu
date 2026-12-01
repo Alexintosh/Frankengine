@@ -56,6 +56,7 @@
 #include "kernels/dense/cluster.cuh"
 #include "kernels/dense/dense.cuh"
 #include "kernels/dense/dense.h"
+#include "model/tp_layout.h"
 
 #include <cuda/atomic>
 
@@ -138,6 +139,7 @@ struct ProjEpi {
   const __nv_bfloat16* xin;  // [3, M, H]
   const int* segments;       // [S, 3]
   int nseg, R;
+  int pad_begin, padding;
   float* out;                // [M, R]
   __device__ int input_of(int row) const {
     for (int s = 0; s < nseg; ++s) {
@@ -147,7 +149,7 @@ struct ProjEpi {
     return -1;
   }
   __device__ const __nv_bfloat16* x_of(int i) const { return xin + size_t(i) * M * H; }
-  __device__ float* raw_slot(int row, int m) const { return out + size_t(m) * R + row; }
+  __device__ float* raw_slot(int row, int m) const { return out + size_t(m) * R + row + (row >= pad_begin ? padding : 0); }
   __device__ void store1(int row, int m, float v, bool defer = false) const {
     *raw_slot(row, m) = defer ? v : round_bf16(v);
   }
@@ -939,14 +941,25 @@ __global__ void unpack_pico12_rows_kernel(const uint8_t* blob, int cols, size_t 
 }  // namespace
 
 void proj(const __nv_bfloat16* xin, int M, Matrix w, const int* segments, int nseg, float* out, bool pdl,
-          cudaStream_t stream) {
-  require(xin && segments && out && nseg > 0, "proj: null argument");
-  const int R = w.rows;
+          cudaStream_t stream, int output_stride) {
+  require(xin && segments && out && nseg > 0 && w.rows > 0, "proj: null argument");
+  const int R = output_stride ? output_stride : w.rows;
+  const int pad = R - w.rows;
+  int pad_begin = w.rows;
+  if (pad) {
+    const bool full = nseg == model::num_segs(true);
+    require(full || nseg == model::num_segs(false), "proj: invalid padded attention segments");
+    const int size = model::TpLayout().projection_rows(full) / w.rows;
+    const model::TpLayout layout(size);
+    require(w.rows == layout.projection_rows(full) && R == layout.projection_stride(full),
+            "proj: invalid padded attention stride");
+    pad_begin = layout.weight_offset(model::SEG_K);
+  }
   if (M > 8) {
     token_tiles(M, [&](int first, int count) {
       launch_gemv<H, 256, PROJ_SPLITK, MMA_U_FP8, StridedProjEpi, PROJ_PICO_SPLITK, PROJ_PICO_U>(
           w, count, pdl, stream, [&](auto mc) {
-            return StridedProjEpi<decltype(mc)::value>{{xin + size_t(first) * H, segments, nseg, R,
+            return StridedProjEpi<decltype(mc)::value>{{xin + size_t(first) * H, segments, nseg, R, pad_begin, pad,
                                                         out + size_t(first) * R}, M};
           });
     });
@@ -954,7 +967,7 @@ void proj(const __nv_bfloat16* xin, int M, Matrix w, const int* segments, int ns
   }
   launch_gemv<H, 256, PROJ_SPLITK, MMA_U_FP8, ProjEpi, PROJ_PICO_SPLITK, PROJ_PICO_U>(w, M, pdl, stream, [&](auto mc) {
     constexpr int MM = decltype(mc)::value;
-    return ProjEpi<MM>{xin, segments, nseg, R, out};
+    return ProjEpi<MM>{xin, segments, nseg, R, pad_begin, pad, out};
   });
 }
 
@@ -983,7 +996,9 @@ void proj_raw(const __nv_bfloat16* x, int M, Matrix w, float* out, __nv_bfloat16
     };
     if (K == 3072) launch_gemv<3072, 32, CONV_SPLITK, CONV_U_FP8, RawEpi>(w, count, pdl, stream, epi);
     else if (K == 1536) launch_gemv<1536, 32, 4, CONV_U_FP8, RawEpi>(w, count, pdl, stream, epi);
-    else require(false, "proj_raw: K must be 3072 or 1536");
+    else if (K == 768) launch_gemv<768, 32, 2, 6, RawEpi>(w, count, pdl, stream, epi);
+    else if (K == 384) launch_gemv<384, 0, 1, 6, RawEpi>(w, count, pdl, stream, epi);
+    else require(false, "proj_raw: unsupported attention width");
   });
 }
 

@@ -73,8 +73,8 @@ int main(int argc, char** argv) {
   ap.option("--effort", "", "reasoning effort of the chat template", &effort);
   ap.option("--temperature", "", "0 = greedy", &temperature);
   ap.option("--seed", "", "", &seed);
-  ap.option("--tp-size", "", "tensor parallel size (1 or 2)", &tp_size);
-  ap.option("--tp-rank", "", "tensor parallel rank (0 or 1)", &tp_rank);
+  ap.option("--tp-size", "", "tensor parallel size (1, 2, 4, or 8)", &tp_size);
+  ap.option("--tp-rank", "", "tensor parallel rank (0 through size - 1)", &tp_rank);
   ap.option("--tp-wire", "{fp32,bf16,bf16-moe}", "TP wire precision", &tp_wire, {"fp32", "bf16", "bf16-moe"});
   ap.option("--prompts", "", "JSON array of prompt strings (default: bench/prompts-short.json)", &prompts_file);
   ap.option("--out", "", "write every request's output tokens and text to FILE (JSON)", &out_file);
@@ -408,6 +408,10 @@ int main(int argc, char** argv) {
       report["step_n"] = step_n;  // running sequences and seconds of every step
       report["step_s"] = step_s;
     } else {
+      const auto tp = m::tp_options(ap.given("--tp-size") ? std::optional<int>(tp_size) : std::nullopt,
+                                    ap.given("--tp-rank") ? std::optional<int>(tp_rank) : std::nullopt, tp_wire);
+      if (tp.size > 1)
+        throw std::invalid_argument("--forced/--oracle/--accept-all modes require TP=1");
       cudaStream_t stream;
       CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
       m::Weights w = m::load_weights(model_dir, dense_fp8, stream, head_nvfp4, m::TpLayout{}, dense_pico12);

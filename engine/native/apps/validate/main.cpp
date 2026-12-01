@@ -307,9 +307,9 @@ void run_kld(RuntimeOptions opt, const std::vector<nlohmann::json>& cases, std::
 void run_generate(const RuntimeOptions& opt, const std::vector<nlohmann::json>& cases, const Args& a, Totals& tot) {
   for (const auto& c : cases) {
     auto gen_options = opt;
-    if (gen_options.tp.size == 2) gen_options.cold_prefill = true;
+    if (gen_options.tp.size > 1) gen_options.cold_prefill = true;
     gen_options.max_batch = a.max_batch;
-    if (a.max_batch > 1 && gen_options.tp.size == 2) gen_options.tp.serve = true;
+    if (a.max_batch > 1 && gen_options.tp.size > 1) gen_options.tp.serve = true;
     auto gen = make_generator(gen_options);
     const std::string name = c.at("name");
     const std::vector<std::int32_t> ids = c.at("prompt_ids").get<std::vector<std::int32_t>>();
@@ -555,8 +555,8 @@ int main(int argc, char** argv) {
     if (a.max_batch < 1 || a.max_batch > 8 || (a.max_batch > 1 && !a.generate))
       throw std::invalid_argument("--max-batch must be in [1, 8] and requires --generate above 1");
     auto tp = tp_options(a.tp_size, a.tp_rank, a.tp_wire);
-    if (tp.size == 2 && a.path_tokens > 0)
-      throw std::invalid_argument("TP=2 validation supports logits and greedy --generate");
+    if (tp.size > 1 && a.path_tokens > 0)
+      throw std::invalid_argument("Tensor-parallel validation supports logits and greedy --generate");
     const auto widths = parse_spec_widths(a.spec_widths);
     if (a.generate_tokens < 0) throw std::invalid_argument("--generate-tokens must be positive");
     tp.full_logits = !a.generate;

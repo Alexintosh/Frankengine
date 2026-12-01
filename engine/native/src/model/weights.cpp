@@ -525,7 +525,8 @@ HeadWeights load_head_into(Loader& ld, bool dense_fp8, bool head_nvfp4, const Tp
     }
     auto* codes = static_cast<uint8_t*>(ld.alloc(std::size_t(local) * H / 2));
     auto* scales = static_cast<uint8_t*>(ld.alloc(std::size_t(local) * H / 16));
-    kernels::head::nvfp4_pack_rows(values, local, g, codes, scales, stream);
+    // Packing groups run along H, so vocab shards can start or end at any row.
+    kernels::head::nvfp4_pack_rows(values, local, H, g, codes, scales, stream);
     out.nvfp4 = {codes, scales, g, local, tp.v_begin};
     CUDA_CHECK(cudaStreamSynchronize(stream));
   } else {

@@ -793,23 +793,6 @@ __global__ void pack_batch_candidates(const float* __restrict__ values, const st
   if (i < count) out[i] = {values[i], ids[i]};
 }
 
-__global__ void merge_batch_head_candidates(const head::Candidate* __restrict__ gathered, int rows,
-                                            std::int32_t* __restrict__ ids, float* __restrict__ values) {
-  const int row = blockIdx.x * blockDim.x + threadIdx.x;
-  if (row >= rows) return;
-  const int rank_stride = rows * 16;
-  const auto* first = gathered + row * 16;
-  const auto* second = first + rank_stride;
-  int a = 0, b = 0;
-  for (int i = 0; i < 16; ++i) {
-    const auto x = first[a], y = second[b];
-    const bool pick_first = x.val > y.val || (x.val == y.val && x.global_id < y.global_id);
-    const auto cand = pick_first ? first[a++] : second[b++];
-    ids[row * 16 + i] = cand.global_id;
-    values[row * 16 + i] = cand.val;
-  }
-}
-
 int chunk_target(int n) { return std::clamp((TargetChunks + n - 1) / n, 1, MaxChunks); }
 
 std::size_t attention_partial_rows(int max_seqs) {
@@ -887,7 +870,7 @@ void launch_selector(int n, int total_rows, const std::int32_t* ids, const float
 }  // namespace batch_dflash2_detail
 
 // =================================================================================================
-// BatchDFlash2Head (TP=2 sharded NVFP4 head)
+// BatchDFlash2Head (sharded NVFP4 head)
 // =================================================================================================
 
 struct BatchDFlash2Head::Impl {
@@ -921,7 +904,7 @@ struct BatchDFlash2Head::Impl {
     top_vals = alloc<float>(std::size_t(mh_max) * 16);
     top_ids = alloc<std::int32_t>(std::size_t(mh_max) * 16);
     local_cand = alloc<head::Candidate>(std::size_t(mh_max) * 16);
-    gathered_cand = alloc<head::Candidate>(std::size_t(2) * mh_max * 16);
+    gathered_cand = alloc<head::Candidate>(std::size_t(tp.layout.tp_size) * mh_max * 16);
   }
 };
 
@@ -950,10 +933,8 @@ void BatchDFlash2Head::run_rows(int total_rows, const Bf* hidden_in) {
       d.top_vals, d.top_ids, total_cands, d.local_cand);
   d.tp.exchange_draft_head(d.local_cand, std::size_t(total_cands) * sizeof(head::Candidate), d.gathered_cand,
                            d.stream);
-  if (hidden_in) {
-    merge_batch_head_candidates<<<(total_rows + 127) / 128, 128, 0, d.stream>>>(
-        d.gathered_cand, total_rows, d.top_ids, d.top_vals);
-  }
+  if (hidden_in)
+    tp_merge_top16(d.gathered_cand, total_rows, d.tp.layout.tp_size, d.top_ids, d.top_vals, d.stream);
   CUDA_CHECK(cudaGetLastError());
 }
 

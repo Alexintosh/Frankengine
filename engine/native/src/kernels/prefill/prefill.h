@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 
 namespace ingine::kernels::pico12 {
 struct Layout;
@@ -230,6 +231,52 @@ void moe_topk(const float* logits, const float* bias, int T, int* idx, float* wt
 // Expert-sorted pair lists and moe_tile_rows(T)-pair tiles from idx and counts.
 void moe_route(const int* idx, int T, const MoeWork& w, cudaStream_t stream);
 
+namespace detail {
+template <class F>
+void expert_width(int width, F launch) {
+  switch (width) {
+    case 1152: return launch.template operator()<1152>();
+    case 576: return launch.template operator()<576>();
+    case 288: return launch.template operator()<288>();
+    case 160: return launch.template operator()<160>();
+    case 144: return launch.template operator()<144>();
+    case 128: return launch.template operator()<128>();
+    default: throw std::invalid_argument("unsupported expert intermediate width");
+  }
+}
+
+#ifdef __CUDACC__
+// Stage a 16-byte sector, zero-filling its tail. Compact NVFP4 at K=144 has
+// 72-byte rows, so use two naturally aligned eight-byte copies in that case.
+template <int RowBytes>
+__device__ __forceinline__ void stage_sector(void* dst, const uint8_t* row, int offset, bool live) {
+  constexpr int size = RowBytes % 16 == 0 ? 16 : 8;
+  static_assert(RowBytes % size == 0);
+#pragma unroll
+  for (int i = 0; i < 16; i += size) {
+    const bool valid = live && offset + i < RowBytes;
+    const auto addr = unsigned(__cvta_generic_to_shared(static_cast<uint8_t*>(dst) + i));
+    const auto* src = row + (valid ? offset + i : 0);
+    if constexpr (size == 16)
+      asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" :: "r"(addr), "l"(src), "r"(valid ? 16 : 0));
+    else
+      asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;" :: "r"(addr), "l"(src), "r"(valid ? 8 : 0));
+  }
+}
+
+template <int RowBytes, int Bytes = 4>
+__device__ __forceinline__ unsigned scale_word(const uint8_t* row, int offset) {
+  if constexpr (RowBytes % Bytes == 0 && Bytes == 4) return __ldg(reinterpret_cast<const unsigned*>(row + offset));
+  if constexpr (RowBytes % Bytes == 0 && Bytes == 2) return __ldg(reinterpret_cast<const uint16_t*>(row + offset));
+  unsigned word = 0;
+#pragma unroll
+  for (int i = 0; i < Bytes; ++i)
+    if (offset + i < RowBytes) word |= unsigned(__ldg(row + offset + i)) << (8 * i);
+  return word;
+}
+#endif
+}  // namespace detail
+
 struct MoeExperts {
   int fmt = 0;  // 0 NVFP4, 1 MXFP8 (weights.py layouts)
   const void* w13 = nullptr;
@@ -238,10 +285,10 @@ struct MoeExperts {
   const void* w2 = nullptr;
   const void* w2_scale = nullptr;
   const float* w2_factor = nullptr;
-  int inter = kInter;
+  int inter = kInter;  // physical width of both the checkpoint and activation rows
 };
 // act[pair] = bf16(softcap(g, 4) * sigmoid(g) * softcap(u, 25)), g/u = bf16(W13_e . x[token]) (experts decoded
-// exactly as model.decode_experts). x bf16 [T, H], act bf16 [T * 8, 1152] by sorted pair.
+// exactly as model.decode_experts). x bf16 [T, H], act bf16 [T * 8, inter] by sorted pair.
 void moe_gate_up(const MoeExperts& e, const __nv_bfloat16* x, int T, const MoeWork& w, __nv_bfloat16* act,
                  cudaStream_t stream);
 // May pack native MXFP8 or NVFP4 pairs directly into the work buffers. act is required scratch
@@ -256,10 +303,10 @@ void moe_down(const MoeExperts& e, const __nv_bfloat16* act, int T, const MoeWor
 // TP=1: zero acc [T,H], scatter-add weighted BF16 down products in FP32, then round into out.
 void moe_down_combine(const MoeExperts& e, const __nv_bfloat16* act, int T, const MoeWork& w,
                       const float* weights, float* acc, __nv_bfloat16* out, cudaStream_t stream);
-// TP=2 keeps local expert down products in FP32 until their weighted sum.
+// TP keeps local expert down products in FP32 until their weighted sum.
 void moe_down_partial(const MoeExperts& e, const __nv_bfloat16* act, int T, const MoeWork& w,
                        float* down, cudaStream_t stream);
-// TP=2 fused scatter-add: zero acc [T,H], scatter-add weighted FP32 down products (no intermediate BF16 rounding),
+// Sharded fused scatter-add: zero acc [T,H], scatter-add weighted FP32 down products (no intermediate BF16 rounding),
 // and optionally round into bf16_out when reducing over a BF16 wire.
 void moe_down_partial_combine(const MoeExperts& e, const __nv_bfloat16* act, int T, const MoeWork& w,
                               const float* weights, float* acc, __nv_bfloat16* bf16_out, cudaStream_t stream);

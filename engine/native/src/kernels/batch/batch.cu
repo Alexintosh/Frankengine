@@ -90,14 +90,112 @@ __global__ void __launch_bounds__(SAMPLE_T) sample_kernel(const float* __restric
   }
 }
 
-// one block per row: copies K and V segments from proj (uint4 for 16-byte aligned TP=1, uint2 for 8-byte aligned TP=2)
+__device__ __forceinline__ float reject_uniform(std::uint64_t seed, int row, int draw) {
+  return float(mix64(mix64(seed ^ (std::uint64_t(row) * 0xD1B54A32D192ED03ull)) ^ std::uint64_t(draw)) >> 40) * 0x1p-24f;
+}
+
+__device__ int reject_token(const RejectSpec& reject, int row, float t, std::uint64_t seed,
+                            const RejectShardPartial& outside, const float* score) {
+  constexpr int K = RejectSpec::kSupport;
+  const auto offset = std::size_t(row) * K;
+  const auto* ids = reject.ids + offset;
+  const auto* q = reject.probs + offset;
+  const float inv_t = 1.f / t;
+  float z[K], max_all = outside.outside_max;
+#pragma unroll
+  for (int j = 0; j < K; ++j) {
+    z[j] = ids[j] >= 0 ? score[j] * inv_t : -INFINITY;
+    max_all = fmaxf(max_all, z[j]);
+  }
+  const float w_out = outside.outside_sum > 0.f ? outside.outside_sum * expf(outside.outside_max - max_all) : 0.f;
+  float weights[K], total = w_out;
+#pragma unroll
+  for (int j = 0; j < K; ++j) {
+    weights[j] = expf(z[j] - max_all);
+    total += weights[j];
+  }
+
+  const int picked = reject.picked[row];
+  const float p_d = expf(score[picked] * inv_t - max_all) / total;
+  const float q_d = q[picked];
+  const float u1 = reject_uniform(seed ^ 0x9E3779B97F4A7C15ull, row, 0);
+  if (q_d > 0.f && (p_d >= q_d || u1 * q_d < p_d)) return ids[picked];
+
+  float residual = w_out;
+#pragma unroll
+  for (int j = 0; j < K; ++j) {
+    // The picked token has zero residual on rejection. Enforce that even at a rounding boundary.
+    weights[j] = j == picked || ids[j] < 0 ? 0.f : fmaxf(0.f, weights[j] - total * q[j]);
+    residual += weights[j];
+  }
+  int fallback = outside.best_token != 0x7fffffff ? outside.best_token : ids[picked];
+  if (!(residual > 0.f)) return fallback;
+
+  float draw = reject_uniform(seed ^ 0xBF58476D1CE4E5B9ull, row, 1) * residual;
+  if (draw < w_out) return outside.best_token;
+  draw -= w_out;
+#pragma unroll
+  for (int j = 0; j < K; ++j) {
+    if (weights[j] > 0.f) {
+      if (draw < weights[j]) return ids[j];
+      draw -= weights[j];
+      fallback = ids[j];
+    }
+  }
+  return fallback;
+}
+
+template <int Ranks>
+__global__ void head_reject_merge_kernel(const RejectShardPartial* gathered, TpVocabBounds bounds, const float* temps,
+                                         std::uint64_t seed, const std::uint64_t* d_seed, RejectSpec reject,
+                                         int rows, std::int32_t* out) {
+  const int row = blockIdx.x, j = threadIdx.x;
+  const bool active = reject.active[row] && temps[row] > 0.f;
+  __shared__ float score[RejectSpec::kSupport];
+  if (active && j < RejectSpec::kSupport) {
+    const int id = reject.ids[std::size_t(row) * RejectSpec::kSupport + j];
+    float value = -INFINITY;
+#pragma unroll
+    for (int k = 0; k < Ranks; ++k)
+      if (id >= bounds.begin[k] && id < bounds.end[k]) value = gathered[k * rows + row].target_scores[j];
+    score[j] = value;
+  }
+  __syncwarp();
+  if (j != 0) return;
+  RejectShardPartial merged{};
+  merged.best_key = merged.outside_max = -INFINITY;
+  merged.best_token = 0x7fffffff;
+#pragma unroll
+  for (int k = 0; k < Ranks; ++k) {
+    const auto& p = gathered[k * rows + row];
+    if (better(p.best_key, p.best_token, merged.best_key, merged.best_token)) {
+      merged.best_key = p.best_key;
+      merged.best_token = p.best_token;
+    }
+    if (active && p.outside_sum > 0.f) merged.outside_max = fmaxf(merged.outside_max, p.outside_max);
+  }
+  if (active) {
+#pragma unroll
+    for (int k = 0; k < Ranks; ++k) {
+      const auto& p = gathered[k * rows + row];
+      if (p.outside_sum > 0.f) merged.outside_sum += p.outside_sum * expf(p.outside_max - merged.outside_max);
+    }
+    out[row] = reject_token(reject, row, temps[row], d_seed ? *d_seed : seed, merged, score);
+  } else {
+    out[row] = merged.best_token;
+  }
+}
+
+// Copy complete K and V slices, including compact BF16 rows with odd offsets.
 template <typename Vec>
 __global__ void keep_kv_kernel(const Vec* __restrict__ proj, int ldv, int kv, int vv, int nvec, Vec* __restrict__ hk,
                                Vec* __restrict__ hv) {
   const int r = blockIdx.x, t = threadIdx.x;
   const Vec* row = proj + std::size_t(r) * ldv;
-  if (t < nvec) hk[std::size_t(r) * nvec + t] = row[kv + t];
-  else if (t < 2 * nvec) hv[std::size_t(r) * nvec + t - nvec] = row[vv + t - nvec];
+  for (int i = t; i < 2 * nvec; i += blockDim.x) {
+    if (i < nvec) hk[std::size_t(r) * nvec + i] = row[kv + i];
+    else hv[std::size_t(r) * nvec + i - nvec] = row[vv + i - nvec];
+  }
 }
 
 // The four conv states of a slot in float4 units: per kind (k, v: 256 per row; attn, mlp: 576 per row) 48 visits x
@@ -256,6 +354,22 @@ void sample(const float* logits, int ld, int n, int V, bool raw, float temperatu
   CUDA_CHECK(cudaGetLastError());
 }
 
+void head_reject_merge_tpN(const RejectShardPartial* gathered, TpVocabBounds bounds, int tp_size,
+                           const float* temps, std::uint64_t seed, const std::uint64_t* d_seed,
+                           const RejectSpec& reject, int rows, std::int32_t* out, cudaStream_t stream) {
+  if (rows == 0) return;
+  if (tp_size == 2) {
+    head_reject_merge_tp2(gathered, bounds.end[0], temps, seed, d_seed, reject, rows, out, stream);
+    return;
+  }
+  if (tp_size == 4)
+    head_reject_merge_kernel<4><<<rows, 32, 0, stream>>>(gathered, bounds, temps, seed, d_seed, reject, rows, out);
+  else if (tp_size == 8)
+    head_reject_merge_kernel<8><<<rows, 32, 0, stream>>>(gathered, bounds, temps, seed, d_seed, reject, rows, out);
+  else throw std::invalid_argument("head_reject_merge_tpN requires 2, 4 or 8 ranks");
+  CUDA_CHECK(cudaGetLastError());
+}
+
 void keep_kv(const __nv_bfloat16* proj, int ld, int rows, int k_off, int v_off, __nv_bfloat16* hist_k,
              __nv_bfloat16* hist_v, cudaStream_t stream, int kv_dim) {
   if (rows <= 0) return;
@@ -270,7 +384,7 @@ void keep_kv(const __nv_bfloat16* proj, int ld, int rows, int k_off, int v_off, 
                                                          v_off / 4, nvec, reinterpret_cast<uint2*>(hist_k),
                                                          reinterpret_cast<uint2*>(hist_v));
   } else {
-    throw std::invalid_argument("batch::keep_kv: unaligned columns");
+    keep_kv_kernel<<<rows, 256, 0, stream>>>(proj, ld, k_off, v_off, kv_dim, hist_k, hist_v);
   }
   CUDA_CHECK(cudaGetLastError());
 }

@@ -77,7 +77,7 @@ class EngineGenerator final : public Generator {
         token_(sizeof(std::int32_t)),
         host_token_(sizeof(std::int32_t)) {
     if (rt_.tp() && options.tp.full_logits)
-      throw std::invalid_argument("TP=2 generator uses the greedy head");
+      throw std::invalid_argument("Tensor-parallel generator uses the greedy head");
     if (options.prefill_chunk < 1) throw std::invalid_argument("prefill_chunk must be positive");
     if (options.draft_type != "dspark" && options.draft_type != "dflash2" && options.draft_type != "hybrid")
       throw std::invalid_argument("Unknown draft type");
@@ -181,10 +181,7 @@ class EngineGenerator final : public Generator {
       const bool use_batch_dspark = batch_draft_type_ == "dspark" || hybrid;
       const bool use_batch_dflash2 = batch_draft_type_ == "dflash2" || (hybrid && batch_dflash2_max_ctx_ > 0);
       if (use_batch_dspark) {
-        const bool shard_batch_drafter = [] {
-          const char* e = std::getenv("INGINE_SHARD_BATCH_DRAFTER");
-          return !e || !*e || std::atoi(e) != 0;
-        }();
+        const bool shard_batch_drafter = batch_drafter_sharded(options.model_dir, rt_.tp(), stream);
         if (!rt_.tp() || shard_batch_drafter || layout.tp_rank == 0) {
           std::vector<DeviceBuffer> tmp_head;
           Dense full_head;
@@ -289,7 +286,7 @@ class EngineGenerator final : public Generator {
     if (options_.draft_type == "dflash2" && sampling.temperature > 0 && sampling.forced.empty() && !allow_dflash2_sampled)
       throw std::invalid_argument("DFlash2 sampled generation disabled by INGINE_DFLASH2_SAMPLED=0");
     if (rt_.tp() && !options_.tp.serve && sampling.temperature != 0)
-      throw std::invalid_argument("TP=2 generator requires temperature 0");
+      throw std::invalid_argument("Tensor-parallel generator requires temperature 0");
     const int n = int(prompt.size());
     const int image_tokens = check_images(full_prompt);
     if (!sampling.forced.empty()) max_new_tokens = std::min(max_new_tokens, int(sampling.forced.size()));
@@ -1134,7 +1131,7 @@ class EngineGenerator final : public Generator {
       }
     }
     const bool capture_anchor = anchor_at != 0;
-    // A rank that still has the anchor can split with the other rank while it rebuilds its copy.
+    // Ranks may disagree if some of them still have the anchor and others need to rebuild it.
     if (rt_.tp() && options_.park_mb > 0 && !cold && !stop_ids.empty() && n >= kMinParked + 16 &&
         !rt_.tp()->agree(anchor_at, stream))
       anchor_at = rt_.tp()->agree(boundary, stream) ? boundary : 0;

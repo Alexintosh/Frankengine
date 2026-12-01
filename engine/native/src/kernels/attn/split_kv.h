@@ -24,12 +24,18 @@ inline Mode parse_mode(const char* value) {
 constexpr bool enabled(Mode mode, int sms, int hkv, int cs) {
     const int blocks = cs * hkv;
     return mode == Mode::split ||
-           (mode == Mode::automatic && (hkv == 4 || sms > blocks || sms % blocks != 0));
+           (mode == Mode::automatic && (hkv < 8 || sms > blocks || sms % blocks != 0));
 }
 
-// Aim for two CTAs per SM and bound the final merge to at most 48 partials.
+// Preserve the TP=2 grid capacity when the same work spans fewer local KV heads.
+constexpr int split_factor(int hkv) { return hkv < 4 ? 4 / hkv : 1; }
+
+constexpr int capacity(int hkv) { return max_splits * split_factor(hkv); }
+
+// Aim for two CTAs per SM within the allocated workspace.
 constexpr int splits(int sms, int hkv) {
-    return small_splits * hkv >= 2 * sms ? small_splits : max_splits;
+    const int small = small_splits * split_factor(hkv);
+    return small * hkv >= 2 * sms ? small : capacity(hkv);
 }
 
 constexpr std::size_t partial_end(int m, int count, int hkv) {

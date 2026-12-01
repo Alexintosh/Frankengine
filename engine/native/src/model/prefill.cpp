@@ -86,10 +86,11 @@ Prefiller::Prefiller(const Weights& w, const Ablation& abl, int max_chunk, cudaS
   counts_ = i32(EXPERTS), tiles_n_ = i32(1), pair_token_ = i32(C * TOP_K), pair_dst_ = i32(C * TOP_K);
   route_cursors_ = i32(EXPERTS);
   tiles_ = static_cast<int4*>(alloc(std::size_t(pk::moe_tiles_capacity(max_chunk)) * sizeof(int4)));
-  act_ = bf16(C * TOP_K * layout_.I_local);
+  const int max_expert_width = std::max(layout_.expert_slice(true).packed, layout_.expert_slice(false).packed);
+  act_ = bf16(C * TOP_K * max_expert_width);
   moe_sum_ = bf16(C * H);
-  moe_a_codes_ = static_cast<std::uint8_t*>(alloc(std::max(C * H, C * TOP_K * layout_.I_local)));
-  moe_a_scales_ = static_cast<std::uint8_t*>(alloc(std::max(C * (H / 16), C * TOP_K * ((layout_.I_local / 16 + 3) / 4 * 4))));
+  moe_a_codes_ = static_cast<std::uint8_t*>(alloc(std::max(C * H, C * TOP_K * max_expert_width)));
+  moe_a_scales_ = static_cast<std::uint8_t*>(alloc(std::max(C * (H / 16), C * TOP_K * ((max_expert_width / 16 + 3) / 4 * 4))));
   moe_a_factors_ = f32(C * TOP_K);
   if (tp_ && tp_->wire != TpWire::Bf16) partial_ = f32(C * H);
   if (fused_combine_max_t_ >= max_chunk) {
@@ -369,7 +370,8 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     const int l = VISITS[wv].layer, p = VISITS[wv].pass;
     const Layer& layer = w.layers[l];
     const bool msgs = is_loop_layer(l) && p > 0;
-    const bool fp8_proj = fp8_dense_ && T >= 64 && layer.wproj.fp8();
+    const int R = layout_.projection_rows(layer.full);
+    const bool fp8_proj = fp8_dense_ && (T >= 64 || R % 2 != 0) && layer.wproj.fp8();
     const bool direct_fp8 = msgs && use_loop_tc && fp8_proj;
     const bool boundary = l % BLOCK == 0;
     const std::vector<const float*> blocks = blocks_of(l, p, B0_, B1_, B2_, E_, coda_pass);
@@ -454,7 +456,6 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     }
 
     // ---- projections (fast.proj_layout): one GEMM for a single input, else per input segment
-    const int R = layout_.projection_rows(layer.full);
     const bool single = !layer.full && !msgs;
     if (fp8_proj) {
       const auto* wp_q = static_cast<const std::uint8_t*>(layer.wproj.w.data);
@@ -617,9 +618,11 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
                            moe_a_factors_, route_cursors_};
     pk::moe_route(idx_, T, work, s);
     const Experts& ex = layer.experts;
-    const pk::MoeExperts me{ex.fmt == ExpertFormat::NVFP4 ? 0 : 1, ex.w13.data, ex.w13_scale.data,
+    const bool nvfp4 = ex.fmt == ExpertFormat::NVFP4;
+    const int I_layer = layout_.expert_slice(nvfp4).packed;
+    const pk::MoeExperts me{nvfp4 ? 0 : 1, ex.w13.data, ex.w13_scale.data,
                             f32p(ex.w13_factor), ex.w2.data, ex.w2_scale.data, f32p(ex.w2_factor),
-                            layout_.I_local};
+                            I_layer};
     const auto* down_input = pk::moe_gate_up_for_down(me, xm_, T, work, act_, s);
     if (tp_) {
       const bool bf16_out = tp_->bf16_wire(2 * v + 1);

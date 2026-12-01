@@ -53,21 +53,20 @@ TpLayout runtime_layout(const RuntimeOptions& options) {
   validate_loopcd_tp(loopcd_config(options), options.tp.size);
   validate_dense_formats(options.dense_fp8, options.dense_pico12);
   validate_kv_formats(options.kv_fp8, options.kv_q4, options.kv_12);
-  if (options.tp.size != 1 && options.tp.size != 2)
-    throw std::invalid_argument("runtime supports TP sizes 1 and 2");
-  if (options.tp.size == 2 && options.vision)
-    throw std::invalid_argument("TP=2 supports text decoding");
-  if (options.tp.size == 2 && options.spec && options.tp.full_logits)
-    throw std::invalid_argument("TP=2 speculation requires the distributed greedy head");
+  const TpLayout layout(options.tp.size, options.tp.rank);
+  if (options.tp.size > 1 && options.vision)
+    throw std::invalid_argument("Tensor parallelism supports text decoding");
+  if (options.tp.size > 1 && options.spec && options.tp.full_logits)
+    throw std::invalid_argument("Tensor-parallel speculation requires the distributed greedy head");
   if (options.spec_verify_width) {
     const auto widths = verify_width_grid(options.spec_widths);
-    if ((options.tp.size != 2 && options.draft_type != "dflash2") || !options.spec || options.spec_widths == SpecWidths::Coarse ||
+    if ((options.tp.size == 1 && options.draft_type != "dflash2") || !options.spec || options.spec_widths == SpecWidths::Coarse ||
         std::find(widths.begin(), widths.end(), options.spec_verify_width) == widths.end())
       throw std::invalid_argument("fixed verify width must belong to the selected speculation width grid");
   }
-  if (options.tp.size == 2 && (options.prefill_chunk < 1 || options.prefill_chunk > 8192))
-    throw std::invalid_argument("TP=2 prefill chunk must be in 1..8192");
-  return TpLayout(options.tp.size, options.tp.rank);
+  if (options.tp.size > 1 && (options.prefill_chunk < 1 || options.prefill_chunk > 8192))
+    throw std::invalid_argument("Tensor-parallel prefill chunk must be in 1..8192");
+  return layout;
 }
 
 DeviceBuffer device_copy(const Tensor& t, cudaStream_t stream) {

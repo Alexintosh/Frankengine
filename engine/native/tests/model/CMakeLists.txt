@@ -1,3 +1,4 @@
+ingine_add_test(NAME model_tp_layout SOURCES test_tp_layout.cpp)
 ingine_add_test(NAME model_prompt_lookup SOURCES test_prompt_lookup.cpp)
 ingine_add_test(NAME model_block16_kernels SOURCES test_block16_kernels.cpp LIBS ingine_model GPU TIMEOUT 300)
 ingine_add_test(NAME model_data SOURCES test_model_data.cpp LIBS ingine_core)

@@ -147,7 +147,8 @@ Buffers make_buffers(int m, const TpLayout& tp, bool full_logits, bool mixed, bo
   b.attn_out = zeros(s, DType::BF16, {m, tp.q_dim_local});
   b.idx = zeros(s, DType::I32, {m, TOP_K});
   b.wts = zeros(s, DType::FP32, {m, TOP_K});
-  b.act = zeros(s, DType::BF16, {m, TOP_K, tp.I_local});
+  const int max_expert_width = std::max(tp.expert_slice(true).packed, tp.expert_slice(false).packed);
+  b.act = zeros(s, DType::BF16, {m, TOP_K, max_expert_width});
   b.xf = zeros(s, DType::BF16, {1, m, H});
   if (tp.tp_size == 1 || ((full_logits || mixed) && tp.tp_rank == 0))
     b.logits = zeros(s, DType::FP32, {m, UNPADDED_VOCAB});

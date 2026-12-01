@@ -36,10 +36,13 @@ namespace batch = kernels::batch;
 namespace draft = kernels::draft;
 constexpr int H = 2304, I = 6912, Q = 4096, KV = 1024, W = 2048;
 constexpr int D = 128, QHeads = Q / D, KVHeads = KV / D;
+// Existing FP8 and NVFP4 projection kernels both support this input width.
+constexpr int PaddedProjectionK = 2048;
+static_assert(Q / 4 <= PaddedProjectionK && I / 4 <= PaddedProjectionK && I / 8 % 32 == 0);
 constexpr int Group = 16, Groups = H / Group, Coefficients = 4 * Groups;
 constexpr int CommitBatch = 128, Threads = 128, LayerCount = 5;
 constexpr int DefaultBlock = DFlash2::block, WideBlock = 16;
-static_assert(DefaultBlock == 8 && Coefficients == 576 && Coefficients % 16 == 0 && (KV / 2) % 16 == 0);
+static_assert(DefaultBlock == 8 && Coefficients == 576 && Coefficients % 16 == 0 && (KV / 8) % 16 == 0);
 constexpr int Rank = 256, Vocabulary = 201024, AttentionTile = 128;
 
 __host__ __device__ constexpr bool short_attention(int position, int width = DefaultBlock) {
@@ -137,7 +140,8 @@ __global__ void normalize(const Bf* x, const Bf* weight, int width, int heads,
 
 using Bf2 = __nv_bfloat162;
 constexpr int Warp = 32, Warps = Threads / Warp, VectorWidth = 8;
-static_assert(Warps == 4 && H % VectorWidth == 0 && (I / 2) % VectorWidth == 0);
+static_assert(Warps == 4 && H % VectorWidth == 0 && (I / 8) % VectorWidth == 0 &&
+              (Q / 8) % VectorWidth == 0 && PaddedProjectionK % VectorWidth == 0);
 
 __device__ __forceinline__ Bf2 bf16_pair(unsigned bits) {
   return __nv_bfloat162_raw{static_cast<unsigned short>(bits),
@@ -990,6 +994,15 @@ __global__ void best16(const float* values, const int* ids, float* out_values, i
   }
 }
 
+__global__ void pad_projection_input(const Bf* input, int cols, Bf* padded) {
+  constexpr int output_vectors = PaddedProjectionK / VectorWidth;
+  const int input_vectors = cols / VectorWidth;
+  const int row = blockIdx.x, col = threadIdx.x;
+  auto* dst = reinterpret_cast<uint4*>(padded) + row * output_vectors;
+  const auto* src = reinterpret_cast<const uint4*>(input) + row * input_vectors;
+  dst[col] = col < input_vectors ? src[col] : uint4{};
+}
+
 enum class ShardMode { Replicated, RowSlice, ColSlice };
 
 struct Linear {
@@ -997,6 +1010,7 @@ struct Linear {
   head::Nvfp4Matrix packed;
   kernels::dense::Matrix fp8;
   int rows = 0, cols = 0;
+  bool padded = false;
 };
 
 struct Conv {
@@ -1131,6 +1145,7 @@ struct DFlash2::Impl {
   CommitRings commit_rings{};
   Linear fc, selector;
   Bf* padded_taps = nullptr;
+  Bf* padded_projection = nullptr;
   const Bf *hidden_norm = nullptr, *final_norm = nullptr, *pred = nullptr, *succ = nullptr;
   Bf *ctx = nullptr, *commit_k = nullptr, *commit_v = nullptr, *x = nullptr, *normed = nullptr;
   Bf *convolved = nullptr, *coeff = nullptr;
@@ -1252,17 +1267,15 @@ struct DFlash2::Impl {
        TpRuntime* tp_rt, int shard_size, int shard_rank)
       : s(stream),
         tp(tp_rt),
-        tp_size(tp_rt ? tp_rt->layout.tp_size : shard_size),
+        tp_size(tp_rt ? tp_rt->layout.tp_size : TpLayout(shard_size, shard_rank).tp_size),
         tp_rank(tp_rt ? tp_rt->layout.tp_rank : shard_rank),
         q_heads(QHeads / tp_size),
         kv_heads(KVHeads / tp_size),
         q_dim(Q / tp_size),
         kv_dim(KV / tp_size),
         i_dim(I / tp_size),
-        shard_fp32(tp_size == 2 && dflash2_shard_fp32()),
+        shard_fp32(tp_size > 1 && dflash2_shard_fp32()),
         profile{stream, std::getenv("INKLING_DFLASH2_PROFILE") != nullptr && tp_rank == 0} {
-    if ((tp_size != 1 && tp_size != 2) || tp_rank < 0 || tp_rank >= tp_size)
-      throw std::invalid_argument("DFlash2 supports tp_size 1 or 2 and tp_rank in [0, tp_size)");
     if (const auto* dir = std::getenv("INKLING_DFLASH2_DUMP")) {
       if (tp_size != 1)
         throw std::invalid_argument("INKLING_DFLASH2_DUMP requires unsharded DFlash2");
@@ -1379,20 +1392,25 @@ struct DFlash2::Impl {
           layer.bf16 = dst;
         }
       } else {
-        // ShardMode::ColSlice (row-parallel o_proj / down_proj): quantize the full row first so
-        // per-row FP8 scales / NVFP4 outer scale and codes match unsharded DFlash2 bit-for-bit.
+        // Quantize the full row first so each shard retains the checkpoint-wide scales.
+        // TP=4 and TP=8 use zero-padded rows to fit the fixed-width quantized projection kernels.
+        const int pitch = tp_size > 2 ? PaddedProjectionK : cols;
+        layer.padded = pitch != cols && (use_fp8 || use_nvfp4);
+        auto copy_shard = [&](uint8_t* dst, const uint8_t* src, int block) {
+          if (pitch != cols) CUDA_CHECK(cudaMemsetAsync(dst, 0, std::size_t(rows) * (pitch / block), s));
+          CUDA_CHECK(cudaMemcpy2DAsync(dst, pitch / block, src + std::size_t(tp_rank) * (cols / block),
+                                       full_cols / block, cols / block, rows, cudaMemcpyDeviceToDevice, s));
+        };
         DeviceBuffer source;
         const auto* full_weights = upload(name, {full_rows, full_cols}, source);
         if (use_fp8) {
           DeviceBuffer full_codes_buf(std::size_t(full_rows) * full_cols);
           auto* scale = allocate<float>(full_rows);
           kernels::dense::fp8_rows(full_weights, full_rows, full_cols, full_codes_buf.p, scale, s);
-          auto* codes = allocate<uint8_t>(std::size_t(rows) * cols);
-          const auto* src_codes = static_cast<const uint8_t*>(full_codes_buf.p) + std::size_t(tp_rank) * cols;
-          CUDA_CHECK(cudaMemcpy2DAsync(codes, cols, src_codes, full_cols, cols, rows,
-                                       cudaMemcpyDeviceToDevice, s));
+          auto* codes = allocate<uint8_t>(std::size_t(rows) * pitch);
+          copy_shard(codes, static_cast<const uint8_t*>(full_codes_buf.p), 1);
           CUDA_CHECK(cudaStreamSynchronize(s));
-          layer.fp8 = {codes, scale, rows, cols};
+          layer.fp8 = {codes, scale, rows, pitch};
         } else if (use_nvfp4) {
           const auto full_elements = std::size_t(full_rows) * full_cols;
           const float scale = head::nvfp4_outer_scale(full_weights, full_elements, s);
@@ -1401,15 +1419,11 @@ struct DFlash2::Impl {
           head::nvfp4_pack_rows(full_weights, full_rows, full_cols, scale,
                                 static_cast<uint8_t*>(full_codes_buf.p),
                                 static_cast<uint8_t*>(full_scales_buf.p), s);
-          const auto elements = std::size_t(rows) * cols;
+          const auto elements = std::size_t(rows) * pitch;
           auto* codes = allocate<uint8_t>(elements / 2);
           auto* scales = allocate<uint8_t>(elements / 16);
-          const auto* src_codes = static_cast<const uint8_t*>(full_codes_buf.p) + std::size_t(tp_rank) * (cols / 2);
-          const auto* src_scales = static_cast<const uint8_t*>(full_scales_buf.p) + std::size_t(tp_rank) * (cols / 16);
-          CUDA_CHECK(cudaMemcpy2DAsync(codes, cols / 2, src_codes, full_cols / 2, cols / 2, rows,
-                                       cudaMemcpyDeviceToDevice, s));
-          CUDA_CHECK(cudaMemcpy2DAsync(scales, cols / 16, src_scales, full_cols / 16, cols / 16, rows,
-                                       cudaMemcpyDeviceToDevice, s));
+          copy_shard(codes, static_cast<const uint8_t*>(full_codes_buf.p), 2);
+          copy_shard(scales, static_cast<const uint8_t*>(full_scales_buf.p), 16);
           CUDA_CHECK(cudaStreamSynchronize(s));
           layer.packed = {codes, scales, scale, rows, 0};
         } else {
@@ -1536,7 +1550,9 @@ struct DFlash2::Impl {
     projection = allocate(Block * std::max(q_dim, H));
     gate = allocate(Block * i_dim);
     if (separate_gate_up) up = allocate(Block * i_dim);
-    if (tp_size == 2) partial_f32 = allocate<float>(Block * H);
+    if (tp_size > 1) partial_f32 = allocate<float>(Block * H);
+    if (tp_size > 2 && (nvfp4 || !precision.empty()))
+      padded_projection = allocate(Block * PaddedProjectionK);
     fp4_scratch = (nvfp4 || hybrid) && !direct_nvfp4 ? allocate<float>(Block * fp4_width) : nullptr;
     if (tp_rank == 0) {
       projected = allocate(Proposals * Rank);
@@ -1567,7 +1583,15 @@ struct DFlash2::Impl {
       kernels::dense::dflash2_fp8(input + row * w.cols, w, out + row * w.rows, s);
   }
 
+  const Bf* projection_input(const Bf* input, int rows, const Linear& w) {
+    if (!w.padded) return input;
+    pad_projection_input<<<rows, PaddedProjectionK / VectorWidth, 0, s>>>(input, w.cols, padded_projection);
+    return padded_projection;
+  }
+
   void linear(const Bf* input, int n, const Linear& w, Bf* out) {
+    input = projection_input(input, n, w);
+    const int cols = w.padded ? PaddedProjectionK : w.cols;
     if (w.fp8.w && n == Block) {
       fp8_block(input, w.fp8, out);
     } else if (w.bf16) {
@@ -1576,10 +1600,10 @@ struct DFlash2::Impl {
       for (int first = 0; first < n; first += Block) {
         const int rows = std::min(Block, n - first);
         if (direct_nvfp4) {
-          head::project_nvfp4_bf16(input + first * w.cols, rows, w.cols, w.packed, out + first * w.rows, s);
+          head::project_nvfp4_bf16(input + first * cols, rows, cols, w.packed, out + first * w.rows, s);
           continue;
         }
-        head::project_nvfp4(input + first * w.cols, rows, w.cols, w.packed, fp4_scratch, s);
+        head::project_nvfp4(input + first * cols, rows, cols, w.packed, fp4_scratch, s);
         const int elements = rows * w.rows;
         convert<<<(elements + Threads - 1) / Threads, Threads, 0, s>>>(
             fp4_scratch, out + first * w.rows, elements);
@@ -1588,11 +1612,13 @@ struct DFlash2::Impl {
   }
 
   void linear_f32(const Bf* input, const Linear& w, float* out) {
+    input = projection_input(input, Block, w);
+    const int cols = w.padded ? PaddedProjectionK : w.cols;
     if (w.fp8.w) {
       for (int row = 0; row < Block; row += DefaultBlock)
-        kernels::dense::dflash2_fp8_f32(input + row * w.cols, w.fp8, out + row * w.rows, s);
+        kernels::dense::dflash2_fp8_f32(input + row * cols, w.fp8, out + row * w.rows, s);
     } else if (w.packed.codes) {
-      head::project_nvfp4(input, Block, w.cols, w.packed, out, s);
+      head::project_nvfp4(input, Block, cols, w.packed, out, s);
     } else {
       gemm.run(input, Block, w.bf16, w.rows, w.cols, projection, s);
       widen<<<(Block * w.rows + Threads - 1) / Threads, Threads, 0, s>>>(projection, out, Block * w.rows);
@@ -1872,8 +1898,12 @@ struct DFlash2::Impl {
     }
     profile.end();
     profile.begin(DraftProfile::Attention);
-    if (tp_size == 2) run_attention<QHeads / 2, KVHeads / 2>(l, splits, position, may_be_short);
-    else run_attention<QHeads, KVHeads>(l, splits, position, may_be_short);
+    switch (tp_size) {
+      case 1: run_attention<QHeads, KVHeads>(l, splits, position, may_be_short); break;
+      case 2: run_attention<QHeads / 2, KVHeads / 2>(l, splits, position, may_be_short); break;
+      case 4: run_attention<QHeads / 4, KVHeads / 4>(l, splits, position, may_be_short); break;
+      case 8: run_attention<QHeads / 8, KVHeads / 8>(l, splits, position, may_be_short); break;
+    }
     profile.end();
     profile.begin(DraftProfile::Linear);
     if (to_f32) linear_f32(attention, l.o, partial_f32);
@@ -1969,15 +1999,15 @@ struct DFlash2::Impl {
   const Bf* forward(const Bf* embeds, const int* position = nullptr, int splits = -1,
                     bool may_be_short = false, bool first_pre_normalized = false) {
     if (splits < 0) splits = attention_splits(length);
-    const bool to_f32 = tp_size == 2 && shard_fp32;
+    const bool to_f32 = shard_fp32;
     const bool fuse_norm = fuse_residual_norm();
     if (embeds != x)
       CUDA_CHECK(cudaMemcpyAsync(x, embeds, Block * H * sizeof(Bf), cudaMemcpyDeviceToDevice, s));
     for (int i = 0; i < int(layers.size()); ++i) {
       layer_attn_partial(i, splits, position, to_f32, may_be_short, i == 0 ? first_pre_normalized : fuse_norm);
-      if (tp_size == 2) reduce_partial(1u + 2u * i, to_f32);
+      if (tp_size > 1) reduce_partial(1u + 2u * i, to_f32);
       layer_mlp_partial(i, to_f32);
-      if (tp_size == 2) reduce_partial(2u + 2u * i, to_f32);
+      if (tp_size > 1) reduce_partial(2u + 2u * i, to_f32);
       const Bf* next_norm = nullptr;
       if (fuse_norm) next_norm = i + 1 < int(layers.size()) ? layers[i + 1].pre : final_norm;
       layer_mlp_epilogue(i, next_norm);
@@ -1997,20 +2027,6 @@ __global__ void pack_head_candidates(const float* values, const int* ids, int of
   const int i = threadIdx.x;
   out[i] = {values[i], ids[i] + offset};
 }
-
-__global__ void merge_head_candidates(const head::Candidate* gathered, int* ids, float* values, int proposals) {
-  const int row = threadIdx.x;
-  const auto* first = gathered + row * 16;
-  const auto* second = first + proposals * 16;
-  int a = 0, b = 0;
-  for (int i = 0; i < 16; ++i) {
-    const auto x = first[a], y = second[b];
-    const bool pick_first = x.val > y.val || (x.val == y.val && x.global_id < y.global_id);
-    const auto candidate = pick_first ? first[a++] : second[b++];
-    ids[row * 16 + i] = candidate.global_id;
-    values[row * 16 + i] = candidate.val;
-  }
-}
 }  // namespace
 
 struct DFlash2Head::Impl {
@@ -2022,7 +2038,7 @@ struct DFlash2Head::Impl {
   DeviceBuffer hidden{Proposals * H * sizeof(Bf)};
   DeviceBuffer logits, pool_values, pool_ids;
   DeviceBuffer top_values{HeadCandidates * sizeof(float)}, top_ids{HeadCandidates * sizeof(int)};
-  DeviceBuffer local{HeadCandidates * sizeof(head::Candidate)}, gathered{2 * local.bytes};
+  DeviceBuffer local{HeadCandidates * sizeof(head::Candidate)}, gathered{tp.layout.tp_size * local.bytes};
   DeviceBuffer workspace;
 
   Impl(TpRuntime& tp_in, head::Nvfp4Matrix matrix, cudaStream_t s, int block_size)
@@ -2086,8 +2102,8 @@ void DFlash2Head::run(const Bf* hidden, bool replicated, bool run_merge) {
       static_cast<head::Candidate*>(d.local.p));
   d.tp.exchange_draft_head(d.local.p, d.local.bytes, d.gathered.p, d.stream);
   if (replicated ? run_merge : (hidden != nullptr))
-    merge_head_candidates<<<1, d.Proposals, 0, d.stream>>>(
-        static_cast<const head::Candidate*>(d.gathered.p), ids, values, d.Proposals);
+    tp_merge_top16(static_cast<const head::Candidate*>(d.gathered.p), d.Proposals, d.tp.layout.tp_size,
+                   ids, values, d.stream);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -2170,7 +2186,7 @@ void DFlash2::warmup() {
     if (d.gqa) break;
   }
   // When sharded (d.tp != nullptr), sharded_head runs inside every captured graph in lockstep.
-  // When unsharded, rank 1 performs a single startup head exchange to match this call.
+  // When unsharded, workers perform a single startup head exchange to match this call.
   if (d.sharded_head && !d.tp) propose_sharded_head(d.normed + H, false);
   CUDA_CHECK(cudaStreamSynchronize(d.s));
   reset();
@@ -2251,7 +2267,7 @@ void DFlash2::launch_proposal(int max_position, bool may_be_short) {
     d.profile.end();
     const auto* hidden = d.forward(d.fused_embed ? d.x : d.embeddings, position, splits, may_be_short, d.fused_embed);
     if (in_graph_sharded_head) {
-      // Replicated hidden state across both ranks: skip hidden broadcast and capture the sharded
+      // Replicated hidden state across ranks: skip hidden broadcast and capture the sharded
       // head + candidate allgather (+ rank-0 selector) right inside the CUDA graph.
       propose_sharded_head(hidden, true);
       return;
@@ -2381,7 +2397,7 @@ int batch_dflash2_max_ctx(int fallback, TpRuntime* tp, cudaStream_t stream) {
     }
   }
   if (tp) {
-    // Batch subsets determine the collective schedule. Use rank 0's limit on both ranks.
+    // Batch subsets determine the collective schedule. Use rank 0's limit on every rank.
     DeviceBuffer device(sizeof(limit));
     if (root)
       CUDA_CHECK(cudaMemcpyAsync(device.p, &limit, sizeof(limit), cudaMemcpyHostToDevice, stream));

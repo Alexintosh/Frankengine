@@ -244,14 +244,15 @@ int main(int argc, char** argv) {
       options.tp = ingine::model::tp_options(ap.given("--tp-size") ? std::optional<int>(tp_size) : std::nullopt,
                                              ap.given("--tp-rank") ? std::optional<int>(tp_rank) : std::nullopt, tp_wire);
       options.tp.profile = tp_profile;
-      options.tp.serve = options.tp.size == 2;
+      options.tp.serve = options.tp.size > 1;
       if (options.tp.serve) no_vision = true;
       options.head_nvfp4 = head_nvfp4;
       options.cert_head = cert_head;
       options.vision = !no_vision;
       std::unique_ptr<ingine::serve::TpControl> control;
       if (options.tp.serve && std::getenv("INKLING_SERVE_CTRL_STDIO")) {
-        if (options.tp.rank == 1) {
+        if (options.tp.size != 2) throw std::invalid_argument("INKLING_SERVE_CTRL_STDIO requires TP=2");
+        if (options.tp.rank != 0) {
           control = std::make_unique<ingine::serve::TpControl>(STDIN_FILENO, STDOUT_FILENO);
           if (dup2(STDERR_FILENO, STDOUT_FILENO) < 0)
             throw std::runtime_error("cannot redirect worker logs");
@@ -263,8 +264,8 @@ int main(int argc, char** argv) {
       }
       generator = ingine::model::make_generator(options);
       if (options.tp.serve) {
-        if (!control) control = ingine::serve::connect_tp_control(options.tp.rank);
-        if (options.tp.rank == 1) {
+        if (!control) control = ingine::serve::connect_tp_control(options.tp.rank, options.tp.size);
+        if (options.tp.rank != 0) {
           ingine::serve::run_tp_worker(*generator, *control);
           return 0;
         }

@@ -33,6 +33,21 @@ inline void require(bool ok, const char* what) {
     if (!ok) throw std::invalid_argument(std::string("attn: ") + what);
 }
 
+template <class F>
+decltype(auto) dispatch_heads(int hkv, F f) {
+    switch (hkv) {
+        case 8: return f.template operator()<8>();
+        case 4: return f.template operator()<4>();
+        case 2: return f.template operator()<2>();
+        case 1: return f.template operator()<1>();
+        default: throw std::invalid_argument("attention requires 1, 2, 4 or 8 local KV heads");
+    }
+}
+
+inline void check_heads(int hkv) {
+    require(hkv == 1 || hkv == 2 || hkv == 4 || hkv == 8, "hkv must be 1, 2, 4 or 8");
+}
+
 inline void check_packed_cache(const DecodeArgs& a, bool slot_table = false) {
     require(!a.cache_kv12 || (!a.cache_q4 && !a.cache_fp8 && a.window == 0),
             "KV12 requires full attention and excludes FP8 and Q4");
@@ -51,12 +66,12 @@ inline void check_args(const DecodeArgs& a) {
     require(a.q_scale && a.r_scale && a.rel_proj && a.k_conv && a.v_conv && a.conv_k_state && a.conv_v_state &&
                 a.k_cache && a.v_cache && a.pos && a.workspace && a.out,
             "null argument");
+    check_heads(a.hkv);
     check_packed_cache(a);
     require(!a.cache_q4 || (a.batch == 1 && !a.slots) || a.scale_stride > 0, "Q4 needs the slot scale stride");
     // device positions and loop bounds are int32; 2^30 leaves headroom for the tile strides
     require(a.cache_rows >= 1 && a.cache_rows <= (int64_t(1) << 30), "caches hold 1..2^30 positions");
     if (a.cache_kv12 && (a.batch > 1 || a.slots)) {
-        require(a.hkv == 4 || a.hkv == 8, "hkv must be 8 or 4");
         const auto heads = a.cache_rows * a.hkv;
         require(a.cache_stride >= heads * std::int64_t(sizeof(kv12::Head)) && a.cache_stride % alignof(kv12::Head) == 0 &&
                 a.scale_stride >= heads * std::int64_t(sizeof(kv12::Spill)) && a.scale_stride % alignof(kv12::Spill) == 0,

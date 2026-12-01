@@ -12,6 +12,8 @@
 
 namespace inkling::comm {
 
+inline constexpr int kMaxRanks = 8;
+
 using Bf16 = __nv_bfloat16;
 
 template <class T>
@@ -37,7 +39,7 @@ struct CommPlan {
 
 struct GatherLayout {
     std::size_t rows;
-    std::array<std::size_t, 2> columns_per_rank;
+    std::array<std::size_t, kMaxRanks> columns_per_rank;
     // Root receives rows in rank/column order. Zero selects a packed root row.
     std::size_t root_row_stride = 0;  // Floats.
 };
@@ -67,6 +69,8 @@ struct CommOptions {
     std::chrono::milliseconds timeout{5000};  // Data-path timeout per collective.
     VisibilityMode visibility = VisibilityMode::direct;
     bool trace = false;
+    std::string backend = "auto";
+    std::string bootstrap_dir = "/tmp/inkling_comm_bootstrap";
 };
 
 struct CommStatus {

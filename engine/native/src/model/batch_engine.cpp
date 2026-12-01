@@ -317,7 +317,7 @@ void BatchSpecCost::allocate_widths(std::span<const Slot> slots, int k_min, std:
   std::fill(out_k.begin(), out_k.end(), 0);
   if (selected == 0) return;
   // Both required rows and cumulative gains are prefix-ordered within a slot. Break ties by depth and slot
-  // so any prefix of the sorted candidates gives valid widths and identical selections on both ranks.
+  // so any prefix of the sorted candidates gives valid widths and identical selections on all ranks.
   std::sort(candidates.begin(), candidates.end(), [cap_binds](const Candidate& a, const Candidate& b) {
     if (!cap_binds && a.required != b.required) return a.required > b.required;
     if (a.gain != b.gain) return a.gain > b.gain;
@@ -378,6 +378,8 @@ static std::unique_ptr<TpRuntime> make_batch_tp(const BatchEngineOptions& o) {
   RuntimeOptions ro;
   ro.model_dir = o.model_dir;
   ro.max_ctx = o.ctx;
+  ro.prefill_chunk = o.prefill_chunk;
+  ro.max_batch = o.slots;
   ro.dense_fp8 = o.dense_fp8;
   ro.dense_pico12 = o.dense_pico12;
   ro.kv_fp8 = o.kv_fp8;
@@ -388,7 +390,7 @@ static std::unique_ptr<TpRuntime> make_batch_tp(const BatchEngineOptions& o) {
   ro.spec = o.spec > 0;
   ro.tp = o.tp;
   ro.tp.full_logits = false;
-  ro.tp.serve = false;
+  ro.tp.serve = true;
   return std::make_unique<TpRuntime>(ro);
 }
 
@@ -426,10 +428,7 @@ BatchEngine::BatchEngine(const BatchEngineOptions& o)
     const bool use_dspark = batch_draft_type_ == "dspark" || hybrid;
     const bool use_dflash2 = batch_draft_type_ == "dflash2" || (hybrid && dflash2_max_ctx_ > 0);
     if (use_dspark) {
-      const bool shard_batch_drafter = [] {
-        const char* e = std::getenv("INGINE_SHARD_BATCH_DRAFTER");
-        return !e || !*e || std::atoi(e) != 0;
-      }();
+      const bool shard_batch_drafter = batch_drafter_sharded(o.model_dir, tp_.get(), stream_.s);
       if (!tp_ || shard_batch_drafter || tp_->layout.tp_rank == 0) {
         std::vector<DeviceBuffer> tmp_head;
         Dense full_head;

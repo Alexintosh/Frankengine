@@ -47,9 +47,10 @@ struct Matrix {
 };
 
 // proj: multi-segment GEMV. xin bf16 [3, M, H]; segments int32 device [nseg, 3] = (row_begin, row_end,
-// input index); out fp32 [M, R] = bf16(w[r] . xin[seg(r).input, m]), R = w.rows.
+// input index). By default out is compact [M, w.rows]. A TP attention output_stride
+// includes alignment padding between the sink and K segments.
 void proj(const __nv_bfloat16* xin, int M, Matrix w, const int* segments, int nseg, float* out, bool pdl,
-          cudaStream_t stream);
+          cudaStream_t stream, int output_stride = 0);
 
 // proj_conv: attention output projection (w [H, 3072]) + post-attention conv with state update.
 // x bf16 [M, 3072]; conv_w fp32 [H, 4]; conv_state fp32 [3, H]; out fp32 [M, H]; conv_hist fp32 [M, H]

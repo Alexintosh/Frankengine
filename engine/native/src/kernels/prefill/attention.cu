@@ -616,7 +616,9 @@ __device__ __forceinline__ void attention_body(const AttnParams& p, Shared& s) {
 #pragma unroll
     for (int dt = 0; dt < D / 8; ++dt) {
       const int col = dt * 8 + (lane & 3) * 2;
-      const uint32_t gw = *reinterpret_cast<const uint32_t*>(prow + GateCol + h * D + col);
+      const auto* gate = prow + GateCol + h * D + col;
+      const uint32_t gw = KvHeads == 1 ? uint32_t(gate[0]) | (uint32_t(gate[1]) << 16)
+                                       : *reinterpret_cast<const uint32_t*>(gate);
       const float g0 = bf_lo(gw), g1 = bf_hi(gw);
       const float a0 = round_bf16(o[dt][2 * r] * kPUnscale / lr * factor);
       const float a1 = round_bf16(o[dt][2 * r + 1] * kPUnscale / lr * factor);
@@ -945,7 +947,9 @@ __global__ void __launch_bounds__(NT, 1) attn_fp8_kernel(const AttnParams p) {
 #pragma unroll
     for (int dt = 0; dt < D / 8; ++dt) {
       const int col = dt * 8 + t4 * 2;
-      const uint32_t gw = *reinterpret_cast<const uint32_t*>(prow + GateCol + h * D + col);
+      const auto* gate = prow + GateCol + h * D + col;
+      const uint32_t gw = KvHeads == 1 ? uint32_t(gate[0]) | (uint32_t(gate[1]) << 16)
+                                       : *reinterpret_cast<const uint32_t*>(gate);
       const float g0 = bf_lo(gw), g1 = bf_hi(gw);
       const float a0 = round_bf16(o[dt][2 * r] * kFp8PUnscale / lr * factor);
       const float a1 = round_bf16(o[dt][2 * r + 1] * kFp8PUnscale / lr * factor);
@@ -1373,7 +1377,9 @@ __device__ __forceinline__ void attention_fp8_64_body(const AttnParams& p, Share
 #pragma unroll
     for (int dt = 0; dt < D / 8; ++dt) {
       const int col = dt * 8 + t4 * 2;
-      const uint32_t gw = *reinterpret_cast<const uint32_t*>(prow + GateCol + h * D + col);
+      const auto* gate = prow + GateCol + h * D + col;
+      const uint32_t gw = KvHeads == 1 ? uint32_t(gate[0]) | (uint32_t(gate[1]) << 16)
+                                       : *reinterpret_cast<const uint32_t*>(gate);
       const float g0 = bf_lo(gw), g1 = bf_hi(gw);
       const float a0 = round_bf16(o[dt][2 * r] * kFp8PUnscale / lr * factor);
       const float a1 = round_bf16(o[dt][2 * r + 1] * kFp8PUnscale / lr * factor);
@@ -1592,7 +1598,9 @@ void attention(const AttnParams& p, cudaStream_t stream) {
     }
   };
   if (p.hkv == kKvHeads) dispatch.template operator()<kKvHeads>();
-  else if (p.hkv == kKvHeads / 2) dispatch.template operator()<kKvHeads / 2>();
+  else if (p.hkv == 4) dispatch.template operator()<4>();
+  else if (p.hkv == 2) dispatch.template operator()<2>();
+  else if (p.hkv == 1) dispatch.template operator()<1>();
   else throw std::invalid_argument("prefill attention: unsupported KV head count");
 }
 

@@ -14,6 +14,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <span>
@@ -23,6 +24,8 @@
 namespace ingine::model {
 
 struct BatchProfile;
+
+bool batch_drafter_sharded(const std::filesystem::path& model_dir, TpRuntime* tp, cudaStream_t stream);
 
 // The caches of `slots` request slots (one model.State each) for contexts of up to `ctx` tokens (prompt and
 // generated): sliding rings of min(ctx, WINDOW) rows (a ring below WINDOW never wraps), full-attention caches of ctx

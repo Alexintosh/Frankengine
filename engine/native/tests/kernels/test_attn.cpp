@@ -8,6 +8,7 @@
 #include "kernels/oracle.h"
 
 #include "kernels/attn/attn.h"
+#include "model/tp_layout.h"
 
 #include <cuda_runtime.h>
 
@@ -19,9 +20,8 @@ namespace attn = ingine::kernels::attn;
 
 namespace {
 
-constexpr int HQ = 24, HKV = 8, D = 128, DREL = 16, EXT = 1024, WIN = 1024, C = HKV * D;
-constexpr int OFF_GATE = 3072, OFF_REL = 6144, OFF_SINK = 6528, OFF_K = 6552, OFF_V = 7576, OFF_KDYN = 8600,
-              OFF_VDYN = 8632;
+constexpr int D = 128, DREL = 16, EXT = 1024, WIN = 1024;
+namespace model = ingine::model;
 constexpr int CAP = 10016;
 constexpr double QK_CLIP = 22.627416997969522, REL_CLIP = 8.0;
 cudaStream_t g_stream = nullptr;
@@ -43,7 +43,8 @@ struct Cache {
 
 float stored(float x, bool fp8) { return fp8 ? e4m3_to_float(float_to_e4m3(x)) : x; }
 
-Cache make_cache(Rng& rng, int rows, bool fp8) {
+Cache make_cache(Rng& rng, int rows, bool fp8, int HKV) {
+  const int C = HKV * D;
   Cache c;
   c.k.resize(size_t(rows) * C);
   c.v.resize(c.k.size());
@@ -100,10 +101,17 @@ struct Case {
   std::vector<int64_t> kpos;  // sliding: ring positions before the call
 };
 
-bool run(Rng& rng, const Case& cs, bool ragged = false) {
+bool run(Rng& rng, const Case& cs, bool ragged = false, int tp_size = 1, bool compact = false) {
   const int M = cs.M, p0 = cs.p0;
   const bool full = cs.full, fp8 = cs.fp8;
-  const int R = full ? 8664 : 8600, rows = full ? CAP : WIN;
+  const model::TpLayout tp(tp_size);
+  const int HKV = tp.hkv_local, HQ = tp.hq_local, C = tp.kv_dim_local;
+  const int R = compact ? tp.projection_rows(full) : tp.projection_stride(full);
+  const int rows = full ? (tp_size == 1 ? CAP : p0 + M + 17) : WIN;
+  auto offset = [&](int seg) { return compact ? tp.weight_offset(seg) : tp.activation_offset(seg); };
+  const int OFF_GATE = offset(model::SEG_GATE), OFF_REL = offset(model::SEG_REL), OFF_SINK = offset(model::SEG_SINK);
+  const int OFF_K = offset(model::SEG_K), OFF_V = offset(model::SEG_V);
+  const int OFF_KDYN = offset(model::SEG_K_DYN), OFF_VDYN = offset(model::SEG_V_DYN);
   // ---- inputs
   std::vector<float> proj(size_t(M) * R);
   for (int m = 0; m < M; ++m)
@@ -121,19 +129,24 @@ bool run(Rng& rng, const Case& cs, bool ragged = false) {
   const std::vector<float> rel_proj = randn_bf16(rng, DREL * EXT, 0.5);
   const std::vector<float> kconv = randn_bf16(rng, 4 * C, 0.3), vconv = randn_bf16(rng, 4 * C, 0.3);  // [C,4] | [4,C]
   const std::vector<float> ck0 = randn_bf16(rng, 3 * C, 1.0), cv0 = randn_bf16(rng, 3 * C, 1.0);
-  Cache cache = make_cache(rng, rows, fp8);
+  Cache cache = make_cache(rng, rows, fp8, HKV);
   DeviceArray<float> dproj(proj), dqs(q_scale), drs(r_scale), drp(rel_proj), dkc(kconv), dvc(vconv), dck(ck0),
       dcv(cv0);
   std::vector<int64_t> kpos = cs.kpos;
   if (full) kpos.assign(1, 0);
   DeviceArray<int64_t> dkpos(kpos), dpos(std::vector<int64_t>{p0});
-  DeviceArray<uint8_t> ws(ragged ? attn::workspace_bytes_batched(8, 1) : attn::workspace_bytes(8));
+  DeviceArray<uint8_t> ws(ragged || compact ? attn::workspace_bytes_batched(8, 1, HKV) : attn::workspace_bytes(8, HKV));
   DeviceArray<int> row_offsets(std::vector<int>{0, M});
   std::optional<DeviceArray<uint8_t>> guard_k, guard_v;
   constexpr int guard = 256;
   DeviceArray<__nv_bfloat16> out(size_t(M) * HQ * D);
   attn::DecodeArgs a;
-  a.proj = dproj.get();
+  std::optional<DeviceArray<__nv_bfloat16>> compact_proj;
+  if (compact) {
+    compact_proj.emplace(to_bf16(proj));
+    a.proj16 = compact_proj->get();
+  } else a.proj = dproj.get();
+  a.hkv = HKV;
   a.M = M;
   a.q_scale = dqs.get();
   a.r_scale = drs.get();
@@ -479,6 +492,16 @@ int main() {
     c.full = true, c.fp8 = true, c.M = M, c.p0 = 4637;
     c.name = "full fp8 p0=4637 M=" + std::to_string(M);
     ok &= run(rng, c);
+  }
+  for (int tp : {4, 8}) {
+    for (bool compact : {false, true}) {
+      const int p0 = compact && tp == 8 ? 16385 : 291;  // Exercise the long-context split reduction.
+      Case c{"TP=" + std::to_string(tp) + (compact ? " compact BF16" : " aligned FP32"), true, false, 3, p0, {}};
+      ok &= run(rng, c, false, tp, compact);
+      c.full = false;
+      c.kpos = ring("wrapped", c.p0);
+      ok &= run(rng, c, compact, tp, compact);
+    }
   }
   ok &= test_dynamic_batch_workspace(rng);
   INGINE_TEST_CUDA(cudaStreamDestroy(g_stream));

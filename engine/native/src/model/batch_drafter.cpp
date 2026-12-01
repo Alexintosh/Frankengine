@@ -1,5 +1,6 @@
 #include "model/batch_drafter.h"
-#include "model/tp_runtime.h"
+
+#include "model/batch.h"
 
 #include "core/device.h"
 #include "core/safetensors.h"
@@ -10,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -19,6 +21,21 @@ namespace ingine::model {
 namespace kd = kernels::draft;
 namespace kbd = kernels::bdraft;
 namespace kdense = kernels::dense;
+
+bool batch_drafter_sharded(const std::filesystem::path& model_dir, TpRuntime* tp, cudaStream_t stream) {
+  if (!tp) return false;
+  const char* flag = std::getenv("INGINE_SHARD_BATCH_DRAFTER");
+  const bool enabled = !flag || !*flag || std::atoi(flag) != 0;
+  bool sharded = false;
+  if (enabled) {
+    const SafetensorsFile checkpoint(model_dir / "mtp.safetensors");
+    const auto inter = checkpoint.at("layers.0.mlp.gate_proj.weight").shape.at(0);
+    sharded = inter > 0 && inter % (128 * tp->layout.tp_size) == 0;
+  }
+  if (!tp->agree(sharded, stream))
+    throw std::invalid_argument("TP ranks disagree on BatchDrafter sharding");
+  return sharded;
+}
 
 namespace {
 
@@ -243,7 +260,7 @@ DeviceBuffer BatchDrafter::load(const std::filesystem::path& model_dir) {
   inter_ = int(f.at("layers.0.mlp.gate_proj.weight").shape.at(0));
   const int tp_size = tp_ ? tp_->layout.tp_size : 1;
   const int tp_rank = tp_ ? tp_->layout.tp_rank : 0;
-  if (inter_ % tp_size != 0 || (inter_ / tp_size) % 128 != 0)
+  if (inter_ <= 0 || inter_ % (128 * tp_size) != 0)
     throw std::runtime_error("BatchDrafter: inter must be divisible by 128 * tp_size");
   inter_local_ = inter_ / tp_size;
   const std::int64_t I = inter_;

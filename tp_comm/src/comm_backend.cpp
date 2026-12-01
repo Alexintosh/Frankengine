@@ -1,3 +1,4 @@
+#include "intra_node_backend.h"
 #include "roce_uma_detail.h"
 
 #include <charconv>
@@ -83,6 +84,15 @@ std::string env_string(const char* name, std::string fallback) {
     const char* value = std::getenv(name);
     return value ? value : std::move(fallback);
 }
+bool supported_world_size(int ranks) {
+    return ranks == 1 || ranks == 2 || ranks == 4 || ranks == 8;
+}
+
+bool supported_backend(std::string_view backend) {
+    return backend == "auto" || backend == "single" || backend == "roce_uma" ||
+           backend == "nvls" || backend == "p2p" || backend == "loopback";
+}
+
 }  // namespace
 
 CommOptions comm_options_from_env() {
@@ -117,9 +127,10 @@ CommOptions comm_options_from_env() {
     else if (visibility == "host_bounce") options.visibility = VisibilityMode::host_bounce;
     else throw std::invalid_argument("unknown INKLING_COMM_VISIBILITY");
 
-    const auto backend = env_string("INKLING_COMM_BACKEND", options.world_size == 1 ? "single" : "roce_uma");
-    require((options.world_size == 1 && backend == "single") ||
-            (options.world_size == 2 && backend == "roce_uma"), "backend and world size do not match");
+    options.backend = env_string("INKLING_COMM_BACKEND", options.backend);
+    options.bootstrap_dir = env_string("INKLING_COMM_BOOTSTRAP_DIR", options.bootstrap_dir);
+    require(supported_world_size(options.world_size), "supported world sizes are 1, 2, 4 and 8");
+    require(supported_backend(options.backend), "unknown INKLING_COMM_BACKEND");
     return options;
 }
 
@@ -128,11 +139,39 @@ std::unique_ptr<CommBackend> CommBackend::init_from_env(const CommPlan& plan) {
 }
 
 std::unique_ptr<CommBackend> make_comm_backend(const CommPlan& plan, const CommOptions& options) {
-    require(options.world_size == 1 || options.world_size == 2, "supported world sizes are 1 and 2");
+    require(supported_world_size(options.world_size), "supported world sizes are 1, 2, 4 and 8");
+    require(supported_backend(options.backend), "unknown communication backend");
     require(options.rank >= 0 && options.rank < options.world_size, "invalid rank");
     require(options.cuda_device >= 0, "invalid CUDA device");
+    if (options.backend == "single")
+        require(options.world_size == 1, "single backend requires world size 1");
+    if (options.world_size == 1) {
+        INKLING_CUDA(cudaSetDevice(options.cuda_device));
+        return std::make_unique<SingleRankCommBackend>();
+    }
+
+    std::string_view backend = options.backend;
+#if defined(INKLING_COMM_HAS_IBVERBS)
+    if (backend == "auto" && options.world_size == 2) {
+        int devices = 0;
+        INKLING_CUDA(cudaGetDeviceCount(&devices));
+        if (devices < 2) backend = "roce_uma";
+    }
+#endif
+    if (backend == "roce_uma") {
+        require(options.world_size == 2, "roce_uma requires world size 2");
+#if defined(INKLING_COMM_HAS_IBVERBS)
+        INKLING_CUDA(cudaSetDevice(options.cuda_device));
+        return make_roce_backend(plan, options);
+#else
+        throw std::runtime_error("roce_uma is unavailable: inkling_comm was built without libibverbs");
+#endif
+    }
+
     INKLING_CUDA(cudaSetDevice(options.cuda_device));
-    if (options.world_size == 1) return std::make_unique<SingleRankCommBackend>();
-    return make_roce_backend(plan, options);
+    if (backend == "auto")
+        return make_intra_node_backend(plan, options, IntraNodeTransport::automatic, false);
+    if (backend == "nvls") return make_nvls_backend(plan, options);
+    return make_p2p_backend(plan, options, backend == "loopback");
 }
 }  // namespace inkling::comm

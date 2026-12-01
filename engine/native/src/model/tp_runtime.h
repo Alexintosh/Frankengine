@@ -55,7 +55,11 @@ class TpRuntime {
 
 void tp_store_candidate(const float* logits, const int32_t* index, int begin, int m, int stride,
                         kernels::head::Candidate* local, cudaStream_t stream);
-void tp_merge_candidates(const kernels::head::Candidate* ranks, int32_t* token, int m, cudaStream_t stream);
+void tp_merge_candidates(const kernels::head::Candidate* ranks, int32_t* token, int m,
+                         cudaStream_t stream, int tp_size = 2);
+// Each rank contributes one sorted top-16 list per row, in rank-major order.
+void tp_merge_top16(const kernels::head::Candidate* ranks, int rows, int tp_size, int32_t* ids,
+                    float* values, cudaStream_t stream);
 void tp_narrow_hidden(const float* in, __nv_bfloat16* out, std::size_t n, cudaStream_t stream);
 
 }  // namespace ingine::model

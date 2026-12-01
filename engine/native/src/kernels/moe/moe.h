@@ -30,9 +30,9 @@ void moe_down(const __nv_bfloat16* act, int M, const int* idx, const float* wts,
               const void* w2_scale, const float* w2_factor, Format fmt, const float* conv_w, float* conv_state,
               float* out, float* conv_hist, bool pdl, cudaStream_t stream);
 
-// Local W2 weighted sum before rank reduction (intermediate = 576 or 1152). Write FP32/BF16 [M, H] and/or diagnostic unrounded
-// per-expert dots [M, 8, H]. The local weighted sum uses FP32 expert dots. The wide in-block path sums in first-expert order.
-// An optional FP32 workspace [M, 8, H] enables the independent expert/tile kernel at K=576 and M>=2.
+// Local W2 weighted sum before rank reduction. intermediate is the physical local row width.
+// Write FP32/BF16 [M, H] and/or unrounded per-expert dots [M, 8, H]. The wide in-block path sums in first-expert order.
+// An optional FP32 workspace [M, 8, H] enables the independent expert/tile kernel on sharded widths for M>=2.
 void moe_down_partial(const __nv_bfloat16* act, int M, const int* idx, const float* wts, const void* w2,
                       const void* w2_scale, const float* w2_factor, Format fmt, int intermediate,
                       __nv_bfloat16* out_bf16, float* out_f32, float* expert_dots,

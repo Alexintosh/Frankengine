@@ -202,7 +202,7 @@ int main(int argc, char** argv) {
   ap.flag("--draft-nvfp4", "Use packed NVFP4 for the DSpark MLPs", &draft_nvfp4);
   ap.option("--spec-threshold", "", "verify the leading drafts whose draft probability exceeds this (0 = always all 7)",
             &spec_threshold);
-  ap.option("--spec-verify-width", "", "Force a width from the selected grid for DFlash2 or TP=2 teacher replay", &spec_verify_width);
+  ap.option("--spec-verify-width", "", "Force a width from the selected grid for DFlash2 or TP teacher replay", &spec_verify_width);
   ap.option("--spec-audit", "<path.jsonl>", "Append DFlash2 verification rounds to FILE", &audit_path);
   ap.option("--spec-audit-probe-m8", "<float>", "Independent probability of verifying all seven drafts", &probe_m8);
   ap.option("--top-p", "<float>", "Target nucleus probability (default 1)", &top_p);
@@ -244,9 +244,9 @@ int main(int argc, char** argv) {
     options.tp.profile = tp_profile;
     options.cold_prefill = cold_prefill;
     if (ap.given("--prefill-chunk")) options.prefill_chunk = prefill_chunk;
-    else if (options.tp.size == 2) options.prefill_chunk = 2048;
-    if (options.tp.size == 2 && temperature != 0)
-      throw std::invalid_argument("TP=2 benchmark requires --temperature 0");
+    else if (options.tp.size > 1) options.prefill_chunk = 2048;
+    if (options.tp.size > 1 && temperature != 0)
+      throw std::invalid_argument("Tensor-parallel benchmark requires --temperature 0");
     options.model_dir = model_dir;
     options.ablation = ablation;
     options.max_ctx = max_ctx;

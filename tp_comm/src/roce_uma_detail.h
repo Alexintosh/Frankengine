@@ -48,24 +48,32 @@ void valid_span(DeviceSpan<T> span) {
 }
 
 struct RowSizes {
-    std::array<std::size_t, 2> rank_bytes;
-    std::size_t stride;
-    std::size_t root_bytes;
+    std::array<std::size_t, kMaxRanks> rank_bytes{};
+    std::size_t stride = 0;
+    std::size_t root_bytes = 0;
 };
 
 inline RowSizes row_sizes(const GatherLayout& layout, int ranks) {
-    const auto columns = sum(layout.columns_per_rank[0], ranks == 2 ? layout.columns_per_rank[1] : 0);
-    const auto stride = layout.root_row_stride ? layout.root_row_stride : columns;
-    require(stride >= columns, "gather root stride is smaller than the row");
-    const auto elements = layout.rows && columns ? sum(product(layout.rows - 1, stride), columns) : 0;
-    return {{
-        product(product(layout.rows, layout.columns_per_rank[0]), sizeof(float)),
-        ranks == 2 ? product(product(layout.rows, layout.columns_per_rank[1]), sizeof(float)) : 0,
-    }, stride, product(elements, sizeof(float))};
+    require(ranks >= 1 && ranks <= kMaxRanks, "invalid gather world size");
+    RowSizes sizes;
+    std::size_t columns = 0;
+    for (int rank = 0; rank < ranks; ++rank) {
+        const auto width = layout.columns_per_rank[rank];
+        columns = sum(columns, width);
+        sizes.rank_bytes[rank] = product(product(layout.rows, width), sizeof(float));
+    }
+    sizes.stride = layout.root_row_stride ? layout.root_row_stride : columns;
+    require(sizes.stride >= columns, "gather root stride is smaller than the row");
+    if (layout.rows && columns) {
+        const auto elements = sum(product(layout.rows - 1, sizes.stride), columns);
+        sizes.root_bytes = product(elements, sizeof(float));
+    }
+    return sizes;
 }
 
 inline void validate_gather(DeviceSpan<const float> local, MutableDeviceBytes dst,
                             const RowSizes& sizes, int rank, int root, int ranks) {
+    require(ranks >= 1 && ranks <= kMaxRanks && rank >= 0 && rank < ranks, "invalid gather rank");
     require(root >= 0 && root < ranks, "invalid collective root");
     valid_span(local);
     require(product(local.size, sizeof(float)) == sizes.rank_bytes[rank], "gather input size mismatch");

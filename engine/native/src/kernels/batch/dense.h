@@ -142,18 +142,21 @@ class TunedGemm {
     int cand;
     cudaEvent_t start, stop;
   };
-  // (M, N, K, lda, ldb, ldc, fp32 C, count, stride a, stride b, stride c)
-  using Key = std::tuple<int, int, int, int, int, int, bool, int, std::int64_t, std::int64_t, std::int64_t>;
+  // (M, N, K, lda, ldb, ldc, fp32 C, count, stride a, stride b, stride c, align c)
+  using Key =
+      std::tuple<int, int, int, int, int, int, bool, int, std::int64_t, std::int64_t, std::int64_t, std::uint32_t>;
   Plan& plan(const Key& key);
-  Group& group(const Key& key, const Plan& p);
+  Group* group(const Key& key, const Plan& p, bool allow_empty);
   int configurable(bool c_fp32);
 
   cublasLtHandle_t handle_ = nullptr;
   void* workspace_ = nullptr;
+  void* stage_ = nullptr;
+  std::size_t stage_bytes_ = 0;
   int sms_ = 0;
   int configurable_[2] = {-2, -2};  // the configurable algorithm id per C type (-2: not looked up, -1: none)
   std::map<Key, Plan*> plans_;
-  std::map<Key, Group*> groups_;  // keyed with bucket(M), ldc and the strides of A and C zeroed
+  std::map<Key, Group*> groups_;  // keyed with bucket(M), ldc and the strides of A and C zeroed (align_c kept)
   void collect_timings();
   bool deferred_timings_ = false;
   std::vector<Group*> used_;  // since the last collect()

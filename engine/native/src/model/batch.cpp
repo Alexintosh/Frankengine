@@ -155,9 +155,7 @@ BatchDecoder::BatchDecoder(const Weights& w, const Ablation& abl, BatchState& st
   const char* fp8_env = std::getenv("INGINE_BATCH_FP8_DENSE");
   const char* pico12_env = std::getenv("INGINE_BATCH_PICO12_GEMM");
   const char* gate_env = std::getenv("INGINE_BATCH_GATE_FUSE");
-  // The wide FP8 kernel vector-loads adjacent weight scales. Supported TP=1 and TP=2 segment offsets are even.
-  batch_fp8_dense_ = w.dense_fp8 && layout_.weight_offset(SEG_K) % 2 == 0 &&
-                     (!fp8_env || !*fp8_env || std::strtol(fp8_env, nullptr, 10) != 0);
+  batch_fp8_dense_ = w.dense_fp8 && (!fp8_env || !*fp8_env || std::strtol(fp8_env, nullptr, 10) != 0);
   batch_pico12_gemm_ = w.dense_pico12 && (!pico12_env || !*pico12_env || std::strtol(pico12_env, nullptr, 10) != 0);
   batch_gate_fuse_ = (w.dense_fp8 || w.dense_pico12) && (!gate_env || !*gate_env || std::strtol(gate_env, nullptr, 10) != 0);
   const std::size_t S = std::size_t(max_seqs), N = S * std::size_t(max_m);  // sequences, rows
@@ -243,19 +241,20 @@ BatchDecoder::BatchDecoder(const Weights& w, const Ablation& abl, BatchState& st
     cursors_ = i32(EXPERTS);
     if (batch_fused_combine_) down_acc_ = f32(N * H);
   }
+  const int max_expert_width = std::max(layout_.expert_slice(true).packed, layout_.expert_slice(false).packed);
   if (batch_native_moe_ || batch_tc_moe_) {
-    a_codes_ = static_cast<std::uint8_t*>(alloc(std::max(N * H, N * TOP_K * layout_.I_local)));
-    a_scales_ = static_cast<std::uint8_t*>(alloc(std::max(N * (H / 16), N * TOP_K * ((layout_.I_local / 16 + 3) / 4 * 4))));
+    a_codes_ = static_cast<std::uint8_t*>(alloc(std::max(N * H, N * TOP_K * max_expert_width)));
+    a_scales_ = static_cast<std::uint8_t*>(alloc(std::max(N * (H / 16), N * TOP_K * ((max_expert_width / 16 + 3) / 4 * 4))));
     a_factors_ = f32(N * TOP_K);
   }
   const int tile_capacity = std::max(kb::moe_tiles_capacity(int(N)), pk::moe_tiles_capacity(int(N)));
   tiles_ = static_cast<int4*>(alloc(std::size_t(tile_capacity) * sizeof(int4)));
-  act_ = bf16(N * TOP_K * layout_.I_local), down_ = bf16(N * TOP_K * H), moe_sum_ = bf16(N * H);
+  act_ = bf16(N * TOP_K * max_expert_width), down_ = bf16(N * TOP_K * H), moe_sum_ = bf16(N * H);
   if (tp_) {
     partial_ = f32(N * H);
     down_partial_ = f32(N * TOP_K * H);
     local_cand_ = static_cast<kernels::head::Candidate*>(alloc(N * sizeof(kernels::head::Candidate)));
-    gathered_cand_ = static_cast<kernels::head::Candidate*>(alloc(2 * N * sizeof(kernels::head::Candidate)));
+    gathered_cand_ = static_cast<kernels::head::Candidate*>(alloc(layout_.tp_size * N * sizeof(kernels::head::Candidate)));
   }
   // BF16, PICO12 and NVFP4 heads fuse sampling. FP8 rows materialize logits first.
   use_nvfp4_head_ = !unembed_override_ && w.unembed_nvfp4.codes != nullptr;
@@ -292,7 +291,7 @@ BatchDecoder::BatchDecoder(const Weights& w, const Ablation& abl, BatchState& st
                     f32(partials_count * 2)};
     if (tp_) {
       local_reject_ = static_cast<kb::RejectShardPartial*>(alloc(N * sizeof(kb::RejectShardPartial)));
-      gathered_reject_ = static_cast<kb::RejectShardPartial*>(alloc(2 * N * sizeof(kb::RejectShardPartial)));
+      gathered_reject_ = static_cast<kb::RejectShardPartial*>(alloc(layout_.tp_size * N * sizeof(kb::RejectShardPartial)));
     }
   }
   if (const char* ge = std::getenv("INGINE_BATCH_GRAPH"); ge && *ge && std::atoi(ge) == 0) graph_enabled_ = false;
@@ -315,7 +314,8 @@ BatchDecoder::BatchDecoder(const Weights& w, const Ablation& abl, BatchState& st
   pin_seed_ = MappedHostBuffer(sizeof(std::uint64_t));
   pin_sampled_ = MappedHostBuffer(N * sizeof(std::int32_t));
   // Recover BF16 weights per visit when using the unpacking/dequantization path.
-  wscratch_ = ((w.dense_pico12 && !batch_pico12_gemm_) || (w.dense_fp8 && !batch_fp8_dense_))
+  const bool unpack_pico12 = w.dense_pico12 && (!batch_pico12_gemm_ || layout_.projection_rows(true) % 2 != 0);
+  wscratch_ = unpack_pico12 || (w.dense_fp8 && !batch_fp8_dense_)
                   ? bf16(std::size_t(layout_.projection_rows(true)) * H)
                   : nullptr;
   if (max_m > 1) {
@@ -747,14 +747,20 @@ void BatchDecoder::run_body(int n, int T, int M, bool verify, std::uint64_t seed
                         reject, local_reject_);
       }
       tp_->exchange_draft_head(local_reject_, std::size_t(head_rows) * sizeof(kb::RejectShardPartial), gathered_reject_, s);
-      const int v_split = layout_.tp_rank == 0 ? layout_.v_end : layout_.v_begin;
-      kb::head_reject_merge_tp2(gathered_reject_, v_split, temps_, seed, d_seed_, *reject, head_rows, sampled_, s);
+      kb::TpVocabBounds bounds{};
+      for (int rank = 0; rank < layout_.tp_size; ++rank) {
+        const TpLayout rank_layout(layout_.tp_size, rank);
+        bounds.begin[rank] = rank_layout.v_begin;
+        bounds.end[rank] = rank_layout.v_end;
+      }
+      kb::head_reject_merge_tpN(gathered_reject_, bounds, layout_.tp_size, temps_, seed, d_seed_,
+                                *reject, head_rows, sampled_, s);
     } else if (use_nvfp4_head_) {
       if (tp_) {
         kb::head_sample_nvfp4(xf, H, w.unembed_nvfp4, head_rows, temps_, seed, nullptr, 0,
                               head_partials_, nullptr, s, local_cand_, d_seed_, nullptr, nullptr, rng_rows, T);
         tp_->exchange_draft_head(local_cand_, std::size_t(head_rows) * sizeof(kernels::head::Candidate), gathered_cand_, s);
-        tp_merge_candidates(gathered_cand_, sampled_, head_rows, s);
+        tp_merge_candidates(gathered_cand_, sampled_, head_rows, s, layout_.tp_size);
       } else {
         kb::head_sample_nvfp4(xf, H, w.unembed_nvfp4, head_rows, temps_, seed, keep_logits_ ? logits_ : nullptr,
                               LD_V, head_partials_, sampled_, s, nullptr, d_seed_, reject, nullptr, rng_rows, T);
@@ -769,7 +775,7 @@ void BatchDecoder::run_body(int n, int T, int M, bool verify, std::uint64_t seed
       kb::head_sample(xf, H, head_w.w.data, H, head_rows, n_local, H, temps_, seed, nullptr, 0,
                       head_partials_, nullptr, s, layout_.v_begin, local_cand_, d_seed_, head_w.matrix().pico12, nullptr, nullptr, rng_rows, T);
       tp_->exchange_draft_head(local_cand_, std::size_t(head_rows) * sizeof(kernels::head::Candidate), gathered_cand_, s);
-      tp_merge_candidates(gathered_cand_, sampled_, head_rows, s);
+      tp_merge_candidates(gathered_cand_, sampled_, head_rows, s, layout_.tp_size);
     } else {
       kb::head_sample(xf, H, head_w.w.data, H, head_rows, UNPADDED_VOCAB, H, temps_, seed, keep_logits_ ? logits_ : nullptr,
                       LD_V, head_partials_, sampled_, s, 0, nullptr, d_seed_, head_w.matrix().pico12, reject, nullptr, rng_rows, T);
@@ -878,7 +884,7 @@ void BatchDecoder::run_body(int n, int T, int M, bool verify, std::uint64_t seed
         for (int seg = SEG_K; seg < num_segs(layer.full); ++seg)
           project(SEG_INPUT[seg], layout_.weight_offset(seg), layout_.segment_rows(seg));
       }
-    } else if (batch_pico12_gemm_ && layer.wproj.is_pico12) {
+    } else if (batch_pico12_gemm_ && layer.wproj.is_pico12 && R % 2 == 0) {
       const auto& layout = *layer.wproj.matrix().pico12;
       auto project = [&](int input, int offset, int rows) {
         kb::pico12_gemm(xin_ + input * slab, H, layer.wproj.w.data, layout, offset, proj16_ + offset, R, false,
@@ -1019,8 +1025,10 @@ void BatchDecoder::run_body(int n, int T, int M, bool verify, std::uint64_t seed
     const pk::MoeWork work{counts_, tiles_n_, tiles_, pair_token_, pair_dst_, a_codes_, a_scales_,
                            a_factors_, cursors_, tile, prefill_tc};
     const Experts& ex = layer.experts;
-    const pk::MoeExperts me{ex.fmt == ExpertFormat::NVFP4 ? 0 : 1, ex.w13.data, ex.w13_scale.data,
-                            f32p(ex.w13_factor), ex.w2.data, ex.w2_scale.data, f32p(ex.w2_factor), layout_.I_local};
+    const bool nvfp4 = ex.fmt == ExpertFormat::NVFP4;
+    const int I_layer = layout_.expert_slice(nvfp4).packed;
+    const pk::MoeExperts me{nvfp4 ? 0 : 1, ex.w13.data, ex.w13_scale.data,
+                            f32p(ex.w13_factor), ex.w2.data, ex.w2_scale.data, f32p(ex.w2_factor), I_layer};
     const __nv_bfloat16* down_input = act_;
     if (prefill_tc) {
       CUDA_CHECK(cudaMemsetAsync(counts_, 0, EXPERTS * sizeof(int), s));

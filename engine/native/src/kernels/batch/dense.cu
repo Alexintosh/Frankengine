@@ -1491,7 +1491,8 @@ void head_sample_nvfp4(const __nv_bfloat16* A, int lda, kernels::head::Nvfp4Matr
                        RejectShardPartial* reject_shard_out, const int* rng_rows, int original_rows) {
   if (reject && rng_rows)
     throw std::invalid_argument("batch head_sample_nvfp4: reject with rng_rows is unsupported");
-  if (M <= 0 || !A || !w.codes || !w.scales || w.rows <= 0 || lda % 8)
+  if (M <= 0 || !A || !w.codes || !w.scales || w.rows <= 0 || lda % 8 ||
+      (logits && (w.rows % 2 || ldc % 2 || reinterpret_cast<std::uintptr_t>(logits) % 8)))
     throw std::invalid_argument("batch head_sample_nvfp4: unsupported shape");
   const int dispatch_rows = std::max(original_rows, M);
   const int tile = dispatch_rows <= NVFP4_SMALL_M ? NVFP4_SMALL_TILE : NVFP4_TILED_TN;

@@ -9,13 +9,12 @@
 #include "kernels/prefill/prefill.h"
 
 #include <algorithm>
-
 #include <charconv>
-#include <cstdlib>
 #include <cstdio>
-#include <vector>
+#include <cstdlib>
 #include <stdexcept>
 #include <string_view>
+#include <vector>
 
 #ifdef INGINE_HAS_TP_COMM
 #include <inkling_comm/comm_backend.h>
@@ -24,15 +23,25 @@
 namespace ingine::model {
 namespace {
 
-int env_int(const char* name, int fallback) {
+std::optional<int> env_opt_int(const char* name) {
   const char* value = std::getenv(name);
-  if (!value) return fallback;
+  if (!value || !*value) return std::nullopt;
   const std::string_view input(value);
   int result;
   const auto [end, error] = std::from_chars(input.data(), input.data() + input.size(), result);
   if (error != std::errc{} || end != input.data() + input.size())
     throw std::invalid_argument(std::string("invalid integer in ") + name);
   return result;
+}
+
+int env_int_pair(const char* primary, const char* secondary, int fallback) {
+  const auto a = env_opt_int(primary);
+  const auto b = env_opt_int(secondary);
+  if (a && b && *a != *b)
+    throw std::invalid_argument(std::string("conflicting ") + primary + " and " + secondary);
+  if (a) return *a;
+  if (b) return *b;
+  return fallback;
 }
 
 bool is_gb10() {
@@ -57,7 +66,6 @@ constexpr unsigned stage_event(VerifyStage stage, int occurrence, bool end) {
   return kStepEnd + 1 + (static_cast<unsigned>(stage) * kStageSlots + occurrence) * 2 + end;
 }
 constexpr unsigned kEventCount = kStepEnd + 1 + kStageCount * kStageSlots * 2;
-constexpr std::size_t kVocabularyShard = UNPADDED_VOCAB / 2;
 
 int head_width(const RuntimeOptions& options) {
   return std::max(options.max_batch, options.spec ? verify_width_grid(options.spec_widths).back() : 1);
@@ -99,12 +107,20 @@ comm::CommPlan make_plan(const RuntimeOptions& options) {
       (std::uint64_t(options.max_ctx) << 17) | (std::uint64_t(options.prefill_chunk & 0xfff) << 5) |
       (std::uint64_t(options.prefill_chunk >> 12) << 40) |
       (options.spec << 4) | (options.head_nvfp4 << 3) | (options.dense_fp8 << 2) | (options.kv_fp8 << 1) | options.tp.full_logits;
-  const int gather_width = options.spec && options.spec_widths == SpecWidths::Wide16
-      ? head_width(options) : options.max_batch;
-  const auto gather_bytes = kVocabularyShard * sizeof(float) * gather_width;
+  const int gather_width = options.tp.serve || options.tp.full_logits ? head_width(options) : options.max_batch;
+  int max_vocab_shard = 0;
+  for (int rank = 0; rank < options.tp.size; ++rank) {
+    const TpLayout layout(options.tp.size, rank);
+    max_vocab_shard = std::max(max_vocab_shard, layout.v_end - layout.v_begin);
+  }
+  const auto gather_bytes = std::size_t(max_vocab_shard) * sizeof(float) * gather_width;
+  const auto dflash2_bytes = std::size_t(16) * HIDDEN * sizeof(float);
+  const auto batch_hidden_bytes =
+      std::size_t(options.max_batch) * std::size_t(options.batch_spec + 1) * HIDDEN * (bf16 ? 2 : 4);
+  const auto max_payload = std::max({bytes, gather_bytes, dflash2_bytes, batch_hidden_bytes});
   const bool dflash2_active = options.draft_type != "dspark";
   const bool shard_dflash2 = dflash2_active && dflash2_shard_backbone();
-  return {std::max(bytes, gather_bytes), tp_layout_hash(options), checkpoint_fingerprint(options),
+  return {max_payload, tp_layout_hash(options), checkpoint_fingerprint(options),
           schedule | (std::uint64_t(dflash2_active &&
                     options.head_nvfp4 && !dflash2_full_head()) << 49) | (std::uint64_t(options.tp.serve) << 48) |
                     (std::uint64_t(options.spec_widths) << 46) | (std::uint64_t(shard_dflash2) << 45) |
@@ -125,19 +141,21 @@ comm::CommOptions transport_options(const RuntimeOptions& options) {
 
 std::uint64_t tp_layout_hash(const RuntimeOptions& options) {
   const std::uint64_t wire_hash = options.tp.wire == TpWire::Bf16 ? 0x200b : options.tp.wire == TpWire::Bf16Moe ? 0x200c : 0x200f;
-  return wire_hash | (std::uint64_t(options.kv_q4) << 15) |
+  return wire_hash | (std::uint64_t(options.tp.size) << 4) |
+         (std::uint64_t(options.kv_q4) << 15) |
          (std::uint64_t(options.max_batch - 1) << 16) |
          (std::uint64_t(options.dense_pico12) << 32) |
          (std::uint64_t(options.kv_12) << 33) |
          (std::uint64_t(options.kv_ring_fp8) << 34) |
          (std::uint64_t(options.prompt_lookup) << 35) |
-         (options.prompt_lookup ? std::uint64_t(options.prompt_lookup_min_match) << 36 : 0);
+         (options.prompt_lookup ? std::uint64_t(options.prompt_lookup_min_match) << 36 : 0) |
+         (std::uint64_t(options.batch_spec & 0xff) << 48);
 }
 
 TpOptions tp_options(std::optional<int> size, std::optional<int> rank, std::string wire) {
   TpOptions options;
-  options.size = size ? *size : env_int("INKLING_TP_SIZE", 1);
-  options.rank = rank ? *rank : env_int("INKLING_TP_RANK", 0);
+  options.size = size ? *size : env_int_pair("INKLING_TP_SIZE", "INKLING_COMM_WORLD_SIZE", 1);
+  options.rank = rank ? *rank : env_int_pair("INKLING_TP_RANK", "INKLING_COMM_RANK", 0);
   if (wire.empty()) {
     const char* env = std::getenv("INKLING_TP_WIRE");
     wire = env ? env : "fp32";
@@ -146,21 +164,22 @@ TpOptions tp_options(std::optional<int> size, std::optional<int> rank, std::stri
   else if (wire == "bf16") options.wire = TpWire::Bf16;
   else if (wire == "bf16-moe") options.wire = TpWire::Bf16Moe;
   else throw std::invalid_argument("TP wire must be bf16, fp32 or bf16-moe");
-  if ((options.size != 1 && options.size != 2) || options.rank < 0 || options.rank >= options.size)
-    throw std::invalid_argument("TP requires size 1 or 2 and rank in [0, size)");
+  (void)TpLayout(options.size, options.rank);
   return options;
 }
 
 struct TpRuntime::Impl {
 #ifdef INGINE_HAS_TP_COMM
-  Impl(const RuntimeOptions& options)
+  Impl(const RuntimeOptions& options, const TpLayout& layout)
       : backend(comm::make_comm_backend(make_plan(options), transport_options(options))),
-        logits(!options.head_nvfp4 || options.tp.full_logits || options.tp.serve ? kVocabularyShard * head_width(options) * sizeof(float) : 0),
+        logits(!options.head_nvfp4 || options.tp.full_logits || options.tp.serve
+                   ? std::size_t(layout.v_end - layout.v_begin) * head_width(options) * sizeof(float) : 0),
         local(head_width(options) * sizeof(head::Candidate)),
-        candidates(2 * local.bytes),
+        candidates(layout.tp_size * local.bytes),
         index(head_width(options) * sizeof(int32_t)),
         head_scratch(options.head_nvfp4 && !options.tp.full_logits
-                         ? head::nvfp4_candidate_workspace(head_width(options), int(kVocabularyShard)) : 0) {
+                         ? head::nvfp4_candidate_workspace(head_width(options), layout.v_end - layout.v_begin) : 0),
+        request_hashes(layout.tp_size * sizeof(std::uint64_t)) {
     CUDA_CHECK(cudaEventCreateWithFlags(&done, cudaEventDisableTiming));
     if (options.tp.profile) {
       events.resize(kEventCount);
@@ -176,7 +195,7 @@ struct TpRuntime::Impl {
 
   std::unique_ptr<comm::CommBackend> backend;
   DeviceBuffer logits, local, candidates, index, head_scratch;
-  PinnedHostBuffer request_hashes{2 * sizeof(std::uint64_t)};
+  PinnedHostBuffer request_hashes;
   cudaEvent_t done = nullptr;
   std::vector<cudaEvent_t> events;
 #endif
@@ -187,9 +206,9 @@ TpRuntime::TpRuntime(const RuntimeOptions& options)
       full_logits(options.tp.full_logits), profile(options.tp.profile),
       gb10_spec(options.spec && is_gb10()), serving(options.tp.serve) {
 #ifdef INGINE_HAS_TP_COMM
-  impl_ = std::make_unique<Impl>(options);
+  impl_ = std::make_unique<Impl>(options, layout);
 #else
-  throw std::runtime_error("TP=2 requires a build linked to inkling_comm::inkling_comm");
+  throw std::runtime_error("Tensor parallelism requires a build linked to inkling_comm::inkling_comm");
 #endif
 }
 
@@ -214,6 +233,7 @@ void TpRuntime::head(const Weights& w, const __nv_bfloat16* x, float* logits, in
   const bool timed = profile && schedule == TpSchedule::Decode;
   auto* local = static_cast<Candidate*>(impl_->local.p);
   auto* shard = static_cast<float*>(impl_->logits.p);
+  const int local_vocab = layout.v_end - layout.v_begin;
   if (timed) mark_stage(VerifyStage::Head, 0, false, stream);
   if (w.unembed_nvfp4.codes) {
     head::head_nvfp4(x, m, w.unembed_nvfp4, full_logits ? shard : nullptr,
@@ -224,12 +244,12 @@ void TpRuntime::head(const Weights& w, const __nv_bfloat16* x, float* logits, in
       kernels::dense::head(x, m, w.unembed.matrix(), shard, false, stream);
     } else {
       kernels::prefill::head_logits(x, w.unembed.w.data, ptr<float>(w.unembed.scale),
-                                    kVocabularyShard, shard, stream, w.unembed.matrix().pico12);
+                                    local_vocab, shard, stream, w.unembed.matrix().pico12);
     }
     if (!full_logits) {
       auto* index = static_cast<int32_t*>(impl_->index.p);
-      head::argmax(shard, m, kVocabularyShard, kVocabularyShard, index, stream);
-      tp_store_candidate(shard, index, layout.v_begin, m, kVocabularyShard, local, stream);
+      head::argmax(shard, m, local_vocab, local_vocab, index, stream);
+      tp_store_candidate(shard, index, layout.v_begin, m, local_vocab, local, stream);
     }
   }
   if (timed) {
@@ -237,29 +257,41 @@ void TpRuntime::head(const Weights& w, const __nv_bfloat16* x, float* logits, in
     mark(kHeadBefore, stream);
   }
   const comm::CollectiveSite site{static_cast<unsigned>(schedule), kReductions};
-  if (full_logits && serving) {
-    // The local shard is already on the sampling GPU. Populate its half of each row
-    // with a pitched device copy and gather only the remote shard into the other half.
-    constexpr std::size_t shard_bytes = kVocabularyShard * sizeof(float);
-    constexpr std::size_t row_bytes = UNPADDED_VOCAB * sizeof(float);
+  if (full_logits) {
+    comm::GatherLayout gl{};
+    gl.rows = m;
+    for (int rank = 0; rank < layout.tp_size; ++rank) {
+      const TpLayout rank_layout(layout.tp_size, rank);
+      gl.columns_per_rank[rank] = rank_layout.v_end - rank_layout.v_begin;
+    }
     const bool root = layout.tp_rank == 0;
-    if (root)
-      CUDA_CHECK(cudaMemcpy2DAsync(logits, row_bytes, shard, shard_bytes, shard_bytes,
-                                   m, cudaMemcpyDeviceToDevice, stream));
-    impl_->backend->gather_rows_to_root({root ? nullptr : shard, root ? 0 : m * kVocabularyShard},
-        {root ? reinterpret_cast<std::byte*>(logits + kVocabularyShard) : nullptr,
-         root ? m * row_bytes - shard_bytes : 0},
-        {static_cast<std::size_t>(m), {0, kVocabularyShard}, UNPADDED_VOCAB}, 0, site, stream);
-  } else if (full_logits) {
-    impl_->backend->gather_rows_to_root({shard, m * kVocabularyShard},
-        {reinterpret_cast<std::byte*>(logits), logits ? m * UNPADDED_VOCAB * sizeof(float) : 0},
-        {static_cast<std::size_t>(m), {kVocabularyShard, kVocabularyShard}, 0}, 0, site, stream);
+    constexpr std::size_t row_bytes = UNPADDED_VOCAB * sizeof(float);
+    auto* root_dst = root ? logits : nullptr;
+    auto root_bytes = root ? gl.rows * row_bytes : 0;
+    if (serving) {
+      // The sampling GPU already owns the first columns. Copy them locally, then gather the rest.
+      const std::size_t col0 = gl.columns_per_rank[0];
+      const std::size_t col0_bytes = col0 * sizeof(float);
+      if (root) {
+        CUDA_CHECK(cudaMemcpy2DAsync(root_dst, row_bytes, shard, col0_bytes, col0_bytes,
+                                     m, cudaMemcpyDeviceToDevice, stream));
+        root_dst += col0;
+        root_bytes -= col0_bytes;
+      }
+      gl.columns_per_rank[0] = 0;
+      gl.root_row_stride = UNPADDED_VOCAB;
+    }
+    const std::size_t send_elements = gl.rows * gl.columns_per_rank[layout.tp_rank];
+    impl_->backend->gather_rows_to_root({send_elements ? shard : nullptr, send_elements},
+        {reinterpret_cast<std::byte*>(root_dst), root_bytes}, gl, 0, site, stream);
   } else {
-    impl_->backend->allgather_small({static_cast<const std::byte*>(impl_->local.p), m * sizeof(Candidate)},
-        {static_cast<std::byte*>(impl_->candidates.p), 2 * m * sizeof(Candidate)}, site, stream);
+    const std::size_t bytes = std::size_t(m) * sizeof(Candidate);
+    impl_->backend->allgather_small({static_cast<const std::byte*>(impl_->local.p), bytes},
+        {static_cast<std::byte*>(impl_->candidates.p), layout.tp_size * bytes}, site, stream);
   }
   if (timed) mark(kHeadAfter, stream);
-  if (!full_logits) tp_merge_candidates(static_cast<const Candidate*>(impl_->candidates.p), token, m, stream);
+  if (!full_logits)
+    tp_merge_candidates(static_cast<const Candidate*>(impl_->candidates.p), token, m, stream, layout.tp_size);
   if (timed) mark(kStepEnd, stream);
 #endif
 }
@@ -296,7 +328,7 @@ void TpRuntime::exchange_draft_head(void* device, std::size_t bytes, void* gathe
   const comm::CollectiveSite site{static_cast<unsigned>(TpSchedule::DraftHead), gathered ? 1u : 0u};
   auto* data = static_cast<std::byte*>(device);
   if (gathered)
-    impl_->backend->allgather_small({data, bytes}, {static_cast<std::byte*>(gathered), 2 * bytes}, site, stream);
+    impl_->backend->allgather_small({data, bytes}, {static_cast<std::byte*>(gathered), layout.tp_size * bytes}, site, stream);
   else
     impl_->backend->broadcast_tokens({data, bytes}, 0, site, stream);
 #endif
@@ -305,14 +337,15 @@ void TpRuntime::exchange_draft_head(void* device, std::size_t bytes, void* gathe
 bool TpRuntime::agree(std::uint64_t fingerprint, cudaStream_t stream) {
 #ifdef INGINE_HAS_TP_COMM
   auto* hashes = static_cast<std::uint64_t*>(impl_->request_hashes.data());
+  const std::size_t bytes = layout.tp_size * sizeof(fingerprint);
   hashes[0] = fingerprint;
   CUDA_CHECK(cudaMemcpyAsync(impl_->local.p, hashes, sizeof(fingerprint), cudaMemcpyHostToDevice, stream));
   impl_->backend->allgather_small({static_cast<const std::byte*>(impl_->local.p), sizeof(fingerprint)},
-      {static_cast<std::byte*>(impl_->candidates.p), 2 * sizeof(fingerprint)},
+      {static_cast<std::byte*>(impl_->candidates.p), bytes},
       {static_cast<unsigned>(TpSchedule::Request), 0}, stream);
-  CUDA_CHECK(cudaMemcpyAsync(hashes, impl_->candidates.p, 2 * sizeof(fingerprint), cudaMemcpyDeviceToHost, stream));
+  CUDA_CHECK(cudaMemcpyAsync(hashes, impl_->candidates.p, bytes, cudaMemcpyDeviceToHost, stream));
   wait(stream);
-  return hashes[0] == hashes[1];
+  return std::all_of(hashes + 1, hashes + layout.tp_size, [&](auto hash) { return hash == hashes[0]; });
 #else
   return true;
 #endif
