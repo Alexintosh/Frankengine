@@ -881,6 +881,39 @@ void test_batch_stream_disconnect() {
   CHECK(generator.peak.load() == 8 && generator.released.load() == 8);
 }
 
+void test_timings_and_single_token_thinking_prefill() {
+  // Single-token probe with thinking enabled: the first generated token is <|message_model|> (framing),
+  // so no visible delta is emitted, yet timings.prompt_n/prompt_ms must be reported on the final chunk.
+  auto s = serve(THINK_TEXT);
+  Chat sr = chat(s->port(), {{"stream", true},
+                             {"max_tokens", 1},
+                             {"chat_template_kwargs", {{"enable_thinking", true}}},
+                             {"stream_options", {{"include_usage", true}}}});
+  CHECK(sr.status == 200);
+  Stream st = check_chunks(sr.body, true);
+  CHECK(st.finish == "length" && st.content.empty() && st.reasoning.empty());
+  CHECK(st.usage["completion_tokens"] == 1);
+  const Json& last = sr.body[sr.body.size() - 2];
+  CHECK(last.contains("timings") && last["timings"].is_object());
+  const Json& t = last["timings"];
+  CHECK(t["prompt_n"] == st.usage["prompt_tokens"]);
+  CHECK(t["cache_n"] == 0 && t["predicted_n"] == 1);
+  CHECK(t["prompt_ms"].get<double>() > 0.0 && t["prompt_per_second"].get<double>() > 0.0);
+
+  // Streaming without include_usage still reports timings on the finish_reason chunk.
+  Chat sr_no_usage = chat(s->port(), {{"stream", true}, {"max_tokens", 1}});
+  CHECK(sr_no_usage.status == 200);
+  CHECK(check_chunks(sr_no_usage.body, false).finish == "length");
+  const Json& fin = sr_no_usage.body[sr_no_usage.body.size() - 2];
+  CHECK(fin.contains("timings") && fin["timings"]["prompt_ms"].get<double>() > 0.0);
+
+  // Non-streaming also reports timings.
+  Chat ns = chat(s->port(), {{"max_tokens", 1}});
+  CHECK(ns.status == 200);
+  check_completion(ns.body);
+  CHECK(ns.body.contains("timings") && ns.body["timings"]["prompt_ms"].get<double>() > 0.0);
+}
+
 int main() {
   const char* env = std::getenv("INGINE_MODEL_DIR");
   const std::filesystem::path model_dir = env && *env ? env : INGINE_MODEL_DIR;
@@ -914,6 +947,7 @@ int main() {
       {"invalid_json", test_invalid_json},
       {"echo", test_echo},
       {"images", test_images},
+      {"timings_and_single_token_thinking_prefill", test_timings_and_single_token_thinking_prefill},
   };
   int failed = 0;
   for (const auto& [name, fn] : tests) {

@@ -90,6 +90,7 @@ class BatchDFlash2 {
 
   void reset_slot(int slot);
   void clone_slot(int src_slot, int dst_slot, int len);
+  void import_solo_checkpoint(int slot, const void* solo_ckpt, std::size_t solo_ckpt_bytes, int len);
 
   // Target taps [sum count, 4, H] become draft context for each sequence i in 0..n-1.
   // Optional pinned_metadata holds 2*sum(count) ints and must remain untouched until the stream completes.

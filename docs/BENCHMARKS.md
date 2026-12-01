@@ -2,7 +2,7 @@
 
 All benchmarks below were measured end-to-end on live hardware running `thinkingmachines/Inkling-2-Mini` (`30B-A3.6B` Looped MoE) with `incoai/Inkling-2-Mini-DFlash2` (`GAMMA=7`, `PREFILL_CHUNK=8192`, Vision ON unless noted).
 
-> **Last updated:** 2026-11-30 (`main@efddfd9`: includes Step 1 `BLOCK=16` + PDL hoisting + `PromptLookupIndex`, Wave 3 batch `sm_120a`, and Wave 4 + Wave 4.5 lossless prefill)
+> **Last updated:** 2026-12-01 (adds Dual-Spark `4x270K` concurrent 256K profile, full-context `DFlash2`/`BatchDFlash2`, direct single-copy solo-to-batch cache restore, and OpenAI SSE `timings` telemetry; includes Step 1 `BLOCK=16` + PDL hoisting + `PromptLookupIndex`, Wave 3 batch `sm_120a`, and Wave 4 + Wave 4.5 lossless prefill)
 
 ---
 
@@ -179,3 +179,13 @@ Measured live on `2× DGX Spark (GB10)` over dual-rail ConnectX-7 RoCEv2 (`8 s` 
 | **Wave 2 (`c = 8`, new user suffixes)** | `TTFT 2.035s` · `wall 7.42s` (`103.5 tok/s`) | **`TTFT 0.465s` · `wall 3.61s`** (`8/8` cached `5,968t`, `212.5 tok/s`) | **`4.38×` TTFT · `2.06×` wall** |
 | **Wave 3 (`c = 8`, new user suffixes)** | `TTFT 2.028s` · `wall 7.66s` (`100.2 tok/s`) | **`TTFT 0.457s` · `wall 3.24s`** (`8/8` cached `5,968t`, `237.3 tok/s`) | **`4.44×` TTFT · `2.36×` wall** |
 | **Solo Follow-Up (`c = 1`, same system prompt)** | `TTFT 1.710s` · `0` cached · `wall 2.50s` | **`TTFT 0.086s` · `5,948` cached (`99.4%`) · `wall 1.23s`** | **`19.9×` TTFT · `2.03×` wall** |
+
+### D. Long-Context `256K` Concurrent Profile (`2× DGX Spark TP=2`, `gb10-tp2`: `4 × 270K`, `PARK_MB=16384`, Full-Context `DFlash2`)
+
+Live `sparkDash` OpenAI SSE benchmark starting at `256K` (`262,171` prompt tokens, Prose, `temp=0.7`, `thinking=on`, `42 / 121 GiB` RAM on rank 0, `39 / 121 GiB` on rank 1):
+
+| Configuration (`256K` context, `T=0.7`, `thinking=on`) | `c = 1` Decode / TTFT | `c = 2` Aggregate / Per-Stream | `c = 2` Client TTFT (Server TTFT) | Notes |
+|---|---:|---:|---:|---|
+| Previous (`32×32K`, `PARK_MB=2048`, `DFlash2<=6K`) | `67.2 tok/s` · `76 ms` | `9.2 agg` · `66.8/str` | `40.42 s` (`0.02 s` / `80.7 s`) | Stream 2 evicted + serialized (`force_solo`) |
+| `4×270K` + Solo-to-Batch cache reuse (`BatchDrafter`) | `66.8 tok/s` · `81 ms` | `48.4 agg` · `24.9/str` | `461 ms` (`172` / `314 ms`) | `100%` KV hit (`262K/262K`), double-copy restore |
+| **`4×270K` + Full-Context `DFlash2` + Direct Single-Copy Restore (`gb10-tp2` default)** | **`73.8 tok/s` · `74 ms`** | **`62.4–68.8 agg` · `31.6–35.1/str`** | **`264 ms`** (`21` / `88 ms`) | **`+10%` `c=1`, `6.8×` `c=2` agg, `153×` faster `c=2` TTFT** |

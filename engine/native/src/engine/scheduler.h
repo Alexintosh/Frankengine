@@ -48,6 +48,7 @@ class Job {
   bool cancelled() const { return cancel_.load(std::memory_order_acquire); }
   std::optional<Clock::time_point> t_start() const;
   int cached_tokens() const { return cached_tokens_.load(); }
+  int64_t prefill_us() const { return prefill_us_.load(std::memory_order_acquire); }
 
   // Waits up to `timeout` for output, then returns everything available (empty on timeout).
   JobBatch take(Clock::duration timeout);
@@ -61,6 +62,7 @@ class Job {
 
   std::atomic<bool> cancel_{false};
   std::atomic<int> cached_tokens_{0};
+  std::atomic<int64_t> prefill_us_{0};
   mutable std::mutex mutex_;
   std::condition_variable cv_;
   std::deque<int32_t> tokens_;

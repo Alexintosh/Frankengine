@@ -5,6 +5,7 @@
 #include <cxxabi.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
@@ -417,6 +418,10 @@ void Scheduler::batch_loop() {
               return !interrupted;
             });
         first.job->cached_tokens_.store(st.reused_tokens);
+        if (st.prefill_seconds > 0.0) {
+          first.job->prefill_us_.store(std::max<int64_t>(1, std::llround(st.prefill_seconds * 1e6)),
+                                       std::memory_order_release);
+        }
         const int solo_prefilled = st.interrupted_prefill_offset
             ? std::max(0, st.interrupted_prefill_offset - st.reused_tokens)
             : std::max(0, st.prompt_tokens - st.reused_tokens);
@@ -740,6 +745,10 @@ void Scheduler::run(Job& job) {
     const model::GenerateStats st = generator_.generate(model::Prompt{job.prompt_ids, job.images}, job.max_new_tokens,
                                                         job.sampling, stop_list_, on_tokens);
     job.cached_tokens_.store(st.reused_tokens);
+    if (st.prefill_seconds > 0.0) {
+      job.prefill_us_.store(std::max<int64_t>(1, std::llround(st.prefill_seconds * 1e6)),
+                            std::memory_order_release);
+    }
     if (st.used_dflash2) server_log().info("{}: drafter=dflash2", job.id);
     // prefix reuse of the prompt: the path, the tokens reused and prefilled, the prefill time
     server_log().info("{}: reuse={} reused={} prefilled={} prefill={:.3f}s", job.id, model::to_string(st.reuse),

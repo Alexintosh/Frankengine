@@ -472,15 +472,21 @@ void Runtime::save_checkpoint(void* dst) {
   }
 }
 
-void Runtime::restore_checkpoint(const void* src) {
+void Runtime::restore_checkpoint(const void* src) { restore_checkpoint_to(state_, src); }
+
+void Runtime::restore_checkpoint_to(State& dst, const void* src) {
   decltype(checkpoint_layout_) layout{};
   CUDA_CHECK(cudaMemcpyAsync(layout.data(), src, sizeof(layout), cudaMemcpyDefault, stream_));
   CUDA_CHECK(cudaStreamSynchronize(stream_));
   if (layout != checkpoint_layout_) throw std::invalid_argument("incompatible checkpoint cache layout");
+  const auto src_tensors = checkpoint_tensors(state_);
+  const auto dst_tensors = checkpoint_tensors(dst);
   const char* p = static_cast<const char*>(src) + carved(sizeof(layout));
-  for (const Tensor* t : checkpoint_tensors(state_)) {
-    CUDA_CHECK(cudaMemcpyAsync(t->data, p, t->bytes(), cudaMemcpyDefault, stream_));
-    p += carved(t->bytes());
+  for (std::size_t i = 0; i < dst_tensors.size(); ++i) {
+    if (dst_tensors[i]->bytes() != src_tensors[i]->bytes())
+      throw std::invalid_argument("incompatible target state checkpoint layout");
+    CUDA_CHECK(cudaMemcpyAsync(dst_tensors[i]->data, p, dst_tensors[i]->bytes(), cudaMemcpyDefault, stream_));
+    p += carved(dst_tensors[i]->bytes());
   }
 }
 
@@ -505,15 +511,35 @@ void Runtime::save_full_rows(void* dst, int n) {
   }
 }
 
-void Runtime::restore_full_rows(const void* src, int n) {
+void Runtime::restore_full_rows(const void* src, int n) { restore_full_rows_to(state_, src, n); }
+
+void Runtime::restore_full_rows_to(State& dst, const void* src, int n) {
   if (!full_rows_bytes(n)) return;
+  if (n > dst.max_ctx || dst.loopcd.full_visits() != state_.loopcd.full_visits())
+    throw std::invalid_argument("incompatible destination state for full row restore");
   const char* p = static_cast<const char*>(src);
-  for (const Tensor* t : {&state_.k_full, &state_.v_full, &state_.k_full_scale, &state_.v_full_scale}) {
+  for (const Tensor* t : {&dst.k_full, &dst.v_full, &dst.k_full_scale, &dst.v_full_scale}) {
     if (!t->data) continue;
     const std::size_t width = std::size_t(n) * t->nb[2];
-    CUDA_CHECK(cudaMemcpy2DAsync(t->data, t->nb[3], p, width, width, state_.loopcd.full_visits(), cudaMemcpyDefault, stream_));
-    p += width * state_.loopcd.full_visits();
+    CUDA_CHECK(cudaMemcpy2DAsync(t->data, t->nb[3], p, width, width, dst.loopcd.full_visits(), cudaMemcpyDefault, stream_));
+    p += width * dst.loopcd.full_visits();
   }
+  dst.length = n;
+}
+
+void Runtime::copy_full_rows_to(State& dst, int n) {
+  if (!full_rows_bytes(n)) return;
+  if (n > dst.max_ctx || dst.loopcd.full_visits() != state_.loopcd.full_visits())
+    throw std::invalid_argument("incompatible destination state for full row copy");
+  const int full = state_.loopcd.full_visits();
+  for (auto member : {&State::k_full, &State::v_full, &State::k_full_scale, &State::v_full_scale}) {
+    const Tensor& from = state_.*member;
+    const Tensor& to = dst.*member;
+    if (!from.data) continue;
+    const std::size_t width = std::size_t(n) * from.nb[2];
+    CUDA_CHECK(cudaMemcpy2DAsync(to.data, to.nb[3], from.data, from.nb[3], width, full, cudaMemcpyDeviceToDevice, stream_));
+  }
+  dst.length = n;
 }
 
 void Runtime::save_verify(int P, int m) {

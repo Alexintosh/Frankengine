@@ -8,14 +8,20 @@
 # PORT=8834
 # SERVED_NAME=inkling-2-mini
 
-# Context window and prefix-cache park budget
-# MAX_CTX=262144
-# PARK_MB=2048
+# Context window, concurrent batch slots, and prefix-cache park budget
+# Dual-Spark TP=2 (gb10-tp2) defaults to 4 x 270336 (256K prompt + 8K output headroom)
+# with PARK_MB=16384 and DFlash2 enabled across the full context window.
+# MAX_CTX=1048576
+# MAX_BATCH=4
+# BATCH_CTX=270336
+# BATCH_MIN_CONCURRENCY=2
+# PARK_MB=16384
 
-# Speculative decoding mode: hybrid (DFlash2 short greedy + DSpark long/sampled), dspark, or dflash2
+# Speculative decoding mode: hybrid (DFlash2 + DSpark), dspark, or dflash2
 # DRAFT_TYPE=hybrid
 # DFLASH2_DIR="$REPO_ROOT/models/Inkling-2-Mini-DFlash2"
-# DFLASH2_MAX_CTX=1536
+# DFLASH2_MAX_CTX=1048576
+# BATCH_DFLASH2_MAX_CTX=270336
 # DFLASH2_THRESHOLD=0.50
 
 # Model paths on rank 0 (head) and rank 1 (worker)

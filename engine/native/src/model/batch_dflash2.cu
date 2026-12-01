@@ -216,6 +216,25 @@ __global__ void commit_store_all_layers_kernel(const Bf* kv, CommitNorms norms, 
                          slots[row], pos[row], layer, head, k_rings, v_rings);
 }
 
+__global__ void import_solo_ring_fp8_kernel(const Bf* __restrict__ solo_ckpt, std::uint8_t* __restrict__ dst_k,
+                                            std::uint8_t* __restrict__ dst_v) {
+  constexpr std::size_t kLayerElems = std::size_t(W) * KV;
+  const std::size_t idx = (std::size_t(blockIdx.x) * blockDim.x + threadIdx.x) * 4;
+  if (idx >= std::size_t(NumLayers) * kLayerElems) return;
+  const std::size_t layer = idx / kLayerElems;
+  const std::size_t off = idx % kLayerElems;
+  const Bf* src_k = solo_ckpt + (2 * layer) * kLayerElems + off;
+  const Bf* src_v = solo_ckpt + (2 * layer + 1) * kLayerElems + off;
+  std::uint8_t pk[4], pv[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    pk[i] = bf_to_e4m3(src_k[i]);
+    pv[i] = bf_to_e4m3(src_v[i]);
+  }
+  *reinterpret_cast<std::uint32_t*>(dst_k + idx) = *reinterpret_cast<const std::uint32_t*>(pk);
+  *reinterpret_cast<std::uint32_t*>(dst_v + idx) = *reinterpret_cast<const std::uint32_t*>(pv);
+}
+
 // Build [n * 8] int64 token ids for kernels::dense::embed: [anchor_b, mask*7] per sequence b.
 __global__ void build_block_ids(const std::int32_t* __restrict__ anchors, std::int64_t* __restrict__ ids) {
   const int seq = blockIdx.x;
@@ -1340,6 +1359,38 @@ struct BatchDFlash2::Impl {
     valid_end[std::size_t(dst_slot)] = dst_end;
   }
 
+  void import_solo_checkpoint(int slot, const void* solo_ckpt, std::size_t solo_ckpt_bytes, int len) {
+    if (slot < 0 || slot >= slots || len < 0)
+      throw std::invalid_argument("BatchDFlash2::import_solo_checkpoint: invalid args");
+    constexpr std::size_t kExpectedBytes = std::size_t(NumLayers) * 2 * W * KV * sizeof(Bf);
+    if (!solo_ckpt || len == 0 || solo_ckpt_bytes != kExpectedBytes) {
+      reset_slot(slot);
+      return;
+    }
+    const auto dst_k = slot_ring(slot, true);
+    const auto dst_v = slot_ring(slot, false);
+    if (kv_fp8) {
+      constexpr std::size_t kTotalQuads = (std::size_t(NumLayers) * W * KV) / 4;
+      constexpr int kBlock = 256;
+      const int grid = int((kTotalQuads + kBlock - 1) / kBlock);
+      import_solo_ring_fp8_kernel<<<grid, kBlock, 0, s>>>(
+          static_cast<const Bf*>(solo_ckpt), reinterpret_cast<std::uint8_t*>(dst_k.data()),
+          reinterpret_cast<std::uint8_t*>(dst_v.data()));
+      CUDA_CHECK(cudaGetLastError());
+    } else {
+      const std::size_t layer_bytes = std::size_t(W) * KV * sizeof(Bf);
+      const auto* src = static_cast<const std::byte*>(solo_ckpt);
+      for (int l = 0; l < NumLayers; ++l) {
+        CUDA_CHECK(cudaMemcpyAsync(dst_k.data() + l * layer_bytes, src + (2 * l) * layer_bytes, layer_bytes,
+                                   cudaMemcpyDeviceToDevice, s));
+        CUDA_CHECK(cudaMemcpyAsync(dst_v.data() + l * layer_bytes, src + (2 * l + 1) * layer_bytes, layer_bytes,
+                                   cudaMemcpyDeviceToDevice, s));
+      }
+    }
+    valid_begin[std::size_t(slot)] = std::max(0, len - W);
+    valid_end[std::size_t(slot)] = len;
+  }
+
   void commit(int n, const std::int32_t* slot_ids, const std::int64_t* start, const std::int32_t* count,
               const Bf* taps, std::span<int> pinned_metadata) {
     if (n <= 0) return;
@@ -1668,6 +1719,9 @@ batch_dflash2_detail::ProposeScratch batch_dflash2_detail::ProposeScratch::inspe
 
 void BatchDFlash2::reset_slot(int slot) { impl_->reset_slot(slot); }
 void BatchDFlash2::clone_slot(int src_slot, int dst_slot, int len) { impl_->clone_slot(src_slot, dst_slot, len); }
+void BatchDFlash2::import_solo_checkpoint(int slot, const void* solo_ckpt, std::size_t solo_ckpt_bytes, int len) {
+  impl_->import_solo_checkpoint(slot, solo_ckpt, solo_ckpt_bytes, len);
+}
 void BatchDFlash2::commit(int n, const std::int32_t* slots, const std::int64_t* start, const std::int32_t* count,
                           const Bf* taps, std::span<int> pinned_metadata) {
   impl_->commit(n, slots, start, count, taps, pinned_metadata);

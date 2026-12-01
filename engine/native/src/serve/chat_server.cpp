@@ -98,8 +98,33 @@ Json usage(const Exchange& x) {
               {"prompt_tokens_details", {{"cached_tokens", x.job->cached_tokens()}}}};
 }
 
-void log_done(const Exchange& x) {
-  const Clock::time_point now = Clock::now();
+Json timings(const Exchange& x, Clock::time_point now) {
+  const int prompt = int(x.job->prompt_ids.size());
+  const int cached = std::clamp(x.job->cached_tokens(), 0, prompt);
+  const int prompt_n = prompt - cached;
+  double prompt_ms = x.job->prefill_us() / 1000.0;
+  if (prompt_ms <= 0.0 && x.t_first) {
+    if (const auto t0 = x.job->t_start()) {
+      prompt_ms = std::max(0.0, seconds(*x.t_first - *t0) * 1000.0);
+    }
+  }
+  if (prompt_ms <= 0.0 && prompt_n > 0 && x.t_first) prompt_ms = 1e-3;
+  const int predicted_n = x.parser.num_tokens();
+  const double predicted_ms =
+      (x.t_first && predicted_n > 1) ? std::max(0.0, seconds(now - *x.t_first) * 1000.0) : 0.0;
+  const double prompt_per_second = (prompt_ms > 0.0 && prompt_n > 0) ? (prompt_n / (prompt_ms / 1000.0)) : 0.0;
+  const double predicted_per_second =
+      (predicted_ms > 0.0 && predicted_n > 1) ? ((predicted_n - 1) / (predicted_ms / 1000.0)) : 0.0;
+  return Json{{"cache_n", cached},
+              {"prompt_n", prompt_n},
+              {"prompt_ms", prompt_ms},
+              {"prompt_per_second", prompt_per_second},
+              {"predicted_n", predicted_n},
+              {"predicted_ms", predicted_ms},
+              {"predicted_per_second", predicted_per_second}};
+}
+
+void log_done(const Exchange& x, Clock::time_point now) {
   const engine::Job& job = *x.job;
   const double queued = seconds(job.t_start().value_or(now) - job.t_submit);
   const int n = x.parser.num_tokens();
@@ -302,7 +327,8 @@ void ChatServer::complete(const httplib::Request& req, httplib::Response& res, C
       send_error(res, 500, "client disconnected");
       return;
     }
-    log_done(*x);
+    const Clock::time_point done_time = Clock::now();
+    log_done(*x, done_time);
     if (x->failure) {
       send_error(res, 500, *x->failure);
       return;
@@ -332,7 +358,8 @@ void ChatServer::complete(const httplib::Request& req, httplib::Response& res, C
                                                  {"logprobs", nullptr},
                                                  {"finish_reason", result.finish_reason ? Json(*result.finish_reason)
                                                                                         : Json()}}})},
-                   {"usage", usage(*x)}});
+                   {"usage", usage(*x)},
+                   {"timings", timings(*x, done_time)}});
     return;
   }
 
@@ -360,12 +387,15 @@ void ChatServer::complete(const httplib::Request& req, httplib::Response& res, C
           log_disconnected(x);
           return false;
         }
-        log_done(x);
+        const Clock::time_point done_time = Clock::now();
+        log_done(x, done_time);
         try {
           if (x.failure) {
             transport.write(sse(dump(error_body(500, *x.failure))));
           } else {
-            transport.write(sse(dump(chunk(x, model_id_, Json::object(), x.parser.finish_reason()))));
+            Json finish_chunk = chunk(x, model_id_, Json::object(), x.parser.finish_reason());
+            if (!x.req.include_usage) finish_chunk["timings"] = timings(x, done_time);
+            transport.write(sse(dump(finish_chunk)));
             if (x.req.include_usage) {
               transport.write(sse(dump(Json{{"id", x.job->id},
                                             {"object", "chat.completion.chunk"},
@@ -373,7 +403,8 @@ void ChatServer::complete(const httplib::Request& req, httplib::Response& res, C
                                             {"model", model_id_},
                                             {"system_fingerprint", nullptr},
                                             {"choices", Json::array()},
-                                            {"usage", usage(x)}})));
+                                            {"usage", usage(x)},
+                                            {"timings", timings(x, done_time)}})));
             }
           }
           transport.write(sse("[DONE]"));

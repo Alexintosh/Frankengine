@@ -430,7 +430,16 @@ class EngineGenerator final : public Generator {
     set_batch_loopcd_omega(slot, live_loopcd_omega_);
     reset_batch_spec_cost(slot);
     if (batch_drafter_) batch_drafter_->reset_slot(slot);
-    if (batch_dflash2_) batch_dflash2_->reset_slot(slot);
+    if (batch_dflash2_) {
+      if (previous_flash_ && checkpoint_is_flash_ && dflash2_ && dflash2_checkpoint_.p &&
+          !checkpoint_ids_.empty() && checkpoint_ids_.size() <= tokens_in_state_.size() &&
+          std::equal(checkpoint_ids_.begin(), checkpoint_ids_.end(), tokens_in_state_.begin())) {
+        batch_dflash2_->import_solo_checkpoint(slot, dflash2_checkpoint_.p, dflash2_->checkpoint_bytes(),
+                                               int(checkpoint_ids_.size()));
+      } else {
+        batch_dflash2_->reset_slot(slot);
+      }
+    }
     if (pending_token >= 0) {
       const std::int32_t slot32 = slot;
       const std::int64_t pos64 = len;
@@ -496,16 +505,38 @@ class EngineGenerator final : public Generator {
     if (options_.batch_spec > 0) {
       State view = batch_state_.view(slot);
       auto& history = batch_spec_histories_.at(std::size_t(slot));
-      const int reused = offset == 0 ? prepare_batch_prefill(slot, prompt, omega) : 0;
+      const bool sampled = sampling.params.temperature > 0;
+      if (tp) tp->full_logits = sampled;
+      int reused = offset == 0 ? prepare_batch_prefill(slot, prompt, omega) : 0;
+      if (offset == 0 && reused == 0 && !options_.cold_prefill) {
+        reused = restore_solo_cache_to_batch_slot(slot, prompt, omega);
+      }
       offset += reused;
+      if (offset == int(prompt.size())) {
+        if (tp) tp->wait(stream);
+        else CUDA_CHECK(cudaStreamSynchronize(stream));
+        PrefillChunkResult result{offset, reused, std::nullopt};
+        std::int32_t first_tok;
+        if (tp && sampled) {
+          head::SamplerRng rng{sampling.seed, sampling.counter};
+          first_tok = sample_tp(logits_.p, sampling.params, rng);
+          sampling.counter = rng.counter;
+        } else {
+          first_tok = batch_token(logits_.p, tp != nullptr, sampling);
+        }
+        if (options_.tp.rank == 0) result.token = first_tok;
+        const std::int32_t slot32 = slot;
+        const std::int64_t pos64 = std::int64_t(prompt.size());
+        batch_draft_support_.set_temperature(slot, sampling.params.temperature);
+        batch_draft_slots(1, &slot32, &first_tok, &pos64);
+        return result;
+      }
       if (stop_at > 0 && offset == stop_at && stop_at < int(prompt.size())) {
         return PrefillChunkResult{offset, reused, std::nullopt};
       }
       const int target_end = (stop_at > offset && stop_at < int(prompt.size())) ? stop_at : int(prompt.size());
       const int count = std::min({2048, options_.prefill_chunk, target_end - offset});
       const bool final = offset + count == int(prompt.size());
-      const bool sampled = sampling.params.temperature > 0;
-      if (tp) tp->full_logits = sampled;
       CUDA_CHECK(cudaMemcpyAsync(chunk_tokens_.p, prompt.data() + offset, std::size_t(count) * sizeof(int32_t),
                                  cudaMemcpyHostToDevice, stream));
       const bool need_batch_taps = batch_drafter_ || batch_dflash2_;
@@ -1491,6 +1522,78 @@ class EngineGenerator final : public Generator {
     }
     set_batch_loopcd_omega(slot, omega);
     return reused;
+  }
+
+  // Reuses a matching solo checkpoint or parked conversation directly in a batch slot so requests
+  // warmed in solo (or parked from prior turns) do not cold-prefill when promoted into a concurrent batch.
+  int restore_solo_cache_to_batch_slot(int slot, std::span<const int32_t> prompt, float omega) {
+    const auto stream = rt_.stream();
+    auto* tp = rt_.tp();
+    const bool sampled_head = tp && tp->full_logits;
+    const std::size_t n = prompt.size();
+    std::size_t best_len = 0;
+    int kind = 0;  // 1 = live solo checkpoint, 2 = parked conversation
+    Parked* best_parked = nullptr;
+
+    if (!checkpoint_ids_.empty() && checkpoint_loopcd_omega_ == omega && checkpoint_ids_.size() <= n &&
+        (checkpoint_ids_.size() < n || (checkpoint_has_logits_ && checkpoint_sampled_head_ == sampled_head)) &&
+        std::equal(checkpoint_ids_.begin(), checkpoint_ids_.end(), prompt.begin())) {
+      best_len = checkpoint_ids_.size();
+      kind = 1;
+    }
+    for (Parked& p : parked_) {
+      if (p.loopcd_omega == omega && p.ids.size() >= kMinParked && p.ids.size() > best_len && p.ids.size() <= n &&
+          (p.ids.size() < n || (p.has_logits && p.sampled_head == sampled_head)) &&
+          std::equal(p.ids.begin(), p.ids.end(), prompt.begin())) {
+        best_len = p.ids.size();
+        kind = 2;
+        best_parked = &p;
+      }
+    }
+    if (tp) {
+      const std::uint64_t key = (std::uint64_t(best_len) << 2) | std::uint64_t(kind);
+      if (!tp->agree(key, stream)) return 0;
+    }
+    if (kind == 0 || best_len == 0) return 0;
+    State dst = batch_state_.view(slot);
+    if (kind == 1) {
+      rt_.restore_checkpoint_to(dst, checkpoint_.p);
+      rt_.copy_full_rows_to(dst, int(best_len));
+      if (best_len == n) {
+        CUDA_CHECK(cudaMemcpyAsync(logits_.p, static_cast<const char*>(checkpoint_.p) + checkpoint_logits_,
+                                   logits_.bytes, cudaMemcpyDeviceToDevice, stream));
+      }
+      batch_spec_histories_.at(std::size_t(slot)) = checkpoint_ids_;
+      set_batch_loopcd_omega(slot, omega);
+      reset_batch_spec_cost(slot);
+      if (batch_drafter_) batch_drafter_->reset_slot(slot);
+      if (batch_dflash2_) {
+        if (checkpoint_is_flash_ && dflash2_ && dflash2_checkpoint_.p)
+          batch_dflash2_->import_solo_checkpoint(slot, dflash2_checkpoint_.p, dflash2_->checkpoint_bytes(), int(best_len));
+        else
+          batch_dflash2_->reset_slot(slot);
+      }
+    } else {
+      const ParkLayout l = park_layout(int(best_len), best_parked->is_flash);
+      const char* d = static_cast<const char*>(best_parked->data.p);
+      rt_.restore_checkpoint_to(dst, d);
+      rt_.restore_full_rows_to(dst, d + l.rows, int(best_len));
+      if (best_len == n) {
+        CUDA_CHECK(cudaMemcpyAsync(logits_.p, d + l.logits, logits_.bytes, cudaMemcpyDeviceToDevice, stream));
+      }
+      batch_spec_histories_.at(std::size_t(slot)) = best_parked->ids;
+      set_batch_loopcd_omega(slot, omega);
+      reset_batch_spec_cost(slot);
+      if (batch_drafter_) batch_drafter_->reset_slot(slot);
+      if (batch_dflash2_) {
+        if (best_parked->is_flash && dflash2_ && l.dflash2_bytes > 0)
+          batch_dflash2_->import_solo_checkpoint(slot, d + l.dflash2_off, l.dflash2_bytes, int(best_len));
+        else
+          batch_dflash2_->reset_slot(slot);
+      }
+      best_parked->used = ++clock_;
+    }
+    return int(best_len);
   }
 
   void commit_batch_taps(std::span<const std::int32_t> slots, std::span<const std::int64_t> pos,
