@@ -27,6 +27,7 @@
 // Launch chain: topk_kernel, route_kernel, moe_gate_up, moe_down, each a programmatic dependent of the one before; a
 // kernel lets the next one launch once it has passed its own wait.
 #include "kernels/batch/moe.h"
+#include "kernels/common/tcgen05.cuh"
 
 #include "kernels/common/l2.cuh"
 #include "kernels/prefill/common.cuh"
@@ -779,6 +780,245 @@ __global__ void __launch_bounds__(Rows * 2) native_expert_kernel(NativeArgs g) {
 #endif
 }
 
+constexpr int kSm100BatchThreads = 128;
+
+template <int Fmt, int TT>
+struct Sm100BatchCfg {
+  static constexpr bool NV = (Fmt == FMT_NVFP4);
+  static constexpr int ROWS = 128;
+  static constexpr int SUBS = NV ? 1 : 4;
+  static constexpr int STAGES = NV ? 4 : 2;
+  static constexpr int A_STAGE_BYTES = SUBS * ROWS * 32;
+  static constexpr int B_STAGE_BYTES = SUBS * TT * 32;
+  static constexpr int SF_BYTES = 512;
+  static constexpr int STAGE_BYTES = A_STAGE_BYTES + B_STAGE_BYTES + 2 * SF_BYTES;
+  static constexpr int DATA_SMEM = STAGES * STAGE_BYTES;
+  static constexpr int SMEM = DATA_SMEM + 128;
+  static constexpr uint32_t TMEM_COLS = 128;
+};
+
+template <int Fmt, bool Up, int I, int TT, bool F32>
+__global__ void __launch_bounds__(kSm100BatchThreads, 2) native_expert_sm100_kernel(NativeArgs g) {
+#if INGINE_ARCH_TCGEN05
+  using C = Sm100BatchCfg<Fmt, TT>;
+  constexpr bool nv = C::NV;
+  constexpr int K = Up ? kHidden : I;
+  constexpr int N = Up ? 2 * I : kHidden;
+  constexpr int code_stride = nv ? K / 2 : K;
+  constexpr int ws = nv ? K / 16 : (K + 31) / 32;
+  constexpr int as = nv ? ws : ((ws + 3) / 4 * 4);
+  constexpr int step_k = nv ? 64 : 128;
+  constexpr int n_steps = (K + step_k - 1) / step_k;
+  constexpr int ntiles = (N + C::ROWS - 1) / C::ROWS;
+
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+
+  const int tile_id = blockIdx.x / ntiles;
+  if (tile_id >= *g.input.tiles_n) return;
+  const int4 tile = g.input.tiles[tile_id];
+  if (tile.z <= 0) return;
+
+  extern __shared__ __align__(256) uint8_t storage[];
+  auto* mbar = reinterpret_cast<uint64_t*>(storage + C::DATA_SMEM);
+  auto* tmem_slot = reinterpret_cast<uint32_t*>(storage + C::DATA_SMEM + 64);
+
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int base = (blockIdx.x % ntiles) * C::ROWS;
+  const size_t first = size_t(tile.x) * N + base;
+  auto source_row = [&](int t) { return Up ? g.input.pair_token[tile.y + t] : (tile.y + t); };
+
+  if (tid < C::STAGES) tcgen05::mbar_init(&mbar[tid], 1);
+  if (warp == 0) {
+    tcgen05::tmem_alloc(tmem_slot, C::TMEM_COLS);
+    tcgen05::tmem_relinquish_alloc_permit();
+  }
+  __syncthreads();
+  const uint32_t tmem_base = *tmem_slot;
+
+  uint32_t phase_mask = 0u;
+  uint32_t pending_mask = 0u;
+
+  for (int step = 0; step < n_steps; ++step) {
+    const int s = step % C::STAGES;
+    const uint32_t sbit = 1u << s;
+    if (pending_mask & sbit) {
+      tcgen05::mbar_wait(&mbar[s], (phase_mask >> s) & 1u);
+      phase_mask ^= sbit;
+      pending_mask &= ~sbit;
+    }
+
+    uint8_t* st = storage + s * C::STAGE_BYTES;
+    uint8_t* sa = st;
+    uint8_t* sb = sa + C::A_STAGE_BYTES;
+    uint8_t* sfa = sb + C::B_STAGE_BYTES;
+    uint8_t* sfb = sfa + C::SF_BYTES;
+
+    constexpr int total_chunks = C::SUBS * 2;
+    for (int idx = tid; idx < C::ROWS * total_chunks; idx += kSm100BatchThreads) {
+      const int r = idx / total_chunks, c16 = idx % total_chunks;
+      const int sub = c16 >> 1, c2 = c16 & 1;
+      const int byte_off = step * (C::SUBS * 32) + c16 * 16;
+      const bool live = base + r < N;
+      prefill::detail::stage_sector<code_stride>(
+          sa + sub * (C::ROWS * 32) + tcgen05::swz32(r, c2),
+          g.codes + (first + (live ? r : 0)) * code_stride, byte_off, live);
+    }
+    for (int idx = tid; idx < TT * total_chunks; idx += kSm100BatchThreads) {
+      const int t = idx / total_chunks, c16 = idx % total_chunks;
+      const int sub = c16 >> 1, c2 = c16 & 1;
+      const int byte_off = step * (C::SUBS * 32) + c16 * 16;
+      const bool live = t < tile.z;
+      const size_t src = live ? size_t(source_row(t)) * code_stride : 0;
+      prefill::detail::stage_sector<code_stride>(
+          sb + sub * (TT * 32) + tcgen05::swz32(t, c2), g.input.a_codes + src, byte_off, live);
+    }
+    {
+      const int r = tid;
+      uint32_t w_word = 0u;
+      if (base + r < N) {
+        w_word = prefill::detail::scale_word<ws, 4>(g.scales + (first + r) * ws, step * 4);
+      }
+      *reinterpret_cast<uint32_t*>(sfa + tcgen05::sf_smem_byte(r, 0)) = w_word;
+
+      uint32_t a_word = 0u;
+      if (r < tile.z) {
+        const uint8_t* sc_row = g.input.a_scales + size_t(source_row(r)) * as;
+        const int sf0 = step * 4;
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+          if (sf0 + b < ws) a_word |= uint32_t(__ldg(sc_row + sf0 + b)) << (8 * b);
+        }
+      }
+      *reinterpret_cast<uint32_t*>(sfb + tcgen05::sf_smem_byte(r, 0)) = a_word;
+    }
+
+    prefill::cp_commit();
+    prefill::cp_wait<0>();
+    __syncthreads();
+    tcgen05::fence_async_smem();
+
+    if (warp == 0 && tcgen05::elect_one()) {
+      const uint32_t tmem_sfa = tcgen05::tmem_addr(tmem_base + 64u + uint32_t(s) * 8u);
+      const uint32_t tmem_sfb = tcgen05::tmem_addr(tmem_base + 64u + uint32_t(s) * 8u + 4u);
+      tcgen05::cp_sf_32x128b(tmem_sfa, tcgen05::make_smem_desc_utccp(tcgen05::to_smem_u32(sfa)));
+      tcgen05::cp_sf_32x128b(tmem_sfb, tcgen05::make_smem_desc_utccp(tcgen05::to_smem_u32(sfb)));
+      if constexpr (nv) {
+        const uint64_t da = tcgen05::make_smem_desc_k_sw32(tcgen05::to_smem_u32(sa));
+        const uint64_t db = tcgen05::make_smem_desc_k_sw32(tcgen05::to_smem_u32(sb));
+        constexpr uint32_t idesc = tcgen05::make_idesc_nvfp4(C::ROWS, TT);
+        tcgen05::mma_nvfp4(tmem_base, da, db, idesc, tmem_sfa, tmem_sfb, step > 0);
+      } else {
+#pragma unroll
+        for (int sub = 0; sub < C::SUBS; ++sub) {
+          if (step * step_k + sub * 32 >= K) break;
+          const uint64_t da = tcgen05::make_smem_desc_k_sw32(tcgen05::to_smem_u32(sa + sub * (C::ROWS * 32)));
+          const uint64_t db = tcgen05::make_smem_desc_k_sw32(tcgen05::to_smem_u32(sb + sub * (TT * 32)));
+          const uint32_t idesc = tcgen05::make_idesc_mxfp8(C::ROWS, TT, uint32_t(sub), uint32_t(sub));
+          tcgen05::mma_mxfp8(tmem_base, da, db, idesc, tmem_sfa, tmem_sfb, step > 0 || sub > 0);
+        }
+      }
+      tcgen05::commit(&mbar[s]);
+    }
+    pending_mask |= sbit;
+  }
+
+#pragma unroll
+  for (int s = 0; s < C::STAGES; ++s) {
+    const uint32_t sbit = 1u << s;
+    if (pending_mask & sbit) {
+      tcgen05::mbar_wait(&mbar[s], (phase_mask >> s) & 1u);
+      phase_mask ^= sbit;
+      pending_mask &= ~sbit;
+    }
+  }
+  __syncthreads();
+  tcgen05::fence_after_thread_sync();
+
+  [[maybe_unused]] auto* activated = reinterpret_cast<uint16_t*>(storage);
+  const int rw = warp * 32 + lane;
+  const bool w_live = base + rw < N;
+  const float w_fac = nv ? __ldg(g.factors + tile.x) : 1.f;
+
+#pragma unroll
+  for (int t0 = 0; t0 < TT; t0 += 8) {
+    float v[8];
+    tcgen05::ld_32x32b_x8(v, tcgen05::tmem_addr(tmem_base + uint32_t(t0), uint32_t(warp * 32)));
+    tcgen05::wait_ld();
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int t = t0 + j;
+      if (t >= tile.z) break;
+      const float factor = nv ? w_fac * __ldg(g.input.a_factors + source_row(t)) : 1.f;
+      const float val = nv ? v[j] * factor : v[j];
+      const float partner = __shfl_xor_sync(0xffffffffu, val, 1);
+      if ((lane & 1) == 0) {
+        const int pair = tile.y + t;
+        if constexpr (Up) {
+          uint16_t bits = 0u;
+          if (w_live) {
+            const float gate = prefill::round_bf16(val), up = prefill::round_bf16(partner);
+            const float sig = 1.f / (1.f + __expf(-gate));
+            const float act = __fmul_rn(__fmul_rn(native_softcap(gate, 4.f), sig), native_softcap(up, 25.f));
+            bits = prefill::f2bf_bits(act);
+          }
+          if constexpr (nv) {
+            if (w_live) g.out[size_t(pair) * I + (base + rw) / 2] = __ushort_as_bfloat16(bits);
+          } else {
+            activated[t * (C::ROWS / 2) + rw / 2] = bits;
+          }
+        } else if (w_live) {
+          const size_t offset = size_t(g.input.pair_dst[pair]) * kHidden + base + rw;
+          if constexpr (F32) *reinterpret_cast<float2*>(g.partial + offset) = make_float2(val, partner);
+          else *reinterpret_cast<uint32_t*>(g.out + offset) = pack_bf16x2(val, partner);
+        }
+      }
+    }
+  }
+  tcgen05::fence_before_thread_sync();
+
+  if constexpr (Up && !nv) {
+    __syncthreads();
+    constexpr int cols = C::ROWS / 2;
+    constexpr int nb = (I + 31) / 32;
+    constexpr int scale_stride = ((nb + 3) / 4) * 4;
+    for (int i = tid * 4; i < tile.z * cols; i += kSm100BatchThreads * 4) {
+      const uint2 v2 = *reinterpret_cast<const uint2*>(activated + i);
+      const float a = prefill::bf_lo(v2.x), b = prefill::bf_hi(v2.x), c0 = prefill::bf_lo(v2.y), d = prefill::bf_hi(v2.y);
+      float mx = fmaxf(fmaxf(fabsf(a), fabsf(b)), fmaxf(fabsf(c0), fabsf(d)));
+      const unsigned mask = 0xffu << (lane & ~7);
+#pragma unroll
+      for (int delta = 4; delta; delta /= 2) mx = fmaxf(mx, __shfl_xor_sync(mask, mx, delta, 8));
+      const int ex = prefill::mx_exp(mx);
+      const float inv = prefill::mx_inv(ex);
+      const int pair = tile.y + i / cols, col = base / 2 + i % cols;
+      if (col >= I) continue;
+      *reinterpret_cast<unsigned*>(g.mx_codes + size_t(pair) * I + col) =
+          prefill::cvt_e4m3x4(a * inv, b * inv, c0 * inv, d * inv);
+      if ((lane & 7) == 0) {
+        uint8_t* sc_row = g.mx_scales + size_t(pair) * scale_stride;
+        const int b_idx = col / 32;
+        sc_row[b_idx] = uint8_t(ex + 127);
+        if constexpr (scale_stride > nb) {
+          if (b_idx == nb - 1) {
+            for (int p = nb; p < scale_stride; ++p) sc_row[p] = 0;
+          }
+        }
+      }
+    }
+  }
+
+  __syncthreads();
+  if (warp == 0) tcgen05::tmem_dealloc(tmem_base, C::TMEM_COLS);
+#else
+  (void)g;
+#endif
+}
+
+bool sm100_batch_moe_ready() {
+  return tcgen05::kernel_ready(native_expert_sm100_kernel<0, true, kInter, 32, false>);
+}
+
 template <bool Up, bool F32>
 void launch_native_expert(const prefill::MoeExperts& e, int T, int tt, int rows, const NativeArgs& g, cudaStream_t stream) {
   if ((tt != 16 && tt != 32) || (rows != 64 && rows != 128))
@@ -788,6 +1028,27 @@ void launch_native_expert(const prefill::MoeExperts& e, int T, int tt, int rows,
   config.attrs = &pdl;
   config.numAttrs = 1;
   config.stream = stream;
+  if (sm100_batch_moe_ready()) {
+    constexpr int sm100_rows = 128;
+    config.gridDim = dim3(((T * kTopK + tt - 1) / tt + kExperts) * (((Up ? 2 * e.inter : kHidden) + sm100_rows - 1) / sm100_rows));
+    config.blockDim = dim3(kSm100BatchThreads);
+    auto dispatch_sm100 = [&]<int Fmt, int I>() {
+      auto launch = [&]<int TT>() {
+        config.dynamicSmemBytes = Sm100BatchCfg<Fmt, TT>::SMEM;
+        if (cudaLaunchKernelEx(&config, native_expert_sm100_kernel<Fmt, Up, I, TT, F32>, g) != cudaSuccess)
+          throw std::runtime_error("native batch MoE sm100 launch failed");
+      };
+      if (tt == 16) launch.template operator()<16>();
+      else launch.template operator()<32>();
+    };
+    prefill::detail::expert_width(e.inter, [&]<int I>() {
+      if (e.fmt == FMT_NVFP4) dispatch_sm100.template operator()<FMT_NVFP4, I>();
+      else dispatch_sm100.template operator()<FMT_MXFP8, I>();
+    });
+    return;
+  }
+  if (!tcgen05::device_is_sm120_plus())
+    throw std::runtime_error("native batch MoE requires sm_100a tcgen05 or sm_120a+ hardware");
   config.gridDim = dim3(((T * kTopK + tt - 1) / tt + kExperts) * (((Up ? 2 * e.inter : kHidden) + rows - 1) / rows));
   config.blockDim = dim3(rows * 2);
   config.dynamicSmemBytes = 2 * ((rows + tt) * 128 + tt * (e.fmt == 0 ? 16 : 4));
@@ -810,6 +1071,7 @@ void launch_native_expert(const prefill::MoeExperts& e, int T, int tt, int rows,
 }  // namespace
 
 bool native_moe_supported() {
+  if (sm100_batch_moe_ready()) return true;
   cudaFuncAttributes attr{};
   int device = 0, major = 0;
   const bool ok = cudaGetDevice(&device) == cudaSuccess &&

@@ -9,6 +9,8 @@ SCRIPTS=(
   "$SCRIPT_DIR/serve_tp1.sh"
   "$SCRIPT_DIR/serve_tp2.sh"
   "$SCRIPT_DIR/run_tp2.sh"
+  "$SCRIPT_DIR/serve_b200.sh"
+  "$SCRIPT_DIR/b200_bringup.sh"
   "$SCRIPT_DIR/serve_rtx_pro_6000.sh"
   "$SCRIPT_DIR/serve_rtx_5090.sh"
 )
@@ -91,6 +93,29 @@ assert_not_contains "pro6000-exact" "$out" "--dense-fp8"
 assert_not_contains "pro6000-exact" "$out" "--kv-fp8"
 echo "PASS serve_rtx_pro_6000.sh (fast + exact)"
 
+# 3b. B200 / B300 192 GB (fast + exact)
+out=$(DRY_RUN=1 "$SCRIPT_DIR/serve_b200.sh" fast)
+assert_contains "b200-fast" "$out" "profile=b200"
+assert_contains "b200-fast" "$out" "build-100a/apps/serve/ingine-serve"
+assert_contains "b200-fast" "$out" "--max-ctx 1048576"
+assert_contains "b200-fast" "$out" "--max-batch 128"
+assert_contains "b200-fast" "$out" "--batch-ctx 32768"
+assert_contains "b200-fast" "$out" "--park-mb 4096"
+assert_contains "b200-fast" "$out" "INGINE_BATCH_TC_MOE=1"
+assert_contains "b200-fast" "$out" "INGINE_BATCH_TC_MOE_MIN_T=128"
+assert_not_contains "b200-fast" "$out" "--kv-ring-fp8"
+
+out=$(DRY_RUN=1 "$SCRIPT_DIR/serve_b200.sh" exact)
+assert_contains "b200-exact" "$out" "profile=b200-exact"
+assert_contains "b200-exact" "$out" "--max-ctx 1048576"
+assert_contains "b200-exact" "$out" "--max-batch 64"
+assert_contains "b200-exact" "$out" "--dense-pico12"
+assert_contains "b200-exact" "$out" "--cert-head"
+assert_contains "b200-exact" "$out" "INGINE_BATCH_TC_MOE=0"
+assert_not_contains "b200-exact" "$out" "--dense-fp8"
+assert_not_contains "b200-exact" "$out" "--kv-fp8"
+echo "PASS serve_b200.sh (fast + exact)"
+
 # 4. RTX 5090 32 GB (mixed, solo256k, batch64, exact)
 out=$(DRY_RUN=1 "$SCRIPT_DIR/serve_rtx_5090.sh" mixed)
 assert_contains "5090-mixed" "$out" "profile=rtx-5090-mixed"
@@ -141,6 +166,10 @@ if DRY_RUN=1 "$SCRIPT_DIR/serve_rtx_5090.sh" bogus >/dev/null 2>&1; then
 fi
 if DRY_RUN=1 "$SCRIPT_DIR/serve_rtx_pro_6000.sh" bogus >/dev/null 2>&1; then
   echo "FAIL: expected invalid PRO 6000 preset to fail" >&2
+  exit 1
+fi
+if DRY_RUN=1 "$SCRIPT_DIR/serve_b200.sh" bogus >/dev/null 2>&1; then
+  echo "FAIL: expected invalid B200 preset to fail" >&2
   exit 1
 fi
 echo "PASS passthrough and invalid config guards"

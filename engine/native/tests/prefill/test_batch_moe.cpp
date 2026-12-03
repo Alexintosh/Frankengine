@@ -336,6 +336,10 @@ void encoded_down(int fmt, int inter, cudaStream_t stream) {
 
 int main() {
   if (ingine::test::skip_without_gpu()) return ingine::test::kSkip;
+  if (!kb::native_moe_supported()) {
+    std::fprintf(stderr, "skip: native_moe_supported() is false on this device/config\n");
+    return ingine::test::kSkip;
+  }
   cudaStream_t s;
   INGINE_TEST_CUDA(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
   for (int fmt : {0, 1})

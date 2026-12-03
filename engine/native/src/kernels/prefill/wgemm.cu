@@ -11,6 +11,7 @@
 //    - MXFP8 (FMT=1): mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0
 //      Checkpoint e4m3 codes (WK=128) and ue8m0 scales stream straight into MMA with zero weight dequantization.
 // 2. BF16 dequant-on-the-fly fallback (INGINE_PREFILL_MMA=bf16 or when scratch is null).
+#include "kernels/common/tcgen05.cuh"
 #include "kernels/prefill/common.cuh"
 #include "kernels/prefill/prefill.h"
 
@@ -133,9 +134,9 @@ __device__ __forceinline__ void cp_async4(void* smem_dst, const void* gmem_src, 
 __device__ __forceinline__ float softcap(float x, float cap) { return fast_tanh(x * (1.f / cap)) * cap; }
 
 // =================================================================================================
-// Native Blackwell pre-quantize + block-scaled MMA kernels (sm_120a / sm_121a)
+// Native Blackwell pre-quantize + block-scaled MMA kernels (sm_100a tcgen05 and sm_120a/sm_121a mma)
 // =================================================================================================
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
 
 __device__ __forceinline__ uint32_t cvt_e2m1x8(const float (&v)[8]) {
   uint32_t r;
@@ -150,35 +151,6 @@ __device__ __forceinline__ uint32_t cvt_e2m1x8(const float (&v)[8]) {
       : "=r"(r)
       : "f"(v[0]), "f"(v[1]), "f"(v[2]), "f"(v[3]), "f"(v[4]), "f"(v[5]), "f"(v[6]), "f"(v[7]));
   return r;
-}
-
-__device__ __forceinline__ int swz_w128(int r, int c16) { return (r << 7) + ((c16 ^ (r & 7)) << 4); }
-__device__ __forceinline__ int swz_a32(int r, int c16) { return (r << 5) + ((c16 ^ ((r >> 2) & 1)) << 4); }
-__device__ __forceinline__ int swz_a64(int r, int c16) { return (r << 6) + ((c16 ^ ((r >> 1) & 3)) << 4); }
-
-template <int MT, int ScaleBytes, int M_TILES, int N_TILES>
-__device__ __forceinline__ void nvfp4_mma_step(float (&acc)[M_TILES][2 * N_TILES][4], const uint8_t* A,
-                                               const uint8_t* Asc, int m_base, const unsigned (&b)[N_TILES][4],
-                                               const unsigned (&sfb)[N_TILES], int lane) {
-  unsigned a[2][4];
-  auto load = [&](int mt) {
-    auto& frag = a[mt & 1];
-    ldmatrix_x4(frag[0], frag[1], frag[2], frag[3],
-                smem_addr(A + swz_a32(m_base + mt * 16 + (lane & 15), lane >> 4)));
-  };
-  load(0);
-#pragma unroll
-  for (int mt = 0; mt < MT; ++mt) {
-    if (mt + 1 < MT) load(mt + 1);
-    const int t4 = lane & 3;
-    const int row = m_base + mt * 16 + (lane >> 2) + (t4 & 1) * 8;
-    const unsigned sfa = t4 < 2 ? *reinterpret_cast<const unsigned*>(Asc + row * ScaleBytes) : 0u;
-#pragma unroll
-    for (int nt = 0; nt < N_TILES; ++nt) {
-      mma_nvfp4<0>(acc[mt][2 * nt], a[mt & 1], b[nt][0], b[nt][1], sfa, sfb[nt]);
-      mma_nvfp4<1>(acc[mt][2 * nt + 1], a[mt & 1], b[nt][2], b[nt][3], sfa, sfb[nt]);
-    }
-  }
 }
 
 __device__ __forceinline__ void unpack_bf16(uint4 v, float (&f)[8]) {
@@ -215,14 +187,13 @@ __device__ __forceinline__ void encode_nvfp4_block(float (&f0)[8], float (&f1)[8
 }
 
 // The last N tile owns these complete BF16 rows. Each warp stages a row before discarding its cache lines.
-template <int I>
+template <int I, int Warps = NT / 32>
 __device__ __forceinline__ void quantize_nvfp4_tile(const GemmArgs& g, uint8_t* smem, int pb, int n) {
-  constexpr int warps = NT / 32;
   constexpr int lines = I * sizeof(uint16_t) / 128;
   static_assert(I % 16 == 0 && lines <= 32);
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
   auto* staged = reinterpret_cast<uint4*>(smem) + warp * (I / 8);
-  for (int row = warp; row < n; row += warps) {
+  for (int row = warp; row < n; row += Warps) {
     const size_t pair = pb + row;
     const auto* src = reinterpret_cast<const uint4*>(g.out + pair * I);
     float rmax = 0.f;
@@ -254,13 +225,46 @@ __device__ __forceinline__ void quantize_nvfp4_tile(const GemmArgs& g, uint8_t* 
   }
 }
 
+#endif  // __CUDA_ARCH__ >= 1000
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+
+__device__ __forceinline__ int swz_w128(int r, int c16) { return (r << 7) + ((c16 ^ (r & 7)) << 4); }
+__device__ __forceinline__ int swz_a32(int r, int c16) { return (r << 5) + ((c16 ^ ((r >> 2) & 1)) << 4); }
+__device__ __forceinline__ int swz_a64(int r, int c16) { return (r << 6) + ((c16 ^ ((r >> 1) & 3)) << 4); }
+
+template <int MT, int ScaleBytes, int M_TILES, int N_TILES>
+__device__ __forceinline__ void nvfp4_mma_step(float (&acc)[M_TILES][2 * N_TILES][4], const uint8_t* A,
+                                               const uint8_t* Asc, int m_base, const unsigned (&b)[N_TILES][4],
+                                               const unsigned (&sfb)[N_TILES], int lane) {
+  unsigned a[2][4];
+  auto load = [&](int mt) {
+    auto& frag = a[mt & 1];
+    ldmatrix_x4(frag[0], frag[1], frag[2], frag[3],
+                smem_addr(A + swz_a32(m_base + mt * 16 + (lane & 15), lane >> 4)));
+  };
+  load(0);
+#pragma unroll
+  for (int mt = 0; mt < MT; ++mt) {
+    if (mt + 1 < MT) load(mt + 1);
+    const int t4 = lane & 3;
+    const int row = m_base + mt * 16 + (lane >> 2) + (t4 & 1) * 8;
+    const unsigned sfa = t4 < 2 ? *reinterpret_cast<const unsigned*>(Asc + row * ScaleBytes) : 0u;
+#pragma unroll
+    for (int nt = 0; nt < N_TILES; ++nt) {
+      mma_nvfp4<0>(acc[mt][2 * nt], a[mt & 1], b[nt][0], b[nt][1], sfa, sfb[nt]);
+      mma_nvfp4<1>(acc[mt][2 * nt + 1], a[mt & 1], b[nt][2], b[nt][3], sfa, sfb[nt]);
+    }
+  }
+}
+
 #endif  // __CUDA_ARCH__ >= 1200
 
 // Single-pass per-row BF16 -> NVFP4 quantization (exact per-row outer scale = row_amax / (448 * 6)).
 template <int K>
 __global__ void quantize_nvfp4_rows_kernel(const uint16_t* __restrict__ src, uint8_t* __restrict__ codes,
                                            uint8_t* __restrict__ scales, float* __restrict__ factors) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
   constexpr int NB = K / 16;
   constexpr int WARPS = (NB + 31) / 32;
   __shared__ float wmax[WARPS];
@@ -294,7 +298,7 @@ __global__ void quantize_nvfp4_rows_kernel(const uint16_t* __restrict__ src, uin
 template <int K>
 __global__ void quantize_mxfp8_rows_kernel(const uint16_t* __restrict__ src, uint8_t* __restrict__ codes,
                                            uint8_t* __restrict__ scales) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
   constexpr int NB = (K + 31) / 32;
   constexpr int SC_STRIDE = (NB + 3) / 4 * 4;
   const int row = blockIdx.x, tid = threadIdx.x;
@@ -839,6 +843,325 @@ __global__ void __launch_bounds__(NT, 2) wgemm_mxfp8_kernel(const GemmArgs g) {
 }
 
 // =================================================================================================
+// Datacenter Blackwell (sm_100a / sm_103a) tcgen05 block-scaled UMMA kernels
+// =================================================================================================
+constexpr int SM100_NT = 128;  // 4 warps matching tcgen05.ld.32x32b
+
+template <int FMT, int K, int TM, int TN_>
+struct Sm100Cfg {
+  static constexpr bool NV = (FMT == FMT_NVFP4);
+  static constexpr int M_CHUNK = (TM == 256) ? 128 : TM;
+  static constexpr int HALVES = (TM == 256) ? 2 : 1;
+  static constexpr bool SWAP = (M_CHUNK < 128);
+  static constexpr int UMMA_M = 128;
+  static constexpr int UMMA_N = SWAP ? M_CHUNK : TN_;
+  static constexpr int CODE_ROW = NV ? K / 2 : K;
+  static constexpr int SCALE_ROW = NV ? K / 16 : (K + 31) / 32;
+  static constexpr int A_SCALE_STRIDE = NV ? SCALE_ROW : ((SCALE_ROW + 3) / 4 * 4);
+  static constexpr int STEP_K = NV ? 64 : 128;
+  static constexpr int SUBS = NV ? 1 : 4;  // 32-byte K slices (SWIZZLE_32B)
+  static constexpr int STAGES = NV ? 4 : 2;
+  static constexpr int N_STEPS = (K + STEP_K - 1) / STEP_K;
+  static constexpr int A_STAGE_BYTES = SUBS * UMMA_M * 32;
+  static constexpr int B_STAGE_BYTES = SUBS * UMMA_N * 32;
+  static constexpr int SF_BYTES = 512;  // 32x16B UTCCP atom (128 rows x 4 scale blocks)
+  static constexpr int STAGE_BYTES = A_STAGE_BYTES + B_STAGE_BYTES + 2 * SF_BYTES;
+  static constexpr int DATA_SMEM = STAGES * STAGE_BYTES;
+  static constexpr int SMEM = DATA_SMEM + 128;  // trailing 128B for mbarriers + TMEM handle + flag
+  static constexpr uint32_t TMEM_COLS = 256;
+  static_assert(K % 16 == 0 && (UMMA_N % 8 == 0) && UMMA_N <= 128 && SMEM <= 220 * 1024);
+};
+
+template <int FMT, Mode MODE, int K, int TM, int TN_, int I>
+__global__ void __launch_bounds__(SM100_NT, 2) wgemm_sm100_kernel(const GemmArgs g) {
+#if INGINE_ARCH_TCGEN05
+  using C = Sm100Cfg<FMT, K, TM, TN_>;
+  constexpr int NE = MODE == Mode::Up ? 2 * I : kHidden;
+  constexpr int NTILES_N = (NE + TN_ - 1) / TN_;
+  constexpr int COLS = TN_ / 2;
+
+  int tile_idx, n_tile;
+  if (!gemm_tile<MODE, NTILES_N>(g, tile_idx, n_tile)) return;
+  const int4 tile = g.w.tiles[tile_idx];
+  const int e = tile.x, pb = tile.y, n = tile.z;
+  if (n <= 0) return;
+
+  extern __shared__ __align__(256) uint8_t smem[];
+  auto* mbar = reinterpret_cast<uint64_t*>(smem + C::DATA_SMEM);
+  auto* tmem_slot = reinterpret_cast<uint32_t*>(smem + C::DATA_SMEM + 64);
+  auto* is_last_cta = reinterpret_cast<int*>(smem + C::DATA_SMEM + 68);
+
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int n0 = n_tile * TN_;
+  const uint8_t* w_base = g.codes + (size_t(e) * NE + n0) * C::CODE_ROW;
+  const uint8_t* wsc_base = g.scales + (size_t(e) * NE + n0) * C::SCALE_ROW;
+
+  if (tid < C::STAGES) tcgen05::mbar_init(&mbar[tid], 1);
+  if (warp == 0) {
+    tcgen05::tmem_alloc(tmem_slot, C::TMEM_COLS);
+    tcgen05::tmem_relinquish_alloc_permit();
+  }
+  __syncthreads();
+  const uint32_t tmem_base = *tmem_slot;
+
+  uint32_t phase_mask = 0u;
+  uint32_t pending_mask = 0u;
+  int issued = 0;
+
+  for (int half = 0; half < C::HALVES; ++half) {
+    const int pb_half = pb + half * C::M_CHUNK;
+    const int n_half = min(C::M_CHUNK, max(0, n - half * C::M_CHUNK));
+    if (n_half <= 0) continue;
+
+    auto a_row_id = [&](int r) { return (MODE == Mode::Up) ? g.w.pair_token[pb_half + r] : (pb_half + r); };
+
+    auto stage_step = [&](int step, int s) {
+      uint8_t* st = smem + s * C::STAGE_BYTES;
+      uint8_t* sa = st;
+      uint8_t* sb = sa + C::A_STAGE_BYTES;
+      uint8_t* sfa = sb + C::B_STAGE_BYTES;
+      uint8_t* sfb = sfa + C::SF_BYTES;
+
+      auto load_codes = [&](uint8_t* dst, int rows, bool is_weight) {
+        constexpr int total_chunks = C::SUBS * 2;  // 16-byte chunks per row per step
+        const int total = rows * total_chunks;
+        for (int idx = tid; idx < total; idx += SM100_NT) {
+          const int r = idx / total_chunks;
+          const int c16 = idx % total_chunks;
+          const int sub = c16 >> 1;
+          const int c2 = c16 & 1;
+          const int byte_off = step * (C::SUBS * 32) + c16 * 16;
+          const bool live = is_weight ? (n0 + r < NE) : (r < n_half);
+          const uint8_t* src_row = is_weight
+              ? (w_base + size_t(live ? r : 0) * C::CODE_ROW)
+              : (g.w.a_codes + size_t(live ? a_row_id(r) : 0) * C::CODE_ROW);
+          detail::stage_sector<C::CODE_ROW>(
+              dst + sub * (rows * 32) + tcgen05::swz32(r, c2), src_row, byte_off, live);
+        }
+      };
+
+      auto load_scales = [&](uint8_t* dst, int rows, bool is_weight) {
+        // One thread per logical row 0..127 writes one 4-byte word into the 512B UTCCP atom.
+        const int r = tid;
+        uint32_t word = 0u;
+        const bool live = (r < rows) && (is_weight ? (n0 + r < NE) : (r < n_half));
+        if (live) {
+          const uint8_t* sc_row = is_weight
+              ? (wsc_base + size_t(r) * C::SCALE_ROW)
+              : (g.w.a_scales + size_t(a_row_id(r)) * C::A_SCALE_STRIDE);
+          const int sf0 = step * 4;
+          if (is_weight) {
+            word = detail::scale_word<C::SCALE_ROW, 4>(sc_row, sf0);
+          } else {
+#pragma unroll
+            for (int b = 0; b < 4; ++b) {
+              if (sf0 + b < C::SCALE_ROW) word |= uint32_t(__ldg(sc_row + sf0 + b)) << (8 * b);
+            }
+          }
+        }
+        *reinterpret_cast<uint32_t*>(dst + tcgen05::sf_smem_byte(r, 0)) = word;
+      };
+
+      load_codes(sa, C::UMMA_M, C::SWAP);
+      load_codes(sb, C::UMMA_N, !C::SWAP);
+      load_scales(sfa, C::UMMA_M, C::SWAP);
+      load_scales(sfb, C::UMMA_N, !C::SWAP);
+      cp_commit();
+    };
+
+    for (int step = 0; step < C::N_STEPS; ++step) {
+      const int s = issued % C::STAGES;
+      const uint32_t sbit = 1u << s;
+      if (pending_mask & sbit) {
+        tcgen05::mbar_wait(&mbar[s], (phase_mask >> s) & 1u);
+        phase_mask ^= sbit;
+        pending_mask &= ~sbit;
+      }
+      stage_step(step, s);
+      cp_wait<0>();
+      __syncthreads();
+      tcgen05::fence_async_smem();
+
+      if (warp == 0 && tcgen05::elect_one()) {
+        uint8_t* st = smem + s * C::STAGE_BYTES;
+        uint8_t* sa = st;
+        uint8_t* sb = sa + C::A_STAGE_BYTES;
+        uint8_t* sfa = sb + C::B_STAGE_BYTES;
+        uint8_t* sfb = sfa + C::SF_BYTES;
+        const uint32_t tmem_sfa = tcgen05::tmem_addr(tmem_base + 128u + uint32_t(s) * 8u);
+        const uint32_t tmem_sfb = tcgen05::tmem_addr(tmem_base + 128u + uint32_t(s) * 8u + 4u);
+        tcgen05::cp_sf_32x128b(tmem_sfa, tcgen05::make_smem_desc_utccp(tcgen05::to_smem_u32(sfa)));
+        tcgen05::cp_sf_32x128b(tmem_sfb, tcgen05::make_smem_desc_utccp(tcgen05::to_smem_u32(sfb)));
+
+        if constexpr (C::NV) {
+          const uint64_t da = tcgen05::make_smem_desc_k_sw32(tcgen05::to_smem_u32(sa));
+          const uint64_t db = tcgen05::make_smem_desc_k_sw32(tcgen05::to_smem_u32(sb));
+          constexpr uint32_t idesc = tcgen05::make_idesc_nvfp4(C::UMMA_M, C::UMMA_N);
+          tcgen05::mma_nvfp4(tmem_base, da, db, idesc, tmem_sfa, tmem_sfb, step > 0);
+        } else {
+#pragma unroll
+          for (int sub = 0; sub < C::SUBS; ++sub) {
+            if (step * C::STEP_K + sub * 32 >= K) break;
+            const uint64_t da =
+                tcgen05::make_smem_desc_k_sw32(tcgen05::to_smem_u32(sa + sub * (C::UMMA_M * 32)));
+            const uint64_t db =
+                tcgen05::make_smem_desc_k_sw32(tcgen05::to_smem_u32(sb + sub * (C::UMMA_N * 32)));
+            const uint32_t idesc = tcgen05::make_idesc_mxfp8(C::UMMA_M, C::UMMA_N, uint32_t(sub), uint32_t(sub));
+            tcgen05::mma_mxfp8(tmem_base, da, db, idesc, tmem_sfa, tmem_sfb, step > 0 || sub > 0);
+          }
+        }
+        tcgen05::commit(&mbar[s]);
+      }
+      pending_mask |= sbit;
+      ++issued;
+    }
+
+    // Drain every committed stage so TMEM D is complete and SMEM is safe to reuse for the epilogue.
+#pragma unroll
+    for (int s = 0; s < C::STAGES; ++s) {
+      const uint32_t sbit = 1u << s;
+      if (pending_mask & sbit) {
+        tcgen05::mbar_wait(&mbar[s], (phase_mask >> s) & 1u);
+        phase_mask ^= sbit;
+        pending_mask &= ~sbit;
+      }
+    }
+    __syncthreads();
+    tcgen05::fence_after_thread_sync();
+
+    auto* activated = reinterpret_cast<uint16_t*>(smem);
+    const float w_fac = C::NV ? __ldg(g.factors + e) : 1.f;
+
+    if constexpr (!C::SWAP) {
+      // UMMA_M = 128 token rows, UMMA_N = TN_ weight columns.
+      const int row = warp * 32 + lane;
+      const bool row_live = row < n_half;
+      const float scale_out = (C::NV && row_live) ? w_fac * __ldg(g.w.a_factors + a_row_id(row)) : 1.f;
+#pragma unroll
+      for (int c0 = 0; c0 < TN_; c0 += 8) {
+        float v[8];
+        tcgen05::ld_32x32b_x8(v, tcgen05::tmem_addr(tmem_base + uint32_t(c0), uint32_t(warp * 32)));
+        tcgen05::wait_ld();
+        if (!row_live) continue;
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+          const int cl = c0 + 2 * p;
+          const float x0 = C::NV ? v[2 * p] * scale_out : v[2 * p];
+          const float x1 = C::NV ? v[2 * p + 1] * scale_out : v[2 * p + 1];
+          if constexpr (MODE == Mode::Up) {
+            const float gt = round_bf16(x0), u = round_bf16(x1);
+            const float sig = 1.f / (1.f + __expf(-gt));
+            const float act = __fmul_rn(__fmul_rn(softcap(gt, 4.f), sig), softcap(u, 25.f));
+            const uint16_t bits = f2bf_bits(act);
+            if (C::NV || g.mx_codes) activated[row * COLS + cl / 2] = bits;
+            else if (n0 + cl < NE) g.out[size_t(pb_half + row) * I + (n0 + cl) / 2] = bits;
+          } else {
+            if (n0 + cl < NE) store_down<MODE>(g, pb_half + row, n0 + cl, x0, x1);
+          }
+        }
+      }
+    } else {
+      // SWAP: UMMA_M = 128 weight rows (TN_ = 128), UMMA_N = 32 token columns (M_CHUNK = 32).
+      const int rw = warp * 32 + lane;
+      const bool w_live = n0 + rw < NE;
+#pragma unroll
+      for (int t0 = 0; t0 < C::M_CHUNK; t0 += 8) {
+        float v[8];
+        tcgen05::ld_32x32b_x8(v, tcgen05::tmem_addr(tmem_base + uint32_t(t0), uint32_t(warp * 32)));
+        tcgen05::wait_ld();
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          const int t = t0 + j;
+          if (t >= n_half) break;
+          const float scale_out = C::NV ? w_fac * __ldg(g.w.a_factors + a_row_id(t)) : 1.f;
+          const float val = C::NV ? v[j] * scale_out : v[j];
+          const float partner = __shfl_xor_sync(0xffffffffu, val, 1);
+          if ((lane & 1) == 0) {
+            if constexpr (MODE == Mode::Up) {
+              uint16_t bits = 0u;
+              if (w_live) {
+                const float gt = round_bf16(val), u = round_bf16(partner);
+                const float sig = 1.f / (1.f + __expf(-gt));
+                const float act = __fmul_rn(__fmul_rn(softcap(gt, 4.f), sig), softcap(u, 25.f));
+                bits = f2bf_bits(act);
+              }
+              if (C::NV || g.mx_codes) activated[t * COLS + rw / 2] = bits;
+              else if (w_live) g.out[size_t(pb_half + t) * I + (n0 + rw) / 2] = bits;
+            } else if (w_live) {
+              store_down<MODE>(g, pb_half + t, n0 + rw, val, partner);
+            }
+          }
+        }
+      }
+    }
+    tcgen05::fence_before_thread_sync();
+
+    if constexpr (MODE == Mode::Up) {
+      if constexpr (C::NV) {
+        __syncthreads();
+        for (int i = tid * 8; i < n_half * COLS; i += SM100_NT * 8) {
+          if (n0 / 2 + i % COLS >= I) continue;
+          auto* dst = g.out + size_t(pb_half + i / COLS) * I + n0 / 2 + i % COLS;
+          *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(activated + i);
+        }
+      } else if (g.mx_codes) {
+        __syncthreads();
+        constexpr int nb = (I + 31) / 32;
+        constexpr int scale_stride = ((nb + 3) / 4) * 4;
+        for (int i = tid * 4; i < n_half * COLS; i += SM100_NT * 4) {
+          const uint2 v2 = *reinterpret_cast<const uint2*>(activated + i);
+          const float a = bf_lo(v2.x), b = bf_hi(v2.x), c = bf_lo(v2.y), d = bf_hi(v2.y);
+          float amax = fmaxf(fmaxf(fabsf(a), fabsf(b)), fmaxf(fabsf(c), fabsf(d)));
+          const unsigned group = 0xffu << (lane & ~7);
+#pragma unroll
+          for (int delta = 4; delta; delta >>= 1)
+            amax = fmaxf(amax, __shfl_xor_sync(group, amax, delta, 8));
+          const int ex = mx_exp(amax);
+          const float inv = mx_inv(ex);
+          const int pair = pb_half + i / COLS, col = n0 / 2 + i % COLS;
+          if (col >= I) continue;
+          *reinterpret_cast<uint32_t*>(g.mx_codes + size_t(pair) * I + col) =
+              cvt_e4m3x4(a * inv, b * inv, c * inv, d * inv);
+          if ((lane & 7) == 0) {
+            uint8_t* sc_row = g.mx_scales + size_t(pair) * scale_stride;
+            const int b_idx = col / 32;
+            sc_row[b_idx] = uint8_t(ex + 127);
+            if constexpr (scale_stride > nb) {
+              if (b_idx == nb - 1) {
+                for (int p = nb; p < scale_stride; ++p) sc_row[p] = 0;
+              }
+            }
+          }
+        }
+      }
+      __syncthreads();
+    } else if constexpr (C::HALVES > 1) {
+      __syncthreads();
+    }
+  }
+
+  if constexpr (MODE == Mode::Up && C::NV) {
+    if (g.nvfp4_tile_done) {
+      static_assert((SM100_NT / 32) * I * sizeof(uint16_t) <= C::DATA_SMEM);
+      if (tid == 0) {
+        unsigned prev;
+        asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                     : "=r"(prev) : "l"(g.nvfp4_tile_done + tile_idx) : "memory");
+        *is_last_cta = (prev + 1 == NTILES_N);
+      }
+      __syncthreads();
+      if (*is_last_cta) quantize_nvfp4_tile<I, SM100_NT / 32>(g, smem, pb, n);
+    }
+  }
+
+  __syncthreads();
+  if (warp == 0) tcgen05::tmem_dealloc(tmem_base, C::TMEM_COLS);
+#else
+  (void)g;
+#endif
+}
+
+// =================================================================================================
 // BF16 dequant-on-the-fly fallback
 // =================================================================================================
 template <int FMT, int K, int TM>
@@ -1078,10 +1401,24 @@ void ensure_wgemm_smem(const char* what) {
   }
 }
 
+bool sm100_native_available() {
+  return tcgen05::kernel_ready(wgemm_sm100_kernel<FMT_NVFP4, Mode::Up, kHidden, 128, 128, kInter>);
+}
+
+bool native_hardware_available() {
+  return tcgen05::device_is_sm120_plus() || sm100_native_available();
+}
+
 template <int FMT, Mode MODE, int K, int TM, int TN_, int I>
 void launch_native(const GemmArgs& g, int row_tiles, cudaStream_t stream) {
   constexpr int NE = MODE == Mode::Up ? 2 * I : kHidden;
   const int grid = ((NE + TN_ - 1) / TN_) * row_tiles;
+  if (sm100_native_available()) {
+    constexpr int SMEM = Sm100Cfg<FMT, K, TM, TN_>::SMEM;
+    ensure_wgemm_smem<wgemm_sm100_kernel<FMT, MODE, K, TM, TN_, I>, SMEM>("prefill wgemm sm100");
+    wgemm_sm100_kernel<FMT, MODE, K, TM, TN_, I><<<grid, SM100_NT, SMEM, stream>>>(g);
+    return;
+  }
   if constexpr (FMT == FMT_NVFP4) {
     auto launch = [&]<int ScaleSteps>() {
       constexpr int SMEM = Nvfp4Cfg<K, TM, TN_, ScaleSteps>::SMEM;
@@ -1127,11 +1464,13 @@ void launch_row_tiles(const GemmArgs& g, int tm, int row_tiles, bool use_native,
 }
 
 bool native_mx(const MoeWork& w) {
+  if (!native_hardware_available()) return false;
   const MmaBackend backend = w.force_native ? MmaBackend::Native : select_backend();
   return w.a_codes && w.a_scales && (backend == MmaBackend::Native || backend == MmaBackend::Mxfp8Only);
 }
 
 bool native_nvfp4(const MoeWork& w) {
+  if (!native_hardware_available()) return false;
   const MmaBackend backend = w.force_native ? MmaBackend::Native : select_backend();
   return w.a_codes && w.a_scales && w.a_factors && (backend == MmaBackend::Native || backend == MmaBackend::Nvfp4Only);
 }

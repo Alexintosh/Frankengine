@@ -16,3 +16,6 @@ ingine_add_test(NAME kernels_batch SOURCES test_batch.cpp
 
 ingine_add_test(NAME kernels_batch_reject_tp2 SOURCES test_batch_reject_tp2.cpp
   LIBS ingine_kernels_batch GPU TIMEOUT 120)
+
+ingine_add_test(NAME kernels_tcgen05_desc SOURCES test_tcgen05_desc.cpp
+  LIBS ingine_kernels_common TIMEOUT 30)

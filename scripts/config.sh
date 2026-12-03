@@ -107,6 +107,56 @@ case "${FRANK_PROFILE:-}" in
     BATCH_DFLASH2_SHORTLIST=1
     BATCH_TC_MOE=0
     ;;
+  b200)
+    BUILD_DIR="$REPO_ROOT/engine/native/build-100a"
+    if [[ ! -x "$BUILD_DIR/apps/serve/ingine-serve" && -x "$REPO_ROOT/engine/native/build-103a/apps/serve/ingine-serve" ]]; then
+      BUILD_DIR="$REPO_ROOT/engine/native/build-103a"
+    fi
+    MAX_CTX=1048576
+    MAX_BATCH=128
+    MAX_QUEUE=256
+    BATCH_CTX=32768
+    PREFILL_CHUNK=8192
+    PREFILL_FUSED_COMBINE="auto"
+    VISION=1
+    PARK_MB=4096
+    DENSE_FP8=1
+    KV_FP8=1
+    KV_RING_FP8=0
+    KV_Q4=0
+    HEAD_NVFP4=1
+    DRAFT_NVFP4=1
+    DENSE_PICO12=0
+    CERT_HEAD=0
+    BATCH_DFLASH2_SHORTLIST=1
+    BATCH_TC_MOE=1
+    BATCH_TC_MOE_MIN_T=128
+    BATCH_TC_MOE_TILE=128
+    ;;
+  b200-exact)
+    BUILD_DIR="$REPO_ROOT/engine/native/build-100a"
+    if [[ ! -x "$BUILD_DIR/apps/serve/ingine-serve" && -x "$REPO_ROOT/engine/native/build-103a/apps/serve/ingine-serve" ]]; then
+      BUILD_DIR="$REPO_ROOT/engine/native/build-103a"
+    fi
+    MAX_CTX=1048576
+    MAX_BATCH=64
+    MAX_QUEUE=128
+    BATCH_CTX=32768
+    PREFILL_CHUNK=8192
+    PREFILL_FUSED_COMBINE="auto"
+    VISION=1
+    PARK_MB=4096
+    DENSE_FP8=0
+    KV_FP8=0
+    KV_RING_FP8=0
+    KV_Q4=0
+    HEAD_NVFP4=0
+    DRAFT_NVFP4=1
+    DENSE_PICO12=1
+    CERT_HEAD=1
+    BATCH_DFLASH2_SHORTLIST=1
+    BATCH_TC_MOE=0
+    ;;
   rtx-pro-6000)
     BUILD_DIR="$REPO_ROOT/engine/native/build-120a"
     MAX_CTX=262144

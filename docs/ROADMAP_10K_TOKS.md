@@ -6,7 +6,7 @@
 
 > **Central North Star (Goal B):** **`10,000 tok/s` single-stream (`c = 1`, `<= 100 us/token`)** on `thinkingmachines/Inkling-2-Mini` (`30B-A3.6B` Looped MoE, 48 layer visits/token) running on **`8x B200 NVLink 5`** (or higher-bandwidth fabric), grounded in real measurements from **`1x DGX Spark (GB10)`**, **`2x DGX Spark (TP=2 RoCEv2)`**, and **`1x RTX PRO 6000 Blackwell (96 GB)`**.
 >
-> **Last updated:** 2026-12-01 (Step 3 merged: `S2.1` `TP in {1, 2, 4, 8}` + `S2.2` `NvlsBackend` / `P2PBackend` / `loopback` pre-flight verified on GB10 at `$0` B200 cost)
+> **Last updated:** 2026-12-03 (`S1.1` `sm_100a` / `sm_103a` `tcgen05` UMMA kernel ports + `1x B200` bring-up scripts merged: `sm_100a` SASS verified with `0` spills and `GB10` `compute-sanitizer` 0-error verified at `$0` B200 cost)
 
 ---
 
@@ -30,7 +30,7 @@ Always separate **single-stream latency throughput (Central North Star)** from *
 |---|---|---|---|
 | **Stage 0 (`T_fixed` & `sm_120a` `c=1`)** | **`[DONE - Merged @ efddfd9]`** | `S0.1/0.2/0.3` R1-R3 + `DRAFT-01..04` + `S0.3b` PDL hoisting (`-35..-36 us/verify`, `0` variance) + `S0.3c` `PromptLookupIndex` (`+1.9%` copy, `0` regr.) merged. `1x PRO 6000`: `ALL 73` `438.3` geo, `Thinking c=1` `455.0`, Code `c=1` **`732.5 tok/s`**. | Optional: single-weight-read `M=16` `gemv`/`gates` + `S0.4` solo `M=15` warp-GEMV top-16. |
 | **Prefill & Batch (`Wave 3 + 4 + 4.5`)** | **`[DONE - Merged @ 6536cdd]`** | Lossless prefill **`37,524 tok/s`** (`1x PRO 6000`) & **`6,667 tok/s`** (`1x GB10`, beats TensorFold v3 across `8K..128K`); Wave 3B/3C `BatchDFlash2` `58%` graph hit, **`4,106 tok/s`** (`c=64`). Accelerates `S3.1` rollout collection `~2x`. | Follow-up batch item: bucketize `BatchDecoder` graphs (`81/115` bypasses at `c=64`). |
-| **Stage 1 (`1x B200` `sm_100a` `tcgen05`)** | **`[PARTIAL: S1.2 DONE, S1.1 TODO]`** | `S1.2` `BatchDFlash2` graph bucketing merged (`6536cdd`). | **`S1.1` (`$0` prep -> `1x B200`):** Port `wgemm`, `batch/moe`, `fp8_gemm`, `head_sample` to `sm_100a` `tcgen05.mma`. |
+| **Stage 1 (`1x B200` `sm_100a` `tcgen05`)** | **`[PRE-FLIGHT DONE - Ready for 1x B200]`** | `S1.2` `BatchDFlash2` graph bucketing merged (`6536cdd`). **`S1.1` (`tcgen05.cuh`, `wgemm`, `batch/moe`, `fp8_gemm`, `head_sample_nvfp4`, `b200`/`b200-exact` profiles, `serve_b200.sh`, `b200_bringup.sh`) compiled for `sm_100a` (`UTCOMMA`/`UTCQMMA`/`UTCHMMA`/`UTCCP`, `STACK:0`, `LOCAL:0`) + `kernels_tcgen05_desc` PASS + GB10 `compute-sanitizer` 0 errors!** | **Live `1x B200` bring-up:** run `./scripts/b200_bringup.sh` to validate `INGINE_SM100_TCGEN05=0` vs `1` parity and Goal A (`c=64..128 >= 10,000 tok/s`). |
 | **Stage 2 (`8x B200` `TP=8` + `NvlsBackend`)** | **`[PRE-FLIGHT DONE - GB10 Verified]`** | **`S2.1` (`TP in {1, 2, 4, 8}` across kernels, `TpRuntime`, `Decoder`, `Prefiller`, `BatchDecoder`, `DFlash2`, `TpControl`, uneven `200,058` vocab, `L20-23` MXFP8 `160/128` split, odd TP=8 projection rows) & `S2.2` (`NvlsBackend` `multimem` + `P2PBackend` + `loopback`, optional `libibverbs`, `sm_100a`/`sm_121a`) implemented and verified on GB10 (`compute-sanitizer` 0 errors, `$0` B200 cost)!** | **Live `8x B200` bring-up:** benchmark `NvlsBackend` AR latency (`< 2.5 us`), `TP=8` `c=1` round time (`<= 0.80 ms`), and `33/33` golden parity. |
 | **Stage 3 (`DFlash2-G15`, `BLOCK=16`)** | **`[ENGINE S3.2 DONE @ efddfd9; S3.1 PILOT MERGED]`** | **`S3.2` engine `BLOCK=16` (`--spec-widths wide16`, `240`-edge selector, `M=16` `attn`/`moe`/`dense`/`head` live on `Inkling-2-Mini`, `+40 MB` VRAM, `0` spills) MERGED!** `Looped2LDFlash2` pilot merged (`30a662f`). | **`S3.1` (`1x B200`, ~6-10h):** Full `15M-30M` token `tv_accept` distillation (`lr=2e-4..5e-4`, `15K-30K` steps) to prove `alpha+1 >= 8.5`. |
 | **Stage 4 (`Persistent Loop-Core Megakernel`)** | **`[TODO - 8x B200 Sprint]`** | Roofline & microsecond budget locked (`120 us -> < 40 us` visit overhead). | **`S4.1`:** Persistent `sm_100a` megakernel for `layers 6..17 x 3` with inline `multimem` NVLS reductions. |
@@ -132,12 +132,14 @@ Every stage has an objective **Go/No-Go gate** on cheaper hardware before spendi
 
 ---
 
-### Stage 1 - Goal A (`10,000+ tok/s` Aggregate) on `1x B200` (`sm_100a`) `[PARTIAL]`
+### Stage 1 - Goal A (`10,000+ tok/s` Aggregate) on `1x B200` (`sm_100a`) `[PRE-FLIGHT DONE - Ready for 1x B200]`
 - **Supporting Prefill Foundation (`[DONE]` - Wave 4 `2caf3f0` + Wave 4.5 `f8b10a2`):**
   - 100% lossless prefill acceleration merged: fused loop gates + FP8 MMA sliding attention + fused post-conv (`4.5A`) + fused NVFP4 MoE act-quant with hardware `discard.global.L2` `CCTL.E.RML2` (`4.5B`) + 1-barrier double-buffered sliding attention (`4.5C`).
   - Verified **`37,524 tok/s`** (`8K`) / **`26,786 tok/s`** (`128K`) on `1x RTX PRO 6000` (`+27%` vs pre-Wave 4) and **`6,667 tok/s`** (`8K`) / **`4,891 tok/s`** (`128K`) on `1x GB10` (**beating TensorFold v3 across all 8K-128K**). Also cuts `S3.1` rollout generation time `~2x`.
-- **`S1.1` (`[TODO]` - `$0` Code Prep -> `1x B200` Bring-Up) - `sm_100a` `tcgen05` Native Blackwell Kernels:**
-  - Port `wgemm.cu`, `batch/moe.cu`, `fp8_gemm.cu`, and `head_sample_nvfp4` to `sm_100a` `tcgen05.mma` + TMA multicast (148 SMs, 8 TB/s HBM3e, 228 KiB SMEM/SM).
+- **`S1.1` (`[PRE-FLIGHT DONE]` - `sm_100a` SASS Verified, Ready for `1x B200`) - `sm_100a` / `sm_103a` `tcgen05` Native Blackwell Kernels:**
+  - Added `kernels/common/tcgen05.cuh` (CUTLASS-verified SMEM/instruction descriptors, CuTe `Swizzle<B,4,3>` helpers, `SfKMajorAtom` scale layout, TMEM alloc/dealloc/cp/mma/ld/fence PTX wrappers, cached per-device dispatch, `INGINE_SM100_TCGEN05=auto|1|0` kill switch) + host-side `kernels_tcgen05_desc` bitfield test.
+  - Ported all 4 hot GEMM kernels to `sm_100a`/`sm_103a` `tcgen05` UMMA: `prefill/wgemm.cu` (NVFP4/MXFP8 block-scaled `UTCOMMA`/`UTCQMMA`, fused SwiGLU/quant/DownCombine, clean BF16 fallback when disabled), `batch/moe.cu` (`128x{16,32}` NVFP4/MXFP8 `UTCOMMA`/`UTCQMMA` across all 6 TP widths + PDL), `prefill/fp8_gemm.cu` (`128x128` FP8 `UTCQMMA` with `SWIZZLE_64B`), and `batch/dense.cu::head_sample_nvfp4` (`128x64` BF16 `UTCHMMA` with `SWIZZLE_128B` and exact `decode_e2m1_byte_scaled`). Verified `STACK:0`, `LOCAL:0` in `sm_100a` SASS across all 4 modules and 0 errors under GB10 `compute-sanitizer --tool memcheck`.
+  - Added `b200` (`MAX_CTX=1M`, `MAX_BATCH=128`, `BATCH_CTX=32K`, `BATCH_TC_MOE=1`) and `b200-exact` profiles in `scripts/config.sh`, `scripts/serve_b200.sh`, and one-command `scripts/b200_bringup.sh`.
 - **`S1.2` (`[DONE]` - Wave 3 `6536cdd`) - High-Concurrency `BatchDecoder` & `BatchDFlash2` Graph Bucketing:**
   - Wave 3B (`GATE/SMS auto`, `+4.3..6.6%` `c=16..32`) and Wave 3C (`BatchDFlash2` graph bucketing: `58%` graph hit rate, `1.8 ms/step` draft, **`4,106 tok/s`** at `c=64` on `1x PRO 6000`) merged.
   - *Next batch polish (`S1.2b`):* Bucketize `BatchDecoder` verify graphs (currently bypassed on `81/115` steps at `c=64` on PRO 6000).

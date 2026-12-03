@@ -4,10 +4,12 @@
 // a_scale[m] * b_scale[n] applied in FP32 registers before a single final store (BF16 or FP32).
 // Eliminates dequant_rows weight expansion, runs at ~150 TFLOP/s on GB10 (zero K-loop scale traffic),
 // and supports every TP=1 and TP=2 shape (N = 8600, 6552, 4300, 3276, 2304, 1024, 512, 32, 16; any M >= 1).
+#include "kernels/common/tcgen05.cuh"
 #include "kernels/prefill/common.cuh"
 #include "kernels/prefill/prefill.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <charconv>
 #include <cstring>
@@ -451,6 +453,181 @@ fp8_gemm_small_kernel(const uint8_t* __restrict__ A, const float* __restrict__ a
   }
 }
 
+// Datacenter Blackwell (sm_100a / sm_103a) tcgen05 UMMA 128x128 FP8 E4M3 GEMM with fused OUTER_VEC_32F scaling.
+// 128 threads (4 warps), BM=128, BN=128, BK=64, STAGES=3, SWIZZLE_64B SMEM, 128 TMEM columns.
+struct Fp8Sm100Cfg {
+  static constexpr int BM = 128;
+  static constexpr int BN = 128;
+  static constexpr int BK = 64;
+  static constexpr int STAGES = 3;
+  static constexpr int GROUP_M = 8;
+  static constexpr int THREADS = 128;
+  static constexpr int A_STAGE_BYTES = BM * BK;          // 8192 (multiple of 512 for SWIZZLE_64B)
+  static constexpr int B_STAGE_BYTES = BN * BK;          // 8192 (multiple of 512 for SWIZZLE_64B)
+  static constexpr int A_TOTAL_BYTES = STAGES * A_STAGE_BYTES;  // 24576
+  static constexpr int B_TOTAL_BYTES = STAGES * B_STAGE_BYTES;  // 24576
+  static constexpr int CTRL_OFFSET = A_TOTAL_BYTES + B_TOTAL_BYTES;  // 49152
+  static constexpr int SMEM_BYTES = CTRL_OFFSET + 128;               // 49280
+  static constexpr uint32_t TMEM_COLS = 128;
+};
+
+template <bool C_FP32>
+__global__ void __launch_bounds__(Fp8Sm100Cfg::THREADS, 2)
+fp8_gemm_sm100_128x128_kernel(const uint8_t* __restrict__ A, const float* __restrict__ a_scale, int lda,
+                              const uint8_t* __restrict__ B, const float* __restrict__ b_scale, int ldb,
+                              void* __restrict__ C, int ldc, int M, int N, int K) {
+#if INGINE_ARCH_TCGEN05
+  using Cfg = Fp8Sm100Cfg;
+  extern __shared__ __align__(512) uint8_t smem[];
+
+  const int m_tiles = (M + Cfg::BM - 1) / Cfg::BM;
+  const int n_tiles = (N + Cfg::BN - 1) / Cfg::BN;
+  const int linear = blockIdx.x;
+  const int gm = min(Cfg::GROUP_M, m_tiles);
+  const int tpg = gm * n_tiles;
+  const int gid = linear / tpg;
+  const int first_m = gid * gm;
+  const int cur_gm = min(gm, m_tiles - first_m);
+  const int rem = linear - gid * tpg;
+  const int m0 = (first_m + (rem % cur_gm)) * Cfg::BM;
+  const int n0 = (rem / cur_gm) * Cfg::BN;
+  if (m0 >= M || n0 >= N) return;
+
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  auto* mbar = reinterpret_cast<uint64_t*>(smem + Cfg::CTRL_OFFSET);
+  auto* tmem_base_smem = reinterpret_cast<uint32_t*>(smem + Cfg::CTRL_OFFSET + Cfg::STAGES * sizeof(uint64_t));
+
+  if (warp == 0) {
+    tcgen05::tmem_alloc(tmem_base_smem, Cfg::TMEM_COLS);
+    tcgen05::tmem_relinquish_alloc_permit();
+  }
+  if (tid == 0) {
+#pragma unroll
+    for (int s = 0; s < Cfg::STAGES; ++s) tcgen05::mbar_init(&mbar[s], 1u);
+  }
+  __syncthreads();
+  const uint32_t tmem_d = *tmem_base_smem;
+
+  constexpr uint32_t IDESC = tcgen05::make_idesc_f8_e4m3(Cfg::BM, Cfg::BN);
+  const int n_stages = K / Cfg::BK;
+
+  auto load_stage = [&](int stage, int ks) {
+    uint8_t* sa = smem + stage * Cfg::A_STAGE_BYTES;
+    uint8_t* sb = smem + Cfg::A_TOTAL_BYTES + stage * Cfg::B_STAGE_BYTES;
+    const int k_off = ks * Cfg::BK;
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+      const int idx = tid + u * Cfg::THREADS;
+      const int r = idx >> 2, c16 = idx & 3;
+      const bool va = (m0 + r) < M;
+      const bool vb = (n0 + r) < N;
+      const int swz = tcgen05::swz64(r, c16);
+      cp_async_16_z(sa + swz, va ? (A + size_t(m0 + r) * lda + k_off + c16 * 16) : A, va);
+      cp_async_16_z(sb + swz, vb ? (B + size_t(n0 + r) * ldb + k_off + c16 * 16) : B, vb);
+    }
+    asm volatile("cp.async.commit_group;\n");
+  };
+
+  const int preload = min(Cfg::STAGES - 1, n_stages);
+  for (int s = 0; s < preload; ++s) load_stage(s, s);
+
+  uint32_t pending_mask = 0u;
+  uint32_t phase_mask = 0u;
+
+  for (int ks = 0; ks < n_stages; ++ks) {
+    const int st = ks % Cfg::STAGES;
+    const int rem_in_flight = min(preload, n_stages - ks) - 1;
+    if (rem_in_flight == 1) asm volatile("cp.async.wait_group 1;\n");
+    else asm volatile("cp.async.wait_group 0;\n");
+    __syncthreads();
+    tcgen05::fence_async_smem();
+
+    if (warp == 0 && tcgen05::elect_one()) {
+      const uint32_t sa_base = tcgen05::to_smem_u32(smem + st * Cfg::A_STAGE_BYTES);
+      const uint32_t sb_base = tcgen05::to_smem_u32(smem + Cfg::A_TOTAL_BYTES + st * Cfg::B_STAGE_BYTES);
+#pragma unroll
+      for (int kk = 0; kk < 2; ++kk) {
+        const uint64_t desc_a = tcgen05::make_smem_desc_k_sw64(sa_base + static_cast<uint32_t>(kk * 32));
+        const uint64_t desc_b = tcgen05::make_smem_desc_k_sw64(sb_base + static_cast<uint32_t>(kk * 32));
+        tcgen05::mma_f8f6f4(tmem_d, desc_a, desc_b, IDESC, ks > 0 || kk > 0);
+      }
+      tcgen05::commit(&mbar[st]);
+    }
+    pending_mask |= (1u << st);
+
+    const int next = ks + preload;
+    if (next < n_stages) {
+      const int nst = next % Cfg::STAGES;
+      const uint32_t nbit = 1u << nst;
+      if (pending_mask & nbit) {
+        tcgen05::mbar_wait(&mbar[nst], (phase_mask >> nst) & 1u);
+        phase_mask ^= nbit;
+        pending_mask &= ~nbit;
+      }
+      load_stage(nst, next);
+    }
+  }
+
+#pragma unroll
+  for (int s = 0; s < Cfg::STAGES; ++s) {
+    const uint32_t sbit = 1u << s;
+    if (pending_mask & sbit) {
+      tcgen05::mbar_wait(&mbar[s], (phase_mask >> s) & 1u);
+      phase_mask ^= sbit;
+      pending_mask &= ~sbit;
+    }
+  }
+  __syncthreads();
+  tcgen05::fence_after_thread_sync();
+
+  const int r = m0 + warp * 32 + lane;
+  const float sa = (r < M) ? __ldg(a_scale + r) : 0.f;
+#pragma unroll
+  for (int c = 0; c < Cfg::BN; c += 8) {
+    float acc[8];
+    tcgen05::ld_32x32b_x8(acc, tcgen05::tmem_addr(tmem_d + static_cast<uint32_t>(c), static_cast<uint32_t>(warp * 32)));
+    tcgen05::wait_ld();
+    if (r < M) {
+#pragma unroll
+      for (int j = 0; j < 8; j += 2) {
+        const int col = n0 + c + j;
+        if (col < N) {
+          const float sb0 = __ldg(b_scale + col);
+          const float sb1 = (col + 1 < N) ? __ldg(b_scale + col + 1) : 0.f;
+          store_pair<C_FP32>(C, ldc, r, col, N, acc[j] * sa * sb0, acc[j + 1] * sa * sb1);
+        }
+      }
+    }
+  }
+
+  tcgen05::fence_before_thread_sync();
+  __syncthreads();
+  if (warp == 0) tcgen05::tmem_dealloc(tmem_d, Cfg::TMEM_COLS);
+#else
+  (void)A; (void)a_scale; (void)lda; (void)B; (void)b_scale; (void)ldb; (void)C; (void)ldc; (void)M; (void)N; (void)K;
+#endif
+}
+
+template <bool C_FP32>
+bool configure_fp8_sm100_smem() {
+  static std::atomic<uint64_t> configured_mask{0};
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  const uint64_t bit = uint64_t(1) << dev;
+  if ((configured_mask.load(std::memory_order_acquire) & bit) != 0) return true;
+  if (cudaFuncSetAttribute(fp8_gemm_sm100_128x128_kernel<C_FP32>,
+                           cudaFuncAttributeMaxDynamicSharedMemorySize,
+                           Fp8Sm100Cfg::SMEM_BYTES) == cudaSuccess) {
+    configured_mask.fetch_or(bit, std::memory_order_release);
+    return true;
+  }
+  (void)cudaGetLastError();
+  return false;
+}
+
 template <bool C_FP32>
 void launch_fp8_dense_gemm(const uint8_t* A, const float* a_scale, int lda,
                            const uint8_t* B, const float* b_scale, int ldb,
@@ -458,6 +635,11 @@ void launch_fp8_dense_gemm(const uint8_t* A, const float* a_scale, int lda,
   const bool keep_legacy_tiles = legacy || M >= 512 || M < 16 || N <= 64;
   const int tiles_128 = ((M + 127) / 128) * ((N + 127) / 128);
   if (keep_legacy_tiles ? (M > 64 && N > 64) : (tiles_128 >= sms)) {
+    if (tcgen05::kernel_ready(fp8_gemm_sm100_128x128_kernel<C_FP32>) && configure_fp8_sm100_smem<C_FP32>()) {
+      fp8_gemm_sm100_128x128_kernel<C_FP32><<<tiles_128, Fp8Sm100Cfg::THREADS, Fp8Sm100Cfg::SMEM_BYTES, stream>>>(
+          A, a_scale, lda, B, b_scale, ldb, C, ldc, M, N, K);
+      return;
+    }
     fp8_gemm_128x128_kernel<C_FP32><<<tiles_128, 256, 0, stream>>>(A, a_scale, lda, B, b_scale, ldb, C, ldc, M, N, K);
     return;
   }

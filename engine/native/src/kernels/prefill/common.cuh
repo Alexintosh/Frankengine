@@ -138,7 +138,7 @@ __device__ __forceinline__ int swz(int row, int chunk) {
   return row * (Chunks * 8) + ((chunk ^ (row & 7)) << 3);
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
 __device__ __forceinline__ uint32_t cvt_e4m3x4(float v0, float v1, float v2, float v3) {
   const __nv_fp8x2_storage_t lo = __nv_cvt_float2_to_fp8x2(make_float2(v0, v1), __NV_SATFINITE, __NV_E4M3);
   const __nv_fp8x2_storage_t hi = __nv_cvt_float2_to_fp8x2(make_float2(v2, v3), __NV_SATFINITE, __NV_E4M3);
@@ -153,7 +153,9 @@ __device__ __forceinline__ int mx_exp(float amax) {
 }
 
 __device__ __forceinline__ float mx_inv(int e) { return __int_as_float((127 - e) << 23); }
+#endif
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 template <int TidB>
 __device__ __forceinline__ void mma_nvfp4(float (&d)[4], const unsigned (&a)[4], unsigned b0, unsigned b1,
                                           unsigned sfa, unsigned sfb) {

@@ -3,10 +3,12 @@
 #include "kernels/common/l2.cuh"
 #include "kernels/common/nvfp4.cuh"
 #include "kernels/common/pico12.cuh"
+#include "kernels/common/tcgen05.cuh"
 
 #include <cuda_fp16.h>
 #include <math_constants.h>
 
+#include <atomic>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -1358,6 +1360,227 @@ void launch_nvfp4_small(const HeadKernelArgs<HeadNvfp4Args, Reject>& a, cudaStre
     throw std::runtime_error("batch head_sample_nvfp4 small: launch failed");
 }
 
+struct HeadNvfp4Sm100Cfg {
+  static constexpr int TM = 64;
+  static constexpr int TN = NVFP4_TILED_TN;  // 128 vocab rows = UMMA M
+  static constexpr int STAGES = 2;
+  static constexpr int THREADS = 128;
+  static constexpr int W_STAGE_BYTES = TN * BK * 2;          // 16384 (multiple of 1024 for SWIZZLE_128B)
+  static constexpr int A_STAGE_BYTES = TM * BK * 2;          // 8192  (multiple of 1024 for SWIZZLE_128B)
+  static constexpr int W_TOTAL_BYTES = STAGES * W_STAGE_BYTES;  // 32768
+  static constexpr int A_TOTAL_BYTES = STAGES * A_STAGE_BYTES;  // 16384
+  static constexpr int CTRL_OFFSET = W_TOTAL_BYTES + A_TOTAL_BYTES;  // 49152
+  static constexpr int SMEM_BYTES = CTRL_OFFSET + 128;               // 49280
+  static constexpr std::uint32_t TMEM_COLS = 64;                     // 128 vocab rows x 64 tokens
+};
+
+// Datacenter Blackwell (sm_100a / sm_103a) tcgen05 BF16 UMMA NVFP4 head + fused sampling.
+// Decodes NVFP4 weights with exact decode_e2m1_byte_scaled into SWIZZLE_128B BF16 SMEM tiles
+// overlapped with cp.async activation staging and tcgen05.mma.kind::f16 (M=128 vocab x N=64 tokens).
+__global__ void __launch_bounds__(HeadNvfp4Sm100Cfg::THREADS, 2)
+    head_nvfp4_sm100_kernel(const HeadNvfp4Args p) {
+#if INGINE_ARCH_TCGEN05
+  using Cfg = HeadNvfp4Sm100Cfg;
+  extern __shared__ __align__(1024) std::uint8_t smem[];
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int mtile = blockIdx.x, ntile = blockIdx.y;
+  const int m_rows = min(Cfg::TM, p.M - mtile * Cfg::TM);
+  const int n_rows = min(Cfg::TN, p.w.rows - ntile * Cfg::TN);
+  if (m_rows <= 0 || n_rows <= 0) return;
+
+  const __nv_bfloat16* A = p.A + std::size_t(mtile) * Cfg::TM * p.lda;
+  const std::uint8_t* Wc = p.w.codes + std::size_t(ntile) * Cfg::TN * (H / 2);
+  const std::uint8_t* Ws = p.w.scales + std::size_t(ntile) * Cfg::TN * (H / 16);
+  constexpr int nk = H / BK;
+  const float factor = p.w.outer_scale;
+
+  auto* mbar = reinterpret_cast<std::uint64_t*>(smem + Cfg::CTRL_OFFSET);
+  auto* tmem_base_smem =
+      reinterpret_cast<std::uint32_t*>(smem + Cfg::CTRL_OFFSET + Cfg::STAGES * sizeof(std::uint64_t));
+
+  if (warp == 0) {
+    tcgen05::tmem_alloc(tmem_base_smem, Cfg::TMEM_COLS);
+    tcgen05::tmem_relinquish_alloc_permit();
+  }
+  if (tid == 0) {
+#pragma unroll
+    for (int s = 0; s < Cfg::STAGES; ++s) tcgen05::mbar_init(&mbar[s], 1u);
+  }
+  __syncthreads();
+  const std::uint32_t tmem_d = *tmem_base_smem;
+
+  auto decode_w = [&](int stage, int kt) {
+    std::uint8_t* w_dst = smem + stage * Cfg::W_STAGE_BYTES;
+    const int q = tid & 3;
+    const int row_base = tid >> 2;
+#pragma unroll
+    for (int pass = 0; pass < 4; ++pass) {
+      const int row = pass * 32 + row_base;
+      uint4 d0{}, d1{};
+      if (row < n_rows) {
+        const uint2 raw =
+            __ldg(reinterpret_cast<const uint2*>(Wc + std::size_t(row) * (H / 2) + kt * 32 + q * 8));
+        const std::uint8_t sc_byte = __ldg(Ws + std::size_t(row) * (H / 16) + kt * 4 + q);
+        const std::uint32_t sc_h = nvfp4::f16x2_from_e4m3x2(std::uint16_t(sc_byte));
+        const __half2 sc_h2 = __low2half2(*reinterpret_cast<const __half2*>(&sc_h));
+        d0.x = decode_e2m1_byte_scaled(std::uint8_t(raw.x & 0xffu), sc_h2, factor);
+        d0.y = decode_e2m1_byte_scaled(std::uint8_t((raw.x >> 8) & 0xffu), sc_h2, factor);
+        d0.z = decode_e2m1_byte_scaled(std::uint8_t((raw.x >> 16) & 0xffu), sc_h2, factor);
+        d0.w = decode_e2m1_byte_scaled(std::uint8_t(raw.x >> 24), sc_h2, factor);
+        d1.x = decode_e2m1_byte_scaled(std::uint8_t(raw.y & 0xffu), sc_h2, factor);
+        d1.y = decode_e2m1_byte_scaled(std::uint8_t((raw.y >> 8) & 0xffu), sc_h2, factor);
+        d1.z = decode_e2m1_byte_scaled(std::uint8_t((raw.y >> 16) & 0xffu), sc_h2, factor);
+        d1.w = decode_e2m1_byte_scaled(std::uint8_t(raw.y >> 24), sc_h2, factor);
+      }
+      *reinterpret_cast<uint4*>(w_dst + tcgen05::swz128(row, q * 2)) = d0;
+      *reinterpret_cast<uint4*>(w_dst + tcgen05::swz128(row, q * 2 + 1)) = d1;
+    }
+  };
+
+  auto load_a = [&](int stage, int kt) {
+    std::uint8_t* a_dst = smem + Cfg::W_TOTAL_BYTES + stage * Cfg::A_STAGE_BYTES;
+#pragma unroll
+    for (int i = tid; i < Cfg::TM * 8; i += Cfg::THREADS) {
+      const int r = i >> 3, c = i & 7;
+      const bool ok = r < m_rows;
+      cp_async16(smem_addr(a_dst + tcgen05::swz128(r, c)), A + std::size_t(ok ? r : 0) * p.lda + kt * BK + c * 8, ok);
+    }
+  };
+
+  constexpr std::uint32_t IDESC = tcgen05::make_idesc_bf16(Cfg::TN, Cfg::TM);
+
+  decode_w(0, 0);
+  asm volatile("griddepcontrol.wait;\n" ::: "memory");
+  load_a(0, 0);
+  cp_commit();
+
+  std::uint32_t pending_mask = 0u;
+  std::uint32_t phase_mask = 0u;
+
+  for (int kt = 0; kt < nk; ++kt) {
+    const int st = kt & 1;
+    cp_wait<0>();
+    __syncthreads();
+    tcgen05::fence_async_smem();
+
+    if (warp == 0 && tcgen05::elect_one()) {
+      const std::uint32_t w_base = tcgen05::to_smem_u32(smem + st * Cfg::W_STAGE_BYTES);
+      const std::uint32_t a_base = tcgen05::to_smem_u32(smem + Cfg::W_TOTAL_BYTES + st * Cfg::A_STAGE_BYTES);
+#pragma unroll
+      for (int ks = 0; ks < 4; ++ks) {
+        const std::uint64_t desc_w = tcgen05::make_smem_desc_k_sw128(w_base + static_cast<std::uint32_t>(ks * 32));
+        const std::uint64_t desc_a = tcgen05::make_smem_desc_k_sw128(a_base + static_cast<std::uint32_t>(ks * 32));
+        tcgen05::mma_bf16(tmem_d, desc_w, desc_a, IDESC, kt > 0 || ks > 0);
+      }
+      tcgen05::commit(&mbar[st]);
+    }
+    pending_mask |= (1u << st);
+
+    if (kt + 1 < nk) {
+      const int nst = (kt + 1) & 1;
+      const std::uint32_t nbit = 1u << nst;
+      if (pending_mask & nbit) {
+        tcgen05::mbar_wait(&mbar[nst], (phase_mask >> nst) & 1u);
+        phase_mask ^= nbit;
+        pending_mask &= ~nbit;
+      }
+      load_a(nst, kt + 1);
+      cp_commit();
+      decode_w(nst, kt + 1);
+    }
+  }
+
+#pragma unroll
+  for (int s = 0; s < Cfg::STAGES; ++s) {
+    const std::uint32_t sbit = 1u << s;
+    if (pending_mask & sbit) {
+      tcgen05::mbar_wait(&mbar[s], (phase_mask >> s) & 1u);
+      phase_mask ^= sbit;
+      pending_mask &= ~sbit;
+    }
+  }
+  __syncthreads();
+  tcgen05::fence_after_thread_sync();
+  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
+
+  const std::uint64_t seed = p.d_seed ? *p.d_seed : p.seed;
+  const int col_n = warp * 32 + lane;
+  auto red_k = reinterpret_cast<float (*)[4]>(smem);
+  auto red_v = reinterpret_cast<int (*)[4]>(smem + Cfg::TM * 4 * sizeof(float));
+
+#pragma unroll
+  for (int c = 0; c < Cfg::TM; c += 8) {
+    float acc[8];
+    tcgen05::ld_32x32b_x8(
+        acc, tcgen05::tmem_addr(tmem_d + static_cast<std::uint32_t>(c), static_cast<std::uint32_t>(warp * 32)));
+    tcgen05::wait_ld();
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      const int row_m = c + e;
+      if (row_m >= m_rows) break;
+      const int grow = mtile * Cfg::TM + row_m;
+      const float t = __ldg(p.temps + grow);
+      const bool greedy = !(t > 0.f);
+      const float inv_t = greedy ? 1.f : 1.f / t;
+      const std::uint64_t rkey = row_key(seed, p.rng_rows ? __ldg(p.rng_rows + grow) : grow);
+      float key = -INFINITY;
+      int v = 0x7fffffff;
+      if (col_n < n_rows) {
+        if (p.C) p.C[std::size_t(grow) * p.ldc + ntile * Cfg::TN + col_n] = acc[e];
+        v = p.w.v_begin + ntile * Cfg::TN + col_n;
+        key = pick_key(acc[e], greedy, inv_t, rkey, v);
+      }
+      lanes_best<32>(key, v);
+      if (lane == 0) {
+        red_k[row_m][warp] = key;
+        red_v[row_m][warp] = v;
+      }
+    }
+  }
+  tcgen05::fence_before_thread_sync();
+  __syncthreads();
+
+  if (tid < m_rows) {
+    float k = red_k[tid][0];
+    int v = red_v[tid][0];
+#pragma unroll
+    for (int w = 1; w < 4; ++w) {
+      if (better(red_k[tid][w], red_v[tid][w], k, v)) k = red_k[tid][w], v = red_v[tid][w];
+    }
+    p.partials[std::size_t(mtile * Cfg::TM + tid) * p.ntiles + ntile] = make_int2(__float_as_int(k), v);
+  }
+  if (warp == 0) tcgen05::tmem_dealloc(tmem_d, Cfg::TMEM_COLS);
+#else
+  (void)p;
+#endif
+}
+
+void launch_nvfp4_sm100(const HeadNvfp4Args& a, cudaStream_t stream) {
+  static std::atomic<std::uint64_t> configured_mask{0};
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64)
+    throw std::runtime_error("batch head_sample_nvfp4 sm100: invalid device");
+  const std::uint64_t bit = std::uint64_t(1) << dev;
+  if ((configured_mask.load(std::memory_order_acquire) & bit) == 0) {
+    if (cudaFuncSetAttribute(head_nvfp4_sm100_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             HeadNvfp4Sm100Cfg::SMEM_BYTES) != cudaSuccess)
+      throw std::runtime_error("batch head_sample_nvfp4 sm100: shared memory attribute");
+    configured_mask.fetch_or(bit, std::memory_order_release);
+  }
+  cudaLaunchConfig_t cfg{};
+  cfg.gridDim = dim3((a.M + HeadNvfp4Sm100Cfg::TM - 1) / HeadNvfp4Sm100Cfg::TM, a.ntiles);
+  cfg.blockDim = dim3(HeadNvfp4Sm100Cfg::THREADS);
+  cfg.dynamicSmemBytes = HeadNvfp4Sm100Cfg::SMEM_BYTES;
+  cfg.stream = stream;
+  cudaLaunchAttribute pdl;
+  pdl.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  pdl.val.programmaticStreamSerializationAllowed = 1;
+  cfg.attrs = &pdl;
+  cfg.numAttrs = 1;
+  if (cudaLaunchKernelEx(&cfg, head_nvfp4_sm100_kernel, a) != cudaSuccess)
+    throw std::runtime_error("batch head_sample_nvfp4 sm100: launch failed");
+}
+
 template <class C, bool Reject>
 void launch_nvfp4_tiled(const HeadKernelArgs<HeadNvfp4Args, Reject>& a, cudaStream_t stream) {
   static const bool attr = [] {
@@ -1501,7 +1724,10 @@ void head_sample_nvfp4(const __nv_bfloat16* A, int lda, kernels::head::Nvfp4Matr
   auto dispatch = [&]<bool Reject>(const HeadKernelArgs<HeadNvfp4Args, Reject>& args) {
     if (dispatch_rows <= NVFP4_SMALL_M) launch_nvfp4_small<Reject>(args, stream);
     else if (dispatch_rows <= 32) launch_nvfp4_tiled<Nvfp4Cfg32, Reject>(args, stream);
-    else launch_nvfp4_tiled<Nvfp4Cfg64, Reject>(args, stream);
+    else if constexpr (!Reject) {
+      if (tcgen05::kernel_ready(head_nvfp4_sm100_kernel)) launch_nvfp4_sm100(args, stream);
+      else launch_nvfp4_tiled<Nvfp4Cfg64, false>(args, stream);
+    } else launch_nvfp4_tiled<Nvfp4Cfg64, Reject>(args, stream);
   };
   if (reject && (reject_shard_out || (!cand_out && w.v_begin == 0))) {
     dispatch.template operator()<true>({a, *reject});
