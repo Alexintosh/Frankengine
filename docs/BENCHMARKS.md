@@ -8,7 +8,7 @@ All benchmarks below were measured end-to-end on live hardware running `thinking
 
 ## 0. `1x NVIDIA B200 (183 GB HBM3e, sm_100a)` Live Qualification (`2026-12-04`)
 
-Measured on live `1x NVIDIA B200` (`148 SMs`, `1,965 MHz` SM, `3,996 MHz` HBM3e, `1000 W`, CUDA `13.2.86`, `5,981.9 GB/s` 512 MiB D2D probe) with `INGINE_SM100_TCGEN05=1`, FP8 dense/KV, NVFP4 head, and `BatchDFlash2`/`DFlash2` (`spec=7`, `thr=0.30`):
+Measured on live `1x NVIDIA B200` (`148 SMs`, `1,965 MHz` SM, `3,996 MHz` HBM3e, `1000 W`, CUDA `13.2.86`, **`6,423 GB/s` decimal / `5,981.9 GiB/s`** 512 MiB D2D copy = `80.3%` of `8.0 TB/s` pin peak) with `INGINE_SM100_TCGEN05=1`, FP8 dense/KV, NVFP4 head, and `BatchDFlash2`/`DFlash2` (`spec=7`, `thr=0.30`):
 
 - **Parity & Accuracy:** All 4 `tcgen05` UMMA kernel suites PASS (`prefill_moe`, `prefill_batch_moe`, `prefill_rows`, `kernels_batch_reject_tp2`, `kernels_pico12`, `kernels_tcgen05_desc`, `kernels_moe`, `kernels_head`, `prefill_attention`). Full **`ingine-validate` (`330` real-weight golden stages): PASS** (`top1 0.9818`, `KL mean 0.006266`, `max 0.1197`).
 
