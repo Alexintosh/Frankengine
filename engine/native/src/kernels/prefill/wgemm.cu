@@ -858,22 +858,26 @@ struct Sm100Cfg {
   static constexpr int CODE_ROW = NV ? K / 2 : K;
   static constexpr int SCALE_ROW = NV ? K / 16 : (K + 31) / 32;
   static constexpr int A_SCALE_STRIDE = NV ? SCALE_ROW : ((SCALE_ROW + 3) / 4 * 4);
-  static constexpr int STEP_K = NV ? 64 : 128;
-  static constexpr int SUBS = NV ? 1 : 4;  // 32-byte K slices (SWIZZLE_32B)
-  static constexpr int STAGES = NV ? 4 : 2;
+  static constexpr int STEP_K = NV ? 256 : 128;  // 128 code bytes/row (full L2 line, SWIZZLE_128B)
+  static constexpr int STAGES = 3;
   static constexpr int N_STEPS = (K + STEP_K - 1) / STEP_K;
-  static constexpr int A_STAGE_BYTES = SUBS * UMMA_M * 32;
-  static constexpr int B_STAGE_BYTES = SUBS * UMMA_N * 32;
-  static constexpr int SF_BYTES = 512;  // 32x16B UTCCP atom (128 rows x 4 scale blocks)
+  static constexpr int A_STAGE_BYTES = UMMA_M * 128;  // 16384 (1024B aligned)
+  static constexpr int B_STAGE_BYTES = UMMA_N * 128;  // multiple of 1024 for UMMA_N >= 8 (16+ here)
+  static constexpr int SF_BYTES = NV ? 2048 : 512;    // 4 x 512B UTCCP atoms (NVFP4) or 1 x 512B (MXFP8)
   static constexpr int STAGE_BYTES = A_STAGE_BYTES + B_STAGE_BYTES + 2 * SF_BYTES;
   static constexpr int DATA_SMEM = STAGES * STAGE_BYTES;
   static constexpr int SMEM = DATA_SMEM + 128;  // trailing 128B for mbarriers + TMEM handle + flag
-  static constexpr uint32_t TMEM_COLS = 256;
-  static_assert(K % 16 == 0 && (UMMA_N % 8 == 0) && UMMA_N <= 128 && SMEM <= 220 * 1024);
+  static constexpr uint32_t SF_COLS_PER_STAGE = NV ? 32u : 8u;
+  static constexpr uint32_t D_COLS = (UMMA_N <= 32) ? 32u : ((UMMA_N <= 64) ? 64u : 128u);
+  static constexpr uint32_t TMEM_COLS =
+      (D_COLS + uint32_t(STAGES) * SF_COLS_PER_STAGE <= 128u) ? 128u : 256u;
+  static constexpr int MIN_CTAS = (SMEM <= 76 * 1024 && TMEM_COLS <= 128u) ? 3 : 2;
+  static_assert(K % 16 == 0 && (UMMA_N % 16 == 0) && UMMA_N <= 128 && (STAGE_BYTES % 1024 == 0) &&
+                SMEM <= 220 * 1024);
 };
 
 template <int FMT, Mode MODE, int K, int TM, int TN_, int I>
-__global__ void __launch_bounds__(SM100_NT, 2) wgemm_sm100_kernel(const GemmArgs g) {
+__global__ void __launch_bounds__(SM100_NT, Sm100Cfg<FMT, K, TM, TN_>::MIN_CTAS) wgemm_sm100_kernel(const GemmArgs g) {
 #if INGINE_ARCH_TCGEN05
   using C = Sm100Cfg<FMT, K, TM, TN_>;
   constexpr int NE = MODE == Mode::Up ? 2 * I : kHidden;
@@ -886,7 +890,7 @@ __global__ void __launch_bounds__(SM100_NT, 2) wgemm_sm100_kernel(const GemmArgs
   const int e = tile.x, pb = tile.y, n = tile.z;
   if (n <= 0) return;
 
-  extern __shared__ __align__(256) uint8_t smem[];
+  extern __shared__ __align__(1024) uint8_t smem[];
   auto* mbar = reinterpret_cast<uint64_t*>(smem + C::DATA_SMEM);
   auto* tmem_slot = reinterpret_cast<uint32_t*>(smem + C::DATA_SMEM + 64);
   auto* is_last_cta = reinterpret_cast<int*>(smem + C::DATA_SMEM + 68);
@@ -923,43 +927,44 @@ __global__ void __launch_bounds__(SM100_NT, 2) wgemm_sm100_kernel(const GemmArgs
       uint8_t* sfb = sfa + C::SF_BYTES;
 
       auto load_codes = [&](uint8_t* dst, int rows, bool is_weight) {
-        constexpr int total_chunks = C::SUBS * 2;  // 16-byte chunks per row per step
-        const int total = rows * total_chunks;
+        const int total = rows * 8;  // 8 x 16B = 128B full L2 cache line per row
         for (int idx = tid; idx < total; idx += SM100_NT) {
-          const int r = idx / total_chunks;
-          const int c16 = idx % total_chunks;
-          const int sub = c16 >> 1;
-          const int c2 = c16 & 1;
-          const int byte_off = step * (C::SUBS * 32) + c16 * 16;
+          const int r = idx >> 3;
+          const int c16 = idx & 7;
+          const int byte_off = step * 128 + (c16 << 4);
           const bool live = is_weight ? (n0 + r < NE) : (r < n_half);
           const uint8_t* src_row = is_weight
               ? (w_base + size_t(live ? r : 0) * C::CODE_ROW)
               : (g.w.a_codes + size_t(live ? a_row_id(r) : 0) * C::CODE_ROW);
-          detail::stage_sector<C::CODE_ROW>(
-              dst + sub * (rows * 32) + tcgen05::swz32(r, c2), src_row, byte_off, live);
+          detail::stage_sector<C::CODE_ROW>(dst + tcgen05::swz128(r, c16), src_row, byte_off, live);
         }
       };
 
       auto load_scales = [&](uint8_t* dst, int rows, bool is_weight) {
-        // One thread per logical row 0..127 writes one 4-byte word into the 512B UTCCP atom.
         const int r = tid;
-        uint32_t word = 0u;
         const bool live = (r < rows) && (is_weight ? (n0 + r < NE) : (r < n_half));
-        if (live) {
-          const uint8_t* sc_row = is_weight
-              ? (wsc_base + size_t(r) * C::SCALE_ROW)
-              : (g.w.a_scales + size_t(a_row_id(r)) * C::A_SCALE_STRIDE);
-          const int sf0 = step * 4;
-          if (is_weight) {
-            word = detail::scale_word<C::SCALE_ROW, 4>(sc_row, sf0);
-          } else {
+        const uint8_t* sc_row = live
+            ? (is_weight ? (wsc_base + size_t(r) * C::SCALE_ROW)
+                         : (g.w.a_scales + size_t(a_row_id(r)) * C::A_SCALE_STRIDE))
+            : nullptr;
+        constexpr int sf_atoms = C::NV ? 4 : 1;
+        const int sf_step = step * (sf_atoms * 4);
 #pragma unroll
-            for (int b = 0; b < 4; ++b) {
-              if (sf0 + b < C::SCALE_ROW) word |= uint32_t(__ldg(sc_row + sf0 + b)) << (8 * b);
+        for (int sub = 0; sub < sf_atoms; ++sub) {
+          uint32_t word = 0u;
+          if (live) {
+            const int sf0 = sf_step + sub * 4;
+            if (is_weight) {
+              word = detail::scale_word<C::SCALE_ROW, 4>(sc_row, sf0);
+            } else {
+#pragma unroll
+              for (int b = 0; b < 4; ++b) {
+                if (sf0 + b < C::SCALE_ROW) word |= uint32_t(__ldg(sc_row + sf0 + b)) << (8 * b);
+              }
             }
           }
+          *reinterpret_cast<uint32_t*>(dst + sub * 512 + tcgen05::sf_smem_byte(r, 0)) = word;
         }
-        *reinterpret_cast<uint32_t*>(dst + tcgen05::sf_smem_byte(r, 0)) = word;
       };
 
       load_codes(sa, C::UMMA_M, C::SWAP);
@@ -969,16 +974,15 @@ __global__ void __launch_bounds__(SM100_NT, 2) wgemm_sm100_kernel(const GemmArgs
       cp_commit();
     };
 
+    constexpr int PRELOAD = (C::STAGES - 1 < C::N_STEPS) ? (C::STAGES - 1) : C::N_STEPS;
+    for (int p = 0; p < PRELOAD; ++p) stage_step(p, p);
+
     for (int step = 0; step < C::N_STEPS; ++step) {
-      const int s = issued % C::STAGES;
-      const uint32_t sbit = 1u << s;
-      if (pending_mask & sbit) {
-        tcgen05::mbar_wait(&mbar[s], (phase_mask >> s) & 1u);
-        phase_mask ^= sbit;
-        pending_mask &= ~sbit;
-      }
-      stage_step(step, s);
-      cp_wait<0>();
+      const int s = step % C::STAGES;
+      const int rem = min(PRELOAD, C::N_STEPS - step) - 1;
+      if (rem == 0) cp_wait<0>();
+      else if (rem == 1) cp_wait<1>();
+      else cp_wait<2>();
       __syncthreads();
       tcgen05::fence_async_smem();
 
@@ -988,32 +992,54 @@ __global__ void __launch_bounds__(SM100_NT, 2) wgemm_sm100_kernel(const GemmArgs
         uint8_t* sb = sa + C::A_STAGE_BYTES;
         uint8_t* sfa = sb + C::B_STAGE_BYTES;
         uint8_t* sfb = sfa + C::SF_BYTES;
-        const uint32_t tmem_sfa = tcgen05::tmem_addr(tmem_base + 128u + uint32_t(s) * 8u);
-        const uint32_t tmem_sfb = tcgen05::tmem_addr(tmem_base + 128u + uint32_t(s) * 8u + 4u);
-        tcgen05::cp_sf_32x128b(tmem_sfa, tcgen05::make_smem_desc_utccp(tcgen05::to_smem_u32(sfa)));
-        tcgen05::cp_sf_32x128b(tmem_sfb, tcgen05::make_smem_desc_utccp(tcgen05::to_smem_u32(sfb)));
+        const uint32_t sa_u32 = tcgen05::to_smem_u32(sa);
+        const uint32_t sb_u32 = tcgen05::to_smem_u32(sb);
 
         if constexpr (C::NV) {
-          const uint64_t da = tcgen05::make_smem_desc_k_sw32(tcgen05::to_smem_u32(sa));
-          const uint64_t db = tcgen05::make_smem_desc_k_sw32(tcgen05::to_smem_u32(sb));
           constexpr uint32_t idesc = tcgen05::make_idesc_nvfp4(C::UMMA_M, C::UMMA_N);
-          tcgen05::mma_nvfp4(tmem_base, da, db, idesc, tmem_sfa, tmem_sfb, step > 0);
-        } else {
+          const uint32_t sf_base_col = tmem_base + C::D_COLS + uint32_t(s) * C::SF_COLS_PER_STAGE;
 #pragma unroll
-          for (int sub = 0; sub < C::SUBS; ++sub) {
-            if (step * C::STEP_K + sub * 32 >= K) break;
-            const uint64_t da =
-                tcgen05::make_smem_desc_k_sw32(tcgen05::to_smem_u32(sa + sub * (C::UMMA_M * 32)));
-            const uint64_t db =
-                tcgen05::make_smem_desc_k_sw32(tcgen05::to_smem_u32(sb + sub * (C::UMMA_N * 32)));
+          for (int sub = 0; sub < 4; ++sub) {
+            if (step * 256 + sub * 64 >= K) break;
+            const uint32_t tmem_sfa = tcgen05::tmem_addr(sf_base_col + uint32_t(sub) * 4u);
+            const uint32_t tmem_sfb = tcgen05::tmem_addr(sf_base_col + 16u + uint32_t(sub) * 4u);
+            tcgen05::cp_sf_32x128b(tmem_sfa, tcgen05::make_smem_desc_utccp(tcgen05::to_smem_u32(sfa + sub * 512)));
+            tcgen05::cp_sf_32x128b(tmem_sfb, tcgen05::make_smem_desc_utccp(tcgen05::to_smem_u32(sfb + sub * 512)));
+            const uint64_t da = tcgen05::make_smem_desc_k_sw128(sa_u32 + uint32_t(sub * 32));
+            const uint64_t db = tcgen05::make_smem_desc_k_sw128(sb_u32 + uint32_t(sub * 32));
+            tcgen05::mma_nvfp4(tmem_base, da, db, idesc, tmem_sfa, tmem_sfb, step > 0 || sub > 0);
+          }
+        } else {
+          const uint32_t sf_base_col = tmem_base + C::D_COLS + uint32_t(s) * C::SF_COLS_PER_STAGE;
+          const uint32_t tmem_sfa = tcgen05::tmem_addr(sf_base_col);
+          const uint32_t tmem_sfb = tcgen05::tmem_addr(sf_base_col + 4u);
+          tcgen05::cp_sf_32x128b(tmem_sfa, tcgen05::make_smem_desc_utccp(tcgen05::to_smem_u32(sfa)));
+          tcgen05::cp_sf_32x128b(tmem_sfb, tcgen05::make_smem_desc_utccp(tcgen05::to_smem_u32(sfb)));
+#pragma unroll
+          for (int sub = 0; sub < 4; ++sub) {
+            if (step * 128 + sub * 32 >= K) break;
+            const uint64_t da = tcgen05::make_smem_desc_k_sw128(sa_u32 + uint32_t(sub * 32));
+            const uint64_t db = tcgen05::make_smem_desc_k_sw128(sb_u32 + uint32_t(sub * 32));
             const uint32_t idesc = tcgen05::make_idesc_mxfp8(C::UMMA_M, C::UMMA_N, uint32_t(sub), uint32_t(sub));
             tcgen05::mma_mxfp8(tmem_base, da, db, idesc, tmem_sfa, tmem_sfb, step > 0 || sub > 0);
           }
         }
         tcgen05::commit(&mbar[s]);
       }
-      pending_mask |= sbit;
+      pending_mask |= (1u << s);
       ++issued;
+
+      const int next = step + PRELOAD;
+      if (next < C::N_STEPS) {
+        const int ns = next % C::STAGES;
+        const uint32_t nbit = 1u << ns;
+        if (pending_mask & nbit) {
+          tcgen05::mbar_wait(&mbar[ns], (phase_mask >> ns) & 1u);
+          phase_mask ^= nbit;
+          pending_mask &= ~nbit;
+        }
+        stage_step(next, ns);
+      }
     }
 
     // Drain every committed stage so TMEM D is complete and SMEM is safe to reuse for the epilogue.

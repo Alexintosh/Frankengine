@@ -33,6 +33,7 @@
 #include "kernels/prefill/common.cuh"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <stdexcept>
 
@@ -786,19 +787,23 @@ template <int Fmt, int TT>
 struct Sm100BatchCfg {
   static constexpr bool NV = (Fmt == FMT_NVFP4);
   static constexpr int ROWS = 128;
-  static constexpr int SUBS = NV ? 1 : 4;
-  static constexpr int STAGES = NV ? 4 : 2;
-  static constexpr int A_STAGE_BYTES = SUBS * ROWS * 32;
-  static constexpr int B_STAGE_BYTES = SUBS * TT * 32;
-  static constexpr int SF_BYTES = 512;
+  static constexpr int STAGES = 3;
+  static constexpr int A_STAGE_BYTES = ROWS * 128;  // 16384 (1024B aligned, SWIZZLE_128B)
+  static constexpr int B_STAGE_BYTES = TT * 128;    // 2048 (TT=16) or 4096 (TT=32)
+  static constexpr int SF_BYTES = NV ? 2048 : 512;  // 4 x 512B (NVFP4) or 1 x 512B (MXFP8)
   static constexpr int STAGE_BYTES = A_STAGE_BYTES + B_STAGE_BYTES + 2 * SF_BYTES;
   static constexpr int DATA_SMEM = STAGES * STAGE_BYTES;
   static constexpr int SMEM = DATA_SMEM + 128;
-  static constexpr uint32_t TMEM_COLS = 128;
+  static constexpr uint32_t D_COLS = 32u;
+  static constexpr uint32_t SF_COLS_PER_STAGE = NV ? 32u : 8u;
+  static constexpr uint32_t TMEM_COLS = NV ? 128u : 64u;
+  static constexpr int MIN_CTAS = 3;
+  static_assert((STAGE_BYTES % 1024 == 0) && (D_COLS + STAGES * SF_COLS_PER_STAGE <= TMEM_COLS));
 };
 
 template <int Fmt, bool Up, int I, int TT, bool F32>
-__global__ void __launch_bounds__(kSm100BatchThreads, 2) native_expert_sm100_kernel(NativeArgs g) {
+__global__ void __launch_bounds__(kSm100BatchThreads, Sm100BatchCfg<Fmt, TT>::MIN_CTAS)
+    native_expert_sm100_kernel(NativeArgs g) {
 #if INGINE_ARCH_TCGEN05
   using C = Sm100BatchCfg<Fmt, TT>;
   constexpr bool nv = C::NV;
@@ -807,7 +812,7 @@ __global__ void __launch_bounds__(kSm100BatchThreads, 2) native_expert_sm100_ker
   constexpr int code_stride = nv ? K / 2 : K;
   constexpr int ws = nv ? K / 16 : (K + 31) / 32;
   constexpr int as = nv ? ws : ((ws + 3) / 4 * 4);
-  constexpr int step_k = nv ? 64 : 128;
+  constexpr int step_k = nv ? 256 : 128;
   constexpr int n_steps = (K + step_k - 1) / step_k;
   constexpr int ntiles = (N + C::ROWS - 1) / C::ROWS;
 
@@ -819,7 +824,7 @@ __global__ void __launch_bounds__(kSm100BatchThreads, 2) native_expert_sm100_ker
   const int4 tile = g.input.tiles[tile_id];
   if (tile.z <= 0) return;
 
-  extern __shared__ __align__(256) uint8_t storage[];
+  extern __shared__ __align__(1024) uint8_t storage[];
   auto* mbar = reinterpret_cast<uint64_t*>(storage + C::DATA_SMEM);
   auto* tmem_slot = reinterpret_cast<uint32_t*>(storage + C::DATA_SMEM + 64);
 
@@ -839,88 +844,119 @@ __global__ void __launch_bounds__(kSm100BatchThreads, 2) native_expert_sm100_ker
   uint32_t phase_mask = 0u;
   uint32_t pending_mask = 0u;
 
-  for (int step = 0; step < n_steps; ++step) {
-    const int s = step % C::STAGES;
-    const uint32_t sbit = 1u << s;
-    if (pending_mask & sbit) {
-      tcgen05::mbar_wait(&mbar[s], (phase_mask >> s) & 1u);
-      phase_mask ^= sbit;
-      pending_mask &= ~sbit;
-    }
-
+  auto stage_step = [&](int step, int s) {
     uint8_t* st = storage + s * C::STAGE_BYTES;
     uint8_t* sa = st;
     uint8_t* sb = sa + C::A_STAGE_BYTES;
     uint8_t* sfa = sb + C::B_STAGE_BYTES;
     uint8_t* sfb = sfa + C::SF_BYTES;
 
-    constexpr int total_chunks = C::SUBS * 2;
-    for (int idx = tid; idx < C::ROWS * total_chunks; idx += kSm100BatchThreads) {
-      const int r = idx / total_chunks, c16 = idx % total_chunks;
-      const int sub = c16 >> 1, c2 = c16 & 1;
-      const int byte_off = step * (C::SUBS * 32) + c16 * 16;
+    for (int idx = tid; idx < C::ROWS * 8; idx += kSm100BatchThreads) {
+      const int r = idx >> 3, c16 = idx & 7;
+      const int byte_off = step * 128 + (c16 << 4);
       const bool live = base + r < N;
       prefill::detail::stage_sector<code_stride>(
-          sa + sub * (C::ROWS * 32) + tcgen05::swz32(r, c2),
-          g.codes + (first + (live ? r : 0)) * code_stride, byte_off, live);
+          sa + tcgen05::swz128(r, c16), g.codes + (first + (live ? r : 0)) * code_stride, byte_off, live);
     }
-    for (int idx = tid; idx < TT * total_chunks; idx += kSm100BatchThreads) {
-      const int t = idx / total_chunks, c16 = idx % total_chunks;
-      const int sub = c16 >> 1, c2 = c16 & 1;
-      const int byte_off = step * (C::SUBS * 32) + c16 * 16;
+    for (int idx = tid; idx < TT * 8; idx += kSm100BatchThreads) {
+      const int t = idx >> 3, c16 = idx & 7;
+      const int byte_off = step * 128 + (c16 << 4);
       const bool live = t < tile.z;
       const size_t src = live ? size_t(source_row(t)) * code_stride : 0;
       prefill::detail::stage_sector<code_stride>(
-          sb + sub * (TT * 32) + tcgen05::swz32(t, c2), g.input.a_codes + src, byte_off, live);
+          sb + tcgen05::swz128(t, c16), g.input.a_codes + src, byte_off, live);
     }
     {
       const int r = tid;
-      uint32_t w_word = 0u;
-      if (base + r < N) {
-        w_word = prefill::detail::scale_word<ws, 4>(g.scales + (first + r) * ws, step * 4);
-      }
-      *reinterpret_cast<uint32_t*>(sfa + tcgen05::sf_smem_byte(r, 0)) = w_word;
-
-      uint32_t a_word = 0u;
-      if (r < tile.z) {
-        const uint8_t* sc_row = g.input.a_scales + size_t(source_row(r)) * as;
-        const int sf0 = step * 4;
+      const bool w_live_r = base + r < N;
+      const bool a_live_r = r < tile.z;
+      const uint8_t* wsc_row = w_live_r ? (g.scales + (first + r) * ws) : nullptr;
+      const uint8_t* asc_row = a_live_r ? (g.input.a_scales + size_t(source_row(r)) * as) : nullptr;
+      constexpr int sf_atoms = nv ? 4 : 1;
+      const int sf_step = step * (sf_atoms * 4);
 #pragma unroll
-        for (int b = 0; b < 4; ++b) {
-          if (sf0 + b < ws) a_word |= uint32_t(__ldg(sc_row + sf0 + b)) << (8 * b);
-        }
-      }
-      *reinterpret_cast<uint32_t*>(sfb + tcgen05::sf_smem_byte(r, 0)) = a_word;
-    }
+      for (int sub = 0; sub < sf_atoms; ++sub) {
+        const int sf0 = sf_step + sub * 4;
+        uint32_t w_word = 0u;
+        if (w_live_r) w_word = prefill::detail::scale_word<ws, 4>(wsc_row, sf0);
+        *reinterpret_cast<uint32_t*>(sfa + sub * 512 + tcgen05::sf_smem_byte(r, 0)) = w_word;
 
+        uint32_t a_word = 0u;
+        if (a_live_r) {
+#pragma unroll
+          for (int b = 0; b < 4; ++b) {
+            if (sf0 + b < ws) a_word |= uint32_t(__ldg(asc_row + sf0 + b)) << (8 * b);
+          }
+        }
+        *reinterpret_cast<uint32_t*>(sfb + sub * 512 + tcgen05::sf_smem_byte(r, 0)) = a_word;
+      }
+    }
     prefill::cp_commit();
-    prefill::cp_wait<0>();
+  };
+
+  constexpr int PRELOAD = (C::STAGES - 1 < n_steps) ? (C::STAGES - 1) : n_steps;
+  for (int p = 0; p < PRELOAD; ++p) stage_step(p, p);
+
+  for (int step = 0; step < n_steps; ++step) {
+    const int s = step % C::STAGES;
+    const int rem = min(PRELOAD, n_steps - step) - 1;
+    if (rem == 0) prefill::cp_wait<0>();
+    else if (rem == 1) prefill::cp_wait<1>();
+    else prefill::cp_wait<2>();
     __syncthreads();
     tcgen05::fence_async_smem();
 
     if (warp == 0 && tcgen05::elect_one()) {
-      const uint32_t tmem_sfa = tcgen05::tmem_addr(tmem_base + 64u + uint32_t(s) * 8u);
-      const uint32_t tmem_sfb = tcgen05::tmem_addr(tmem_base + 64u + uint32_t(s) * 8u + 4u);
-      tcgen05::cp_sf_32x128b(tmem_sfa, tcgen05::make_smem_desc_utccp(tcgen05::to_smem_u32(sfa)));
-      tcgen05::cp_sf_32x128b(tmem_sfb, tcgen05::make_smem_desc_utccp(tcgen05::to_smem_u32(sfb)));
+      uint8_t* st = storage + s * C::STAGE_BYTES;
+      uint8_t* sa = st;
+      uint8_t* sb = sa + C::A_STAGE_BYTES;
+      uint8_t* sfa = sb + C::B_STAGE_BYTES;
+      uint8_t* sfb = sfa + C::SF_BYTES;
+      const uint32_t sa_u32 = tcgen05::to_smem_u32(sa);
+      const uint32_t sb_u32 = tcgen05::to_smem_u32(sb);
+      const uint32_t sf_base_col = tmem_base + C::D_COLS + uint32_t(s) * C::SF_COLS_PER_STAGE;
       if constexpr (nv) {
-        const uint64_t da = tcgen05::make_smem_desc_k_sw32(tcgen05::to_smem_u32(sa));
-        const uint64_t db = tcgen05::make_smem_desc_k_sw32(tcgen05::to_smem_u32(sb));
         constexpr uint32_t idesc = tcgen05::make_idesc_nvfp4(C::ROWS, TT);
-        tcgen05::mma_nvfp4(tmem_base, da, db, idesc, tmem_sfa, tmem_sfb, step > 0);
-      } else {
 #pragma unroll
-        for (int sub = 0; sub < C::SUBS; ++sub) {
-          if (step * step_k + sub * 32 >= K) break;
-          const uint64_t da = tcgen05::make_smem_desc_k_sw32(tcgen05::to_smem_u32(sa + sub * (C::ROWS * 32)));
-          const uint64_t db = tcgen05::make_smem_desc_k_sw32(tcgen05::to_smem_u32(sb + sub * (TT * 32)));
+        for (int sub = 0; sub < 4; ++sub) {
+          if (step * 256 + sub * 64 >= K) break;
+          const uint32_t tmem_sfa = tcgen05::tmem_addr(sf_base_col + uint32_t(sub) * 4u);
+          const uint32_t tmem_sfb = tcgen05::tmem_addr(sf_base_col + 16u + uint32_t(sub) * 4u);
+          tcgen05::cp_sf_32x128b(tmem_sfa, tcgen05::make_smem_desc_utccp(tcgen05::to_smem_u32(sfa + sub * 512)));
+          tcgen05::cp_sf_32x128b(tmem_sfb, tcgen05::make_smem_desc_utccp(tcgen05::to_smem_u32(sfb + sub * 512)));
+          const uint64_t da = tcgen05::make_smem_desc_k_sw128(sa_u32 + uint32_t(sub * 32));
+          const uint64_t db = tcgen05::make_smem_desc_k_sw128(sb_u32 + uint32_t(sub * 32));
+          tcgen05::mma_nvfp4(tmem_base, da, db, idesc, tmem_sfa, tmem_sfb, step > 0 || sub > 0);
+        }
+      } else {
+        const uint32_t tmem_sfa = tcgen05::tmem_addr(sf_base_col);
+        const uint32_t tmem_sfb = tcgen05::tmem_addr(sf_base_col + 4u);
+        tcgen05::cp_sf_32x128b(tmem_sfa, tcgen05::make_smem_desc_utccp(tcgen05::to_smem_u32(sfa)));
+        tcgen05::cp_sf_32x128b(tmem_sfb, tcgen05::make_smem_desc_utccp(tcgen05::to_smem_u32(sfb)));
+#pragma unroll
+        for (int sub = 0; sub < 4; ++sub) {
+          if (step * 128 + sub * 32 >= K) break;
+          const uint64_t da = tcgen05::make_smem_desc_k_sw128(sa_u32 + uint32_t(sub * 32));
+          const uint64_t db = tcgen05::make_smem_desc_k_sw128(sb_u32 + uint32_t(sub * 32));
           const uint32_t idesc = tcgen05::make_idesc_mxfp8(C::ROWS, TT, uint32_t(sub), uint32_t(sub));
           tcgen05::mma_mxfp8(tmem_base, da, db, idesc, tmem_sfa, tmem_sfb, step > 0 || sub > 0);
         }
       }
       tcgen05::commit(&mbar[s]);
     }
-    pending_mask |= sbit;
+    pending_mask |= (1u << s);
+
+    const int next = step + PRELOAD;
+    if (next < n_steps) {
+      const int ns = next % C::STAGES;
+      const uint32_t nbit = 1u << ns;
+      if (pending_mask & nbit) {
+        tcgen05::mbar_wait(&mbar[ns], (phase_mask >> ns) & 1u);
+        phase_mask ^= nbit;
+        pending_mask &= ~nbit;
+      }
+      stage_step(next, ns);
+    }
   }
 
 #pragma unroll
@@ -1034,7 +1070,21 @@ void launch_native_expert(const prefill::MoeExperts& e, int T, int tt, int rows,
     config.blockDim = dim3(kSm100BatchThreads);
     auto dispatch_sm100 = [&]<int Fmt, int I>() {
       auto launch = [&]<int TT>() {
-        config.dynamicSmemBytes = Sm100BatchCfg<Fmt, TT>::SMEM;
+        constexpr int smem = Sm100BatchCfg<Fmt, TT>::SMEM;
+        if constexpr (smem > 48 * 1024) {
+          static std::atomic<uint64_t> smem_ok{0};
+          int dev = 0;
+          if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64)
+            throw std::runtime_error("native batch MoE sm100: invalid device");
+          const uint64_t bit = uint64_t(1) << dev;
+          if ((smem_ok.load(std::memory_order_acquire) & bit) == 0) {
+            if (cudaFuncSetAttribute(native_expert_sm100_kernel<Fmt, Up, I, TT, F32>,
+                                     cudaFuncAttributeMaxDynamicSharedMemorySize, smem) != cudaSuccess)
+              throw std::runtime_error("native batch MoE sm100: shared memory attribute");
+            smem_ok.fetch_or(bit, std::memory_order_release);
+          }
+        }
+        config.dynamicSmemBytes = smem;
         if (cudaLaunchKernelEx(&config, native_expert_sm100_kernel<Fmt, Up, I, TT, F32>, g) != cudaSuccess)
           throw std::runtime_error("native batch MoE sm100 launch failed");
       };

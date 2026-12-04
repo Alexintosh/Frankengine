@@ -2,7 +2,25 @@
 
 All benchmarks below were measured end-to-end on live hardware running `thinkingmachines/Inkling-2-Mini` (`30B-A3.6B` Looped MoE) with `incoai/Inkling-2-Mini-DFlash2` (`GAMMA=7`, `PREFILL_CHUNK=8192`, Vision ON unless noted).
 
-> **Last updated:** 2026-12-01 (adds Dual-Spark `4x270K` concurrent 256K profile, full-context `DFlash2`/`BatchDFlash2`, direct single-copy solo-to-batch cache restore, and OpenAI SSE `timings` telemetry; includes Step 1 `BLOCK=16` + PDL hoisting + `PromptLookupIndex`, Wave 3 batch `sm_120a`, and Wave 4 + Wave 4.5 lossless prefill)
+> **Last updated:** 2026-12-04 (adds live **`1x NVIDIA B200` (`sm_100a`, 183 GB HBM3e)** qualification: **Goal A `10,654.3 tok/s` aggregate / `11,735 tok/s` pure decode / `13,161 tok/s` steady-state (`c=768`)**, 100% `tcgen05` parity + `330/330` `ingine-validate` PASS, and `SWIZZLE_128B K_STEP=256` MoE speedup)
+
+---
+
+## 0. `1x NVIDIA B200 (183 GB HBM3e, sm_100a)` Live Qualification (`2026-12-04`)
+
+Measured on live `1x NVIDIA B200` (`148 SMs`, `1,965 MHz` SM, `3,996 MHz` HBM3e, `1000 W`, CUDA `13.2.86`, `5,981.9 GB/s` 512 MiB D2D probe) with `INGINE_SM100_TCGEN05=1`, FP8 dense/KV, NVFP4 head, and `BatchDFlash2`/`DFlash2` (`spec=7`, `thr=0.30`):
+
+- **Parity & Accuracy:** All 4 `tcgen05` UMMA kernel suites PASS (`prefill_moe`, `prefill_batch_moe`, `prefill_rows`, `kernels_batch_reject_tp2`, `kernels_pico12`, `kernels_tcgen05_desc`, `kernels_moe`, `kernels_head`, `prefill_attention`). Full **`ingine-validate` (`330` real-weight golden stages): PASS** (`top1 0.9818`, `KL mean 0.006266`, `max 0.1197`).
+
+| Workload (`1x NVIDIA B200`, `sm_100a`, `tcgen05=1`) | Baseline `SWIZZLE_32B` | **`SWIZZLE_128B` (`K_STEP=256`, 3-stage)** | Notes / Speedup |
+|---|---:|---:|---|
+| **Batch `c = 128` (`256` tok, `NATIVE=1`)** | `4,404.1` agg | **`5,541.7 tok/s` agg** (**`6,958`** dec) | `52.4 ms/step`, `verify 35.89 ms`, `41.5 GB` VRAM |
+| **Batch `c = 256` (`256` tok, `TC_MOE=1`)** | `5,883.7` agg | **`7,515.7 tok/s` agg** (**`8,829`** dec) | `83.4 ms/step`, `verify 54.35 ms`, `64.0 GB` VRAM |
+| **Batch `c = 512` (`256` tok, `TC_MOE=1`)** | `7,599.0` agg | **`9,527.7 tok/s` agg** (**`10,697`** dec) | `140.6 ms/step`, `verify 81.72 ms`, `108.9 GB` VRAM |
+| **Batch `c = 768` (`256` tok, `TC_MOE=1`) - Goal A** | - | **`10,654.3 tok/s` agg** (**`11,735`** dec) | **`13,161 tok/s` steady-state** (`196.3 ms/step`, `153.8 GB` VRAM, `37.0 GB` free) |
+| **Prefill (`prefill_model_bench`, `2K` chunk / `16K` avg)** | `22,726 / 20,949 tok/s` | **`26,784 / 24,279 tok/s`** | **`+84.5%`** vs `tcgen05=0` (`14,521` / `13,794 tok/s`) |
+| **Solo `c = 1` Pure AR (`M = 1`, `512` tok)** | `377.6 tok/s` (`2.65 ms`) | `377.6 tok/s` (`2.65 ms`) | `nsys`: `4.4-9.5 us/kernel` dual-die launch floor across 48 visits |
+| **Solo `c = 1` Lossless (`fine2` / `wide16` adaptive, `512` tok)** | **`726.3` Code / `711.7` Chat** | **`726.3` Code / `711.7` Chat** | `draft 0.53 ms`, `verify 5.15-5.40 ms` (`4.19-4.29 tok/v`, `21.1 GB` VRAM) |
 
 ---
 
