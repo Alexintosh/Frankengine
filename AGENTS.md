@@ -1,6 +1,6 @@
 # Frankengine Engineering & Promotion Protocol
 
-This repository serves `thinkingmachines/Inkling-2-Mini` (`30B-A3.6B` looped MoE) in production on Blackwell GPUs (`TP=1` and Dual-Node `TP=2`).
+This repository serves `thinkingmachines/Inkling-2-Mini` (`30B-A3.6B` looped MoE) in production on Blackwell GPUs (`TP=1`, Dual-Node `TP=2` RoCEv2, and `1x/8x B200` `sm_100a`/`sm_103a` `TP=1/2/4/8` NVLS/P2P).
 Every optimization or serving change MUST follow this strict quality-first protocol before promotion to `main` or live production.
 
 ## Non-Negotiable Rules
@@ -77,3 +77,15 @@ Run all 4 gates in order and record exact numbers:
   - 32 GB RTX 5090 `c=64 x 1024 BatchDFlash2`: pass `--kv-q4 --kv-ring-fp8` (`KV_FP8=0 KV_Q4=1 KV_RING_FP8=1`, `28.0 GB` VRAM vs `33.9 GB` BF16 rings; `330/330` `ingine-validate` PASS).
 - **Agent / Harness Endpoint Defaults:** Base URL `http://127.0.0.1:8834/v1`, API key `dummy`, model `inkling-2-mini`, context window `262144` (`32768` per concurrent batch slot), recommended `max_tokens` `32768` (or `65536` for long single-stream reasoning).
 - Full step-by-step build, download, and benchmark instructions: see [`docs/RTX5090_AGENT_RUNBOOK.md`](docs/RTX5090_AGENT_RUNBOOK.md) and [`scripts/colab-g4/README.md`](scripts/colab-g4/README.md).
+
+### 2. NVIDIA B200 / B300 (`192 GB HBM3e`, `sm_100a` / `sm_103a`, `tcgen05` UMMA)
+- **One-command `1x B200` bring-up (build + `INGINE_SM100_TCGEN05=0/1` CTest parity + `c=1` & `c=32/64/128` benchmarks):**
+  ```bash
+  ./scripts/b200_bringup.sh --model-dir models/Inkling-2-Mini --dflash2-dir models/Inkling-2-Mini-DFlash2
+  ```
+- **Production server (`1M` solo + `128x32K` fast / `64x32K` exact, auto-selects `build-100a` or `build-103a`):**
+  ```bash
+  ./scripts/serve_b200.sh fast   # INGINE_SM100_TCGEN05=auto (enabled on sm_100a/103a), BATCH_TC_MOE=1
+  ./scripts/serve_b200.sh exact  # PICO12 + CERT_HEAD, 100% bit-exact lossless
+  ```
+- **10,000 tok/s Stage 0-4 status & `8x B200` (`TP=8` NVLS/P2P + `wide16`) bring-up:** see [`docs/ROADMAP_10K_TOKS.md`](docs/ROADMAP_10K_TOKS.md).

@@ -6,7 +6,7 @@
 
 > **Central North Star (Goal B):** **`10,000 tok/s` single-stream (`c = 1`, `<= 100 us/token`)** on `thinkingmachines/Inkling-2-Mini` (`30B-A3.6B` Looped MoE, 48 layer visits/token) running on **`8x B200 NVLink 5`** (or higher-bandwidth fabric), grounded in real measurements from **`1x DGX Spark (GB10)`**, **`2x DGX Spark (TP=2 RoCEv2)`**, and **`1x RTX PRO 6000 Blackwell (96 GB)`**.
 >
-> **Last updated:** 2026-12-03 (`S1.1` `sm_100a` / `sm_103a` `tcgen05` UMMA kernel ports + `1x B200` bring-up scripts merged: `sm_100a` SASS verified with `0` spills and `GB10` `compute-sanitizer` 0-error verified at `$0` B200 cost)
+> **Last updated:** 2026-12-04 (`main@9bff272`: all `$0` B200 pre-flight code prep DONE: Step 1 `BLOCK=16`/`PDL`/`PromptLookup`, Step 3 `TP=1/2/4/8` + `NvlsBackend`/`P2P`/`loopback`, and `S1.1` `sm_100a`/`sm_103a` `tcgen05` UMMA kernels + `1x B200` bring-up scripts)
 
 ---
 
@@ -14,7 +14,7 @@
 
 Always separate **single-stream latency throughput (Central North Star)** from **aggregate serving throughput** - they sit on completely different hardware curves:
 
-| Goal | Definition | Minimum Hardware | Current Best Measured (`main@6536cdd`) | Achievable Target |
+| Goal | Definition | Minimum Hardware | Current Best Measured (`main@9bff272`) | Achievable Target |
 |---|---|---|---|---|
 | **Goal B (Central North Star) - Single-Stream `10,000 tok/s`** | `c = 1` (`<= 100 us/token`, 1 user!) | **`8x B200` (`TP=8` NVLink 5)** | `438.3` geo (`ALL 73`) · `455.0` Thinking · **`732.5` Code** (`1x PRO 6000`) · `142-264` (`2x Spark`) | **`10,000-12,500 tok/s`** (`8x B200` + `Gamma=15` + NVLS + megakernel) |
 | **Goal A (Milestone) - Aggregate `10,000 tok/s`** | Multi-user batched serving (`c = 64..128`) | **`1x B200` (192 GB HBM3e)** | **`4,106 tok/s`** (`c=64` DF2) · **`5,812 agg / 6,913 dec`** (`c=128` TC MoE, `1x PRO 6000`) · `799` (`c=32`, `2x Spark`) | **`10,000-15,000 tok/s`** (`1x B200`) · **`60K-100K`** (`8x B200`, `DP=8`) |
@@ -26,7 +26,7 @@ Always separate **single-stream latency throughput (Central North Star)** from *
 
 ## 1B. Live Progress Dashboard Toward Goal B (`10,000 tok/s` `c = 1`)
 
-| Stage / Track | Status (`2026-11-30`) | Key Verified Progress | Next Concrete Action |
+| Stage / Track | Status (`2026-12-04`, `main@9bff272`) | Key Verified Progress | Next Concrete Action |
 |---|---|---|---|
 | **Stage 0 (`T_fixed` & `sm_120a` `c=1`)** | **`[DONE - Merged @ efddfd9]`** | `S0.1/0.2/0.3` R1-R3 + `DRAFT-01..04` + `S0.3b` PDL hoisting (`-35..-36 us/verify`, `0` variance) + `S0.3c` `PromptLookupIndex` (`+1.9%` copy, `0` regr.) merged. `1x PRO 6000`: `ALL 73` `438.3` geo, `Thinking c=1` `455.0`, Code `c=1` **`732.5 tok/s`**. | Optional: single-weight-read `M=16` `gemv`/`gates` + `S0.4` solo `M=15` warp-GEMV top-16. |
 | **Prefill & Batch (`Wave 3 + 4 + 4.5`)** | **`[DONE - Merged @ 6536cdd]`** | Lossless prefill **`37,524 tok/s`** (`1x PRO 6000`) & **`6,667 tok/s`** (`1x GB10`, beats TensorFold v3 across `8K..128K`); Wave 3B/3C `BatchDFlash2` `58%` graph hit, **`4,106 tok/s`** (`c=64`). Accelerates `S3.1` rollout collection `~2x`. | Follow-up batch item: bucketize `BatchDecoder` graphs (`81/115` bypasses at `c=64`). |
@@ -74,14 +74,14 @@ Nearly every sharded dimension of both `Inkling-2-Mini` and `DFlash2` divides cl
 |---|---:|---:|---|
 | Target Q / KV Heads | `24 Q / 8 KV` (3:1 GQA) | **`3 Q / 1 KV`** | Exact |
 | Target MoE Intermediate `I` (L0-19 NVFP4) | `1,152` | **`144`** (`9x` 16-elem NVFP4 blocks) | Exact |
-| Target MoE Intermediate `I` (L20-23 MXFP8) | `1,152` | **`144`** (`4.5x` 32-elem MXFP8 blocks!) | **Not divisible by 32** (see options below) |
-| Target Vocabulary `V` | `200,058` | **`25,008`** (`v_end` padded by 6) | Exact |
+| Target MoE Intermediate `I` (L20-23 MXFP8) | `1,152` | **`160` (ranks 0..5) / `128` (ranks 6..7)** | Exact `6*160 + 2*128 = 1,152` (`S2.1` implemented!) |
+| Target Vocabulary `V` | `200,058` | **`25,008`** (`v_end` uneven last shard) | Exact (`TpVocabBounds` in `S2.1`) |
 | `DFlash2` Q / KV Heads | `32 Q / 8 KV` (4:1 GQA) | **`4 Q / 1 KV`** | Exact |
 | `DFlash2` MLP Intermediate `I` | `6,912` | **`864`** (`27x` 32-elem blocks) | Exact |
 
-> **`S2.1` Architectural Choice for `L20-23` MXFP8 (`I_local = 144`):**
-> - **Option A (Pure `TP=8`):** Pad `L20-23` `I_local` to `160` (`5 x 32`, zero-padded tail on 4/24 layers = `< 2%` extra MoE bytes), OR quantize `L20-23` to NVFP4 (`I_local = 144` exact; `ARCH-07` verified `KL 0.00246`, `65/66` top-1, `33/33` golden).
-> - **Option B (`TP=8` Attention + `EP=8` MoE):** Keep `3 Q / 1 KV` head per GPU for attention and shard experts (`16` full `I = 1,152` experts/GPU, exact `36 x 32` for both NVFP4 and MXFP8). At `M = 16` (`E_uniq ≈ 45.3`), average load is `~5.7` experts/GPU (binomial max `~9-10`, so evaluate straggler overhead vs pure `TP=8` padded L20-23 on real `8x B200`).
+> **`S2.1` Implemented Solution for `L20-23` MXFP8 (`9076d61`):**
+> - **Implemented (`Pure TP=8`, zero weight padding):** Ranks `0..5` own `I_local = 160` (`5 x 32` MXFP8 blocks) and ranks `6..7` own `I_local = 128` (`4 x 32` blocks), summing to exact `1,152` across all 8 ranks with zero wasted MoE bytes and exact 32-element MXFP8 block alignment on every rank. All 6 widths (`{1152, 576, 288, 160, 144, 128}`) are supported across decode, prefill, and batch MoE (`sm_120a`/`sm_121a` and `sm_100a`/`sm_103a` `tcgen05`).
+> - **Optional future A/B on live `8x B200`:** Benchmark `TP=8` Attention + `EP=8` MoE (`16` full `I = 1,152` experts/GPU) vs pure `TP=8` once `8x B200` silicon is live.
 
 ---
 
@@ -188,12 +188,38 @@ Every stage has an objective **Go/No-Go gate** on cheaper hardware before spendi
 
 ---
 
+## 5B. Live Bring-Up Commands (`1x B200` & `8x B200`, Ready Now on `main@9bff272`)
+
+All `$0` code preparation for Stage 1 (`S1.1`) and Stage 2 (`S2.1` + `S2.2`) is merged on `main`. When a live B200/B300 node is provisioned:
+
+```bash
+# 1. One-command 1x B200/B300 bring-up: builds sm_100a (or sm_103a), runs CTest parity
+#    with INGINE_SM100_TCGEN05=0 and =1, then benchmarks c=1 + batch c=32/64/128 (Goal A)
+./scripts/b200_bringup.sh --model-dir models/Inkling-2-Mini --dflash2-dir models/Inkling-2-Mini-DFlash2
+
+# 2. Launch 1x B200 production server (1M solo + 128x32K batch, tcgen05 auto-ON)
+./scripts/serve_b200.sh fast     # or: ./scripts/serve_b200.sh exact
+
+# 3. Verify 8x B200 intra-node NVLS / P2P collectives (tp_comm)
+cmake -S tp_comm -B tp_comm/build-100a -G Ninja \
+  -DINKLING_COMM_CUDA_ARCHITECTURES=100a -DINKLING_COMM_BUILD_TOOLS=ON
+cmake --build tp_comm/build-100a -j
+ctest --test-dir tp_comm/build-100a --output-on-failure
+```
+
+Runtime diagnostic knobs on `sm_100a` / `sm_103a`:
+- `INGINE_SM100_TCGEN05=auto|1|0`: toggle `tcgen05` UMMA kernels (`wgemm`, `batch/moe`, `fp8_gemm`, `head_sample_nvfp4`) for clean A/B parity & timing against fallback.
+- `INKLING_COMM_BACKEND=auto|nvls|p2p|loopback|roce_uma`: force NVLS (`multimem`), CUDA P2P, or single-GPU loopback for `TP in {1, 2, 4, 8}`.
+- `--spec-widths wide16`: opt-in `BLOCK=16` (`Gamma=15`) verify engine (`S3.2`), ready for `S3.1` distilled checkpoints.
+
+---
+
 ## 6. Key Risks & Mitigations
 
 | Risk | Impact | Mitigation |
 |---|---|---|
 | **96 AllReduces dominate `TP=8` even over NVLink 5** | If `NVLS` AR is `4 us` instead of `2.5 us` -> `+144 us` (`0.95 ms` round) | Fuse `NVLS` directly into `Wo`/`MoE W2` epilogues (zero separate comm kernel launch!) + use `FP16/BF16` wire on MoE (`DEAD-02`: keep `Wo` FP32). |
-| **`L20-23` MXFP8 `I_local = 144` not divisible by 32 under `TP=8`** | Native MXFP8 32-elem block scale misalignment on 4 coda layers | Zero-pad `I_local -> 160` (`< 2%` extra MoE bytes), or convert L20-23 to NVFP4 (`ARCH-07` `KL 0.00246`), or benchmark `TP=8 Attn + EP=8 MoE` (`16` full `I=1152` experts/GPU). |
+| **`L20-23` MXFP8 `I_local = 144` not divisible by 32 under `TP=8`** | Native MXFP8 32-elem block scale misalignment on 4 coda layers | **RESOLVED in `S2.1` (`9076d61`):** uneven exact `160` (ranks 0..5) / `128` (ranks 6..7) MXFP8 split (`0` wasted bytes) across decode, prefill, and batch MoE (`sm_120a`/`sm_121a` + `sm_100a` `tcgen05`). |
 | **Distilled `Gamma=15` `DFlash2` plateaus at `alpha + 1 ≈ 6.5-7.5` on prose** | `c=1` hits `10K+` on code/math/thinking, `~8K` on high-entropy prose | Use 2-pass iterative diffusion refinement on positions `8..15` (`+40 us` draft) + exact Leviathan rejection sampling (Track #4) + `4K-8K` drafter window + opt-in `PromptLookupIndex` (`S0.3c`) for verbatim spans. |
 | **MoE `E_uniq(16)` increases DRAM bytes at `M = 16`** | `E_uniq` grows `30.6 -> 45.3` (`+48%` MoE bytes) | At `64 TB/s`, `+48%` of `110 us` is only **`+53 us`** - easily paid for by `+70%` higher `alpha + 1`! |
 | **Host/HTTP overhead caps real SSE `c = 1` below engine speed** | Fast engine bottlenecked by JSON/HTTP framing at `10K tok/s` | Emit multi-token SSE chunks per accepted verify block (1 SSE event per round = `~1.2K` events/sec, not `10K`), keeping HTTP overhead `< 20 us`. |
