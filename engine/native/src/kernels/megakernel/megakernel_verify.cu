@@ -51,11 +51,6 @@ struct Verify {
 static_assert(sizeof(Verify) < 32764);
 
 constexpr int verify_threads = 256, warps = verify_threads / 32;
-union WarpScratch {
-  uint4 inputs[4 * 32];
-  float partial[8][32];
-};
-
 union alignas(16) VerifyScratch {
   struct {
     float current[H], mixed[H], inv[6], scores[6];
@@ -65,7 +60,7 @@ union alignas(16) VerifyScratch {
   struct {
     float numerators[warps][D], peaks[warps], sums[warps];
   } attn;
-  WarpScratch mma[warps];
+  Bf down[GATE_RANK];
   int expert_index[EXPERTS];
   head::Candidate candidates[verify_threads];
 };
@@ -94,26 +89,55 @@ __device__ __forceinline__ float verify_inverse_rms(const T* x, int n) {
   return rsqrtf(verify_sum(s) / n + EPS);
 }
 
+// A cooperative launch guarantees that every producer CTA is resident. These
+// handoffs have at most 48 producers, usually one at M=1. The next dense
+// projection can start as soon as its input rows are visible. Its following
+// grid barrier also retires readers before the storage is reused.
+constexpr int ready_words = 3 * 16;
+__device__ unsigned* ready_flags(const Verify& a) {
+  return reinterpret_cast<unsigned*>(a.logits + a.m * UNPADDED_VOCAB - 3 * H - ready_words);
+}
+
+__device__ void publish_rows(const Verify& a, int rows, unsigned epoch) {
+  if (a.comm.ranks > 1 || !epoch) {
+    barrier();
+    return;
+  }
+  auto* flags = ready_flags(a);
+  const unsigned producers = min(unsigned(rows), gridDim.x);
+  if (blockIdx.x < producers) {
+    __syncthreads();
+    if (!threadIdx.x)
+      asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(flags + blockIdx.x), "r"(epoch) : "memory");
+  }
+  if (threadIdx.x < producers) {
+    unsigned observed;
+    do {
+      asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(observed) : "l"(flags + threadIdx.x) : "memory");
+    } while (observed < epoch);
+  }
+  __syncthreads();
+}
+
 struct Blocks {
-  const float *b0{}, *b1{}, *b2{}, *end{}, *extra{};
-  int count{};
+  int count{}, pass{};
+  const float* extra{};
   __device__ void add(const float* x) {
     extra = x;
     ++count;
   }
-  __device__ const float* get(int j) const {
+  __device__ const float* get(const Verify& a, int j) const {
     if (extra && j == count - 1) return extra;
-    return j == 0 ? b0 : j == 1 ? b1 : j == 2 ? b2 : end;
+    return j == 0 ? a.b0 : j == 1 ? a.b1 : j == 2 ? a.b2[pass] : a.end[2];
   }
 };
-__device__ Blocks blocks(const Verify& a, int layer, int pass) {
-  return {a.b0,     a.b1,    a.b2[layer < LOOP_END ? pass : 2],
-          a.end[2], nullptr, (layer >= 1) + (layer >= 7) + (layer >= 13) + (layer >= 19)};
+__device__ Blocks blocks(int layer, int pass) {
+  return {(layer >= 1) + (layer >= 7) + (layer >= 13) + (layer >= 19), layer < LOOP_END ? pass : 2};
 }
 
 __device__ void mix(VerifyScratch& scratch, const Verify& a, Blocks blocks, const float* base, const float* write,
                     const float* dir, const float* aw, float* partial, const float* query, int nq, const float* norm,
-                    float* out, Bf* normalized, int tap = -1, bool copy_norm = false, bool publish = true) {
+                    float* out, Bf* normalized, int tap = -1, bool copy_norm = false, bool publish = true, unsigned epoch = 0) {
   auto& [current, mixed, inv, scores, moments] = scratch.mix;
   for (int r = blockIdx.x; r < a.m; r += gridDim.x) {
     const int off = r * H;
@@ -144,7 +168,7 @@ __device__ void mix(VerifyScratch& scratch, const Verify& a, Blocks blocks, cons
         // eighteen warp totals in channel order for every state and query.
         for (int i = threadIdx.x / 32; i < (blocks.count + 1) * parts; i += warps) {
           const int j = i / parts, k = i % parts;
-          const float* x = j == blocks.count ? current : blocks.get(j) + off;
+          const float* x = j == blocks.count ? current : blocks.get(a, j) + off;
           float4 z = reinterpret_cast<const float4*>(x)[k * 32 + lane];
           float4 w = reinterpret_cast<const float4*>(query + q * H)[k * 32 + lane];
           float sq = warp_sum(z.x * z.x + z.y * z.y + z.z * z.z + z.w * z.w);
@@ -178,7 +202,7 @@ __device__ void mix(VerifyScratch& scratch, const Verify& a, Blocks blocks, cons
         for (int c = threadIdx.x; c < H; c += verify_threads) {
           float val = 0;
           for (int j = 0; j <= blocks.count; ++j) {
-            float x = j == blocks.count ? current[c] : blocks.get(j)[off + c];
+            float x = j == blocks.count ? current[c] : blocks.get(a, j)[off + c];
             val += scores[j] * (x * inv[j]);
           }
           mixed[c] = val;
@@ -187,7 +211,23 @@ __device__ void mix(VerifyScratch& scratch, const Verify& a, Blocks blocks, cons
         for (int c = threadIdx.x; c < H; c += verify_threads) mixed[c] = current[c];
       }
       __syncthreads();
-      float s = normalized ? verify_inverse_rms(mixed, H) : 1.f;
+      float s = 1.f;
+      if (normalized) {
+        for (int k = threadIdx.x / 32; k < H / 128; k += warps) {
+          const float4 v = reinterpret_cast<const float4*>(mixed)[k * 32 + threadIdx.x % 32];
+          float sq = __fmaf_rn(v.w, v.w, __fmaf_rn(v.z, v.z, __fmaf_rn(v.x, v.x, __fmul_rn(v.y, v.y))));
+          sq = warp_sum(sq);
+          if (!(threadIdx.x % 32)) moments[0][k].x = sq;
+        }
+        __syncthreads();
+        if (!threadIdx.x) {
+          float sq = 0;
+          for (int k = 0; k < H / 128; ++k) sq += moments[0][k].x;
+          inv[0] = rsqrtf(sq / H + EPS);
+        }
+        __syncthreads();
+        s = inv[0];
+      }
       for (int c = threadIdx.x; c < H; c += verify_threads) {
         int i = (q * a.m + r) * H + c;
         if (out) out[i] = mixed[c];
@@ -200,7 +240,7 @@ __device__ void mix(VerifyScratch& scratch, const Verify& a, Blocks blocks, cons
       __syncthreads();
     }
   }
-  if (publish) barrier();
+  if (publish) publish_rows(a, a.m, epoch);
 }
 
 enum class WeightType { Bf16, Fp8, Nvfp4, Mxfp8 };
@@ -211,12 +251,6 @@ template <int Halves>
 struct MmaTile {
   float d[Halves][4]{};
 };
-
-// Four uint4s per lane cover the two widest FP8 B fragments. Copy them
-// before fetching A, so the warp can decode its weights while B is in flight.
-__device__ __forceinline__ uint4* activation_tile_lane() {
-  return verify_scratch().mma[threadIdx.x / 32].inputs + threadIdx.x % 32;
-}
 
 template <WeightType Type, bool ExpertOrder = true, int Halves>
 __device__ __forceinline__ void mma_columns(MmaTile<Halves>& total, const uint8_t* weights, const uint8_t* scales,
@@ -233,28 +267,13 @@ __device__ __forceinline__ void mma_columns(MmaTile<Halves>& total, const uint8_
   for (int k = begin; k < end; k += 4 * chunk) {
     const int c = k + (lane % 4) * chunk;
     const bool live = c < end;
-    if constexpr (!nv && !mx) {
-#pragma unroll
-      for (int h = 0; h < Halves; ++h) {
-        const auto* x = h ? x1 : x0;
-#pragma unroll
-        for (int j = 0; j < chunk / 8; ++j) {
-          auto* dst = activation_tile_lane() + (h * 2 + j) * 32;
-          if (live && x)
-            dense::cp_async16(dst, x + c + j * 8);
-          else
-            *dst = {};
-        }
-      }
-      asm volatile("cp.async.commit_group;" ::: "memory");
-    }
     uint4 lo{}, hi{};
     dense::WeightPair lo_mx{}, hi_mx{};
     if constexpr (mx) {
       // Expert rows and K shards are padded to whole 32-element blocks.
       if (live) {
-        lo_mx = dense::ld_global_256_nc_na<l2::Evict::none, true>(a + c, 0);
-        hi_mx = dense::ld_global_256_nc_na<l2::Evict::none, true>(b + c, 0);
+        lo_mx = dense::ld_global_256_nc_na<l2::Evict::none>(a + c, 0);
+        hi_mx = dense::ld_global_256_nc_na<l2::Evict::none>(b + c, 0);
       }
     } else {
       const int off = c * bytes / (nv ? 2 : 1);
@@ -273,27 +292,6 @@ __device__ __forceinline__ void mma_columns(MmaTile<Halves>& total, const uint8_
         if (live && r + 8 < end_row) hi = l2::ld_stream<l2::Evict::none>(b + off, 0);
       }
     }
-    // Expert formats reuse the per-warp scratch for compressed weights.
-    // Each lane stores its own codewords in separate 32-bank planes.
-    auto word_plane = [&](int slot) {
-      auto& storage = verify_scratch().mma[threadIdx.x / 32];
-      return reinterpret_cast<uint32_t*>(storage.inputs) + slot * 128 + (threadIdx.x % 32);
-    };
-    auto stage_weight = [&](int slot, uint4 v) {
-      auto p = word_plane(slot);
-      p[0] = v.x;
-      p[32] = v.y;
-      p[64] = v.z;
-      p[96] = v.w;
-    };
-    if constexpr (nv || mx) {
-      stage_weight(0, mx ? lo_mx.lo : lo);
-      stage_weight(1, mx ? hi_mx.lo : hi);
-      if constexpr (mx) {
-        stage_weight(2, lo_mx.hi);
-        stage_weight(3, hi_mx.hi);
-      }
-    }
     auto scale_at = [&](size_t index, int row) -> unsigned {
       if (!live || row >= end_row) return 0;
       if constexpr (nv) return *reinterpret_cast<const uint16_t*>(scales + index / 16);
@@ -301,20 +299,15 @@ __device__ __forceinline__ void mma_columns(MmaTile<Halves>& total, const uint8_
       return 0;
     };
     unsigned sa = scale_at(i + c, r), sb = scale_at(i + 8 * pitch + c, r + 8);
-    if constexpr (!nv && !mx) asm volatile("cp.async.wait_group 0;" ::: "memory");
     MmaTile<Halves> part{};
-    // Rolling the decode on SM12 keeps both token fragments within 96 registers.
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    // Roll the codeword decode to bound live registers for two token fragments.
 #pragma unroll 1
-#else
-#pragma unroll
-#endif
     for (int j = 0; j < chunk; j += 8) {
-      auto decode = [&](uint4 raw, int side, unsigned scale) {
+      auto decode = [&](uint4 raw, uint4 upper, unsigned scale) {
         if constexpr (Type == WeightType::Bf16) return raw;
         uint4 ret;
         if constexpr (nv) {
-          auto word = static_cast<volatile uint32_t*>(word_plane(side))[32 * (j / 8)];
+          const uint32_t word = j == 0 ? raw.x : j == 8 ? raw.y : j == 16 ? raw.z : raw.w;
           const unsigned scale_byte = (scale >> (j >= 16 ? 8 : 0)) & 255;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && \
     (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FAMILY_SPECIFIC__))
@@ -334,13 +327,10 @@ __device__ __forceinline__ void mma_columns(MmaTile<Halves>& total, const uint8_
 #pragma unroll
           for (int p = 0; p < 4; ++p) {
             int w = (j % 16) / 4 + p / 2;
-            uint32_t word;
-            if constexpr (mx)
-              word = static_cast<volatile uint32_t*>(word_plane(2 * (j / 16) + side))[32 * w];
-            else
-              word = w < 2 ? (w ? raw.y : raw.x) : (w == 2 ? raw.z : raw.w);
+            const uint4 v = mx && j >= 16 ? upper : raw;
+            const uint32_t word = w < 2 ? (w ? v.y : v.x) : (w == 2 ? v.z : v.w);
             uint16_t bits = word >> (16 * (p % 2));
-#if defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && (__CUDA_ARCH_FAMILY_SPECIFIC__ >= 1000) && \
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FAMILY_SPECIFIC__)) && \
     (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2))
             if constexpr (!mx) {
               asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(reinterpret_cast<uint32_t*>(&ret)[p]) : "h"(bits));
@@ -354,16 +344,13 @@ __device__ __forceinline__ void mma_columns(MmaTile<Halves>& total, const uint8_
         }
         return ret;
       };
-      auto wa = decode(lo, 0, sa), wb = decode(hi, 1, sb);
+      auto wa = decode(mx ? lo_mx.lo : lo, lo_mx.hi, sa);
+      auto wb = decode(mx ? hi_mx.lo : hi, hi_mx.hi, sb);
 
 #pragma unroll
       for (int h = 0; h < Halves; ++h) {
         auto x = h ? x1 : x0;
-        uint4 v;
-        if constexpr (nv || mx)
-          v = live && x ? dense::ld_act(x + c + j) : uint4{};
-        else
-          v = activation_tile_lane()[(h * 2 + j / 8) * 32];
+        const uint4 v = live && x ? dense::ld_act(x + c + j) : uint4{};
         auto& d = ExpertOrder && (nv || mx) ? part.d[h] : total.d[h];
         nvfp4::mma_bf16(d, wa.x, wb.x, wa.y, wb.y, v.x, v.y);
         nvfp4::mma_bf16(d, wa.z, wb.z, wa.w, wb.w, v.z, v.w);
@@ -378,138 +365,162 @@ __device__ __forceinline__ void mma_columns(MmaTile<Halves>& total, const uint8_
   }
 }
 
-template <int Halves, class Store>
-__device__ __forceinline__ void finish_tile(VerifyScratch& scratch, const MmaTile<Halves>& d, int first, int end, int m,
-                                            int splits, Store store) {
-  const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
-  if (warp < splits) {
-#pragma unroll
-    for (int h = 0; h < Halves; ++h)
-#pragma unroll
-      for (int j = 0; j < 4; ++j) scratch.mma[warp].partial[h * 4 + j][lane] = d.d[h][j];
-  }
-  __syncthreads();
-  // One consumer warp per accumulator component. The producers and
-  // consumers both access 32 contiguous banks for each shared instruction.
-  const int row = first + lane / 4 + (warp % 4 / 2) * 8;
-  const int token = (warp / 4) * 8 + 2 * (lane % 4) + warp % 2;
-  if (warp < Halves * 4 && row < end && token < m) {
-    float val = 0;
-    for (int s = 0; s < splits; ++s) val += scratch.mma[s].partial[warp][lane];
-    store(row, token, val);
-  }
-  __syncthreads();
-}
+// Each split has one FP32 output plane. The next consumer adds the planes in
+// K order before applying the row scale or BF16 rounding.
+struct SplitProjection {
+  float* data;
+  int pitch, splits;
 
-template <int Halves, class Store>
-__device__ __forceinline__ void dense_tile(VerifyScratch& scratch, const Matrix& w, int first, int end, const Bf* x,
-                                           int m, int splits, Store store) {
-  const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, g = lane / 4;
-  const Bf* x0 = g < m ? x + g * w.cols : nullptr;
-  const Bf* x1 = g + 8 < m ? x + (g + 8) * w.cols : nullptr;
-  MmaTile<Halves> d{};
-  if (warp < splits) {
-    const int chunk = w.scale ? 64 : 32;
-    const int steps = (w.cols + chunk - 1) / chunk;
-    const int start = (steps * warp / splits) * chunk;
-    const int stop = min(w.cols, steps * (warp + 1) / splits * chunk);
-    auto* data = static_cast<const uint8_t*>(w.weights);
-    if (w.scale)
-      mma_columns<WeightType::Fp8>(d, data, nullptr, 1, w.cols, first, end, x0, x1, start, stop);
-    else
-      mma_columns<WeightType::Bf16>(d, data, nullptr, 1, w.cols, first, end, x0, x1, start, stop);
+  __device__ float sum(int i) const {
+    float x = data[i];
+    for (int k = 1; k < splits; ++k) x += data[k * pitch + i];
+    return x;
   }
-  finish_tile(scratch, d, first, end, m, splits,
-              [&](int r, int t, float v) { store(r, t, w.scale ? v * w.scale[r] : v); });
-}
+};
 
-template <class Store>
-__device__ __forceinline__ void dense_project(VerifyScratch& scratch, const Matrix& w, int first, int end, const Bf* x,
-                                              int m, int splits, Store store) {
-  for (int r = first + 16 * blockIdx.x; r < end; r += 16 * gridDim.x) {
-    if (m > 8)
-      dense_tile<2>(scratch, w, r, end, x, m, splits, store);
-    else
-      dense_tile<1>(scratch, w, r, end, x, m, splits, store);
-  }
+__device__ SplitProjection projection_workspace(const Verify& a, int rows, int splits) {
+  // A local vocabulary shard has at least 25,007 floats per token at TP=8.
+  // The head starts after the last visit and the preceding head rendezvous
+  // retires readers before the next verifier can reuse this storage.
+  return {a.comm.ranks == 1 ? a.logits : a.comm.shards[a.comm.rank], a.m * rows, splits};
 }
 
 template <int Halves>
-__device__ __forceinline__ void apply_gates(const Verify& a, const Gates& w, const float* hidden, float* msgs,
-                                            const Bf* down, int groups, bool shared_hidden) {
+__device__ __forceinline__ void dense_split(const Matrix& w, int first, int end, const Bf* x, int m,
+                                            int split, int splits, float* dst, int stride, int offset) {
   const int lane = threadIdx.x % 32, g = lane / 4;
-  for (int tile = int(blockIdx.x * warps + threadIdx.x / 32); tile < groups * (H / 16);
-       tile += int(gridDim.x * warps)) {
-    const int group = tile / (H / 16), row = tile % (H / 16) * 16;
-    const Bf* x = down + group * a.m * GATE_RANK;
-    const Bf* x0 = g < a.m ? x + g * GATE_RANK : nullptr;
-    const Bf* x1 = g + 8 < a.m ? x + (g + 8) * GATE_RANK : nullptr;
-    MmaTile<Halves> forget{}, gain{};
-    auto project = [&](const Bf* weights, MmaTile<Halves>& d) {
-      auto bytes = reinterpret_cast<const uint8_t*>(weights + group * H * GATE_RANK);
-      mma_columns<WeightType::Bf16>(d, bytes, nullptr, 1, GATE_RANK, row, H, x0, x1, 0, GATE_RANK);
-    };
-    project(w.forget, forget);
-    project(w.gain, gain);
+  const Bf* x0 = g < m ? x + g * w.cols : nullptr;
+  const Bf* x1 = g + 8 < m ? x + (g + 8) * w.cols : nullptr;
+  const int chunk = w.scale ? 64 : 32;
+  const int steps = (w.cols + chunk - 1) / chunk;
+  const int start = (steps * split / splits) * chunk;
+  const int stop = min(w.cols, steps * (split + 1) / splits * chunk);
+  auto* data = static_cast<const uint8_t*>(w.weights);
+  MmaTile<Halves> d{};
+  if (w.scale)
+    mma_columns<WeightType::Fp8>(d, data, nullptr, 1, w.cols, first, end, x0, x1, start, stop);
+  else
+    mma_columns<WeightType::Bf16>(d, data, nullptr, 1, w.cols, first, end, x0, x1, start, stop);
 #pragma unroll
-    for (int h = 0; h < Halves; ++h)
+  for (int h = 0; h < Halves; ++h)
 #pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        const int t = h * 8 + 2 * (lane % 4) + j % 2, c = row + g + (j / 2) * 8;
-        if (t < a.m) {
-          const int i = (group * a.m + t) * H + c;
-          msgs[i] =
-              (1.f - tanhf(forget.d[h][j])) * hidden[shared_hidden ? t * H + c : i] + tanhf(gain.d[h][j]) * msgs[i];
-        }
+    for (int j = 0; j < 4; ++j) {
+      const int t = h * 8 + 2 * (lane % 4) + j % 2, r = first + g + 8 * (j / 2);
+      if (t < m && r < end) dst[t * stride + r + offset] = d.d[h][j];
+    }
+}
+
+template <bool Fp8>
+__device__ void dense_single(const Matrix& w, int first, int end, const Bf* x, float* dst) {
+  constexpr int lanes = Fp8 ? 16 : 32, width = Fp8 ? 16 : 8;
+  const int lane = threadIdx.x % lanes;
+  for (int r = first + blockIdx.x + gridDim.x * (threadIdx.x / lanes); r < end;
+       r += gridDim.x * (verify_threads / lanes)) {
+    float dot = 0;
+    for (int c = lane * width; c < w.cols; c += lanes * width) {
+      const size_t i = size_t(r) * (w.pitch ? w.pitch : w.cols) + c;
+      float weights[width], input[width];
+      if constexpr (Fp8) {
+        dense::unpack_e4m3x16(l2::ld_stream<l2::Evict::none>(static_cast<const uint8_t*>(w.weights) + i, 0), weights);
+        dense::unpack_bf16x8(dense::ld_act(x + c + 8), input + 8);
+      } else {
+        dense::unpack_bf16x8(l2::ld_stream<l2::Evict::none>(static_cast<const Bf*>(w.weights) + i, 0), weights);
       }
+      dense::unpack_bf16x8(dense::ld_act(x + c), input);
+#pragma unroll
+      for (int k = 0; k < width; ++k) dot = fmaf(weights[k], input[k], dot);
+    }
+    dot = dense::group_sum<lanes>(dot);
+    if (!lane) dst[r] = dot;
+  }
+}
+
+__device__ void dense_project(const Matrix& w, int first, int end, const Bf* x, int m, SplitProjection part,
+                              int stride, int offset = 0) {
+  if (part.splits == 1 && m == 1 && w.cols % 256 == 0) {
+    // All supported scalar K widths are a multiple of the lane group's 256 columns.
+    if (w.scale) dense_single<true>(w, first, end, x, part.data + offset);
+    else dense_single<false>(w, first, end, x, part.data + offset);
+    return;
+  }
+  const int tiles = (end - first + 15) / 16;
+  // Stripe short stages across CTAs before using their second warp.
+  for (int task = blockIdx.x + gridDim.x * (threadIdx.x / 32); task < tiles * part.splits;
+       task += gridDim.x * warps) {
+    const int split = task / tiles, row = first + 16 * (task % tiles);
+    float* dst = part.data + split * part.pitch;
+    if (m > 8)
+      dense_split<2>(w, row, end, x, m, split, part.splits, dst, stride, offset);
+    else
+      dense_split<1>(w, row, end, x, m, split, part.splits, dst, stride, offset);
   }
 }
 
 __device__ __forceinline__ void gates(VerifyScratch& scratch, const Verify& a, const Gates& w, const float* hidden,
-                                      float* msgs, int groups, bool shared_hidden, const float* norm, Bf* output) {
+                                      float* msgs, int groups, bool shared_hidden, const float* norm, Bf* output, unsigned epoch) {
   // y and y2 each hold two BF16 slabs. For the third QKV group the
   // three-slab output is free until every down projection finishes.
   auto inputs = [&](int g) {
     return g == 2 ? output : reinterpret_cast<Bf*>(g ? a.y2 : a.y);
   };
-  for (int j = blockIdx.x; j < groups * a.m; j += gridDim.x) {
-    const int g = j / a.m, t = j % a.m;
-    const float* h = hidden + (shared_hidden ? t : j) * H;
-    const float* msg = msgs + j * H;
-    auto dst = inputs(g) + t * 2 * H;
-    const float hi = verify_inverse_rms(h, H), mi = verify_inverse_rms(msg, H);
-    for (int c = threadIdx.x; c < H; c += verify_threads) {
-      dst[c] = __float2bfloat16_rn(h[c] * hi);
-      dst[c + H] = __float2bfloat16_rn(msg[c] * mi);
+  for (int t = blockIdx.x; t < a.m; t += gridDim.x) {
+    for (int g = 0; g < groups; ++g) {
+      const int j = g * a.m + t;
+      const float* h = hidden + (shared_hidden ? t : j) * H;
+      const float* msg = msgs + j * H;
+      auto dst = inputs(g) + t * 2 * H;
+      const float hi = verify_inverse_rms(h, H), mi = verify_inverse_rms(msg, H);
+      for (int c = threadIdx.x; c < H; c += verify_threads) {
+        dst[c] = __float2bfloat16_rn(h[c] * hi);
+        dst[c + H] = __float2bfloat16_rn(msg[c] * mi);
+      }
     }
   }
   barrier();
-  Bf* down = reinterpret_cast<Bf*>(a.proj[0]);
-  constexpr int tiles = GATE_RANK / 16;
-  for (int tile = blockIdx.x; tile < groups * tiles; tile += gridDim.x) {
-    const int g = tile / tiles, row = tile % tiles * 16;
-    Matrix weights{w.down + g * GATE_RANK * 2 * H, nullptr, GATE_RANK, 2 * H};
-    auto store = [&](int r, int t, float v) {
-      down[(g * a.m + t) * GATE_RANK + r] = __float2bfloat16_rn(v);
-    };
-    if (a.m > 8)
-      dense_tile<2>(scratch, weights, row, GATE_RANK, inputs(g), a.m, warps, store);
-    else
-      dense_tile<1>(scratch, weights, row, GATE_RANK, inputs(g), a.m, warps, store);
+  const int width = groups * GATE_RANK;
+  // Split tall-K gate dots across CTAs. At M=1 the discrete gate adds two
+  // warp-reduced FP32 dots (hidden and message) before its sole BF16 cast.
+  const SplitProjection part{a.comm.ranks == 1 ? a.logits : a.comm.shards[a.comm.rank],
+                             a.m * width, a.m == 1 ? 2 : 16};
+  for (int g = 0; g < groups; ++g) {
+    const Bf* weights = w.down + g * GATE_RANK * 2 * H;
+    if (a.m == 1) {
+      for (int half = 0; half < 2; ++half) {
+        Matrix slice{weights + half * H, nullptr, GATE_RANK, H, {}, 2 * H};
+        dense_single<false>(slice, 0, GATE_RANK, inputs(g) + half * H,
+                            part.data + half * width + g * GATE_RANK);
+      }
+    } else {
+      Matrix matrix{weights, nullptr, GATE_RANK, 2 * H};
+      dense_project(matrix, 0, GATE_RANK, inputs(g), a.m, part, width, g * GATE_RANK);
+    }
   }
   barrier();
-  if (a.m > 8)
-    apply_gates<2>(a, w, hidden, msgs, down, groups, shared_hidden);
-  else
-    apply_gates<1>(a, w, hidden, msgs, down, groups, shared_hidden);
-  barrier();
   for (int j = blockIdx.x; j < groups * a.m; j += gridDim.x) {
-    const float* gated = msgs + j * H;
+    const int group = j / a.m;
+    auto& x = scratch.down;
+    if (threadIdx.x < GATE_RANK)
+      x[threadIdx.x] = __float2bfloat16_rn(part.sum((j % a.m) * width + group * GATE_RANK + threadIdx.x));
+    __syncthreads();
+    float* gated = msgs + j * H;
+    for (int c = threadIdx.x; c < H; c += verify_threads) {
+      const int row = (group * H + c) * GATE_RANK;
+      float forget = 0, gain = 0;
+      for (int k = 0; k < GATE_RANK; k += 4) {
+#pragma unroll
+        for (int p = 3; p >= 0; --p) {
+          const float v = float(x[k + p]);
+          forget = fmaf(float(w.forget[row + k + p]), v, forget);
+          gain = fmaf(float(w.gain[row + k + p]), v, gain);
+        }
+      }
+      gated[c] = (1.f - tanhf(forget)) * hidden[(shared_hidden ? j % a.m : j) * H + c] + tanhf(gain) * gated[c];
+    }
     const float s = verify_inverse_rms(gated, H);
     for (int c = threadIdx.x; c < H; c += verify_threads)
       output[j * H + c] = __float2bfloat16_rn(gated[c] * s * norm[(j / a.m) * H + c]);
   }
-  barrier();
+  publish_rows(a, groups * a.m, epoch);
 }
 
 __device__ __forceinline__ float attn_sum(float x) {
@@ -527,13 +538,25 @@ __device__ void attention(VerifyScratch& scratch, const Verify& a, const LayerDa
   const int m = a.m, kv = a.layout.kvdim, hq = a.layout.qdim / D;
   const int stride_r = a.layout.rows[v.full];
   float* proj = a.proj[v.full];
-  for (int seg = 0; seg < (v.full ? NUM_SEGS : SEG_K_DYN); ++seg) {
+  const auto part = projection_workspace(a, stride_r, m == 1 ? 1 : 6);
+  const int segments = v.full ? NUM_SEGS : SEG_K_DYN;
+  for (int seg = 0; seg < segments; ++seg) {
     const int first = a.layout.weight_offsets[seg], end = a.layout.weight_offsets[seg + 1];
     const int input = (!v.full && !v.messages) || seg < SEG_K ? 0 : (seg == SEG_K || seg == SEG_K_DYN ? 1 : 2);
-    dense_project(scratch, l.proj, first, end, a.xin + input * m * H, m, 6,
-                  [&](int r, int t, float y) { proj[t * stride_r + a.layout.offsets[seg] + r - first] = bf(y); });
+    dense_project(l.proj, first, end, a.xin + input * m * H, m, part, stride_r, a.layout.offsets[seg] - first);
   }
   barrier();
+  auto projected = [&](int t, int seg, int c) {
+    float raw = part.sum(t * stride_r + a.layout.offsets[seg] + c);
+    return bf(l.proj.scale ? raw * l.proj.scale[a.layout.weight_offsets[seg] + c] : raw);
+  };
+  for (int seg = 0; seg < SEG_K; ++seg) {
+    const int rows = a.layout.weight_offsets[seg + 1] - a.layout.weight_offsets[seg];
+    for (int i = tid(); i < m * rows; i += stride()) {
+      const int t = i / rows, c = i % rows;
+      proj[t * stride_r + a.layout.offsets[seg] + c] = projected(t, seg, c);
+    }
+  }
   // Retain every old ring entry until all M queries have consumed it.
   // Temporary new keys and values fit in the completed attention mix buffer.
   float* fresh = a.attmix;
@@ -547,17 +570,19 @@ __device__ void attention(VerifyScratch& scratch, const Verify& a, const LayerDa
     float4 prior = reinterpret_cast<const float4*>(state + kv + c)[0];
     float4 recent = reinterpret_cast<const float4*>(state + 2 * kv + c)[0];
     for (int t = 0; t < m; ++t) {
-      const float* x = proj + t * stride_r;
-      float y[4];
+      float y[4], dyn[4]{};
+      if (v.full) {
+#pragma unroll
+        for (int z = 0; z < 4; ++z) dyn[z] = projected(t, side ? SEG_V_DYN : SEG_K_DYN, g * 4 + z);
+      }
 #pragma unroll
       for (int z = 0; z < 4; ++z) {
         const float o = reinterpret_cast<float*>(&older)[z], p = reinterpret_cast<float*>(&prior)[z];
         const float last = reinterpret_cast<float*>(&recent)[z];
-        const float cur = x[a.layout.offsets[side ? SEG_V : SEG_K] + c + z];
+        const float cur = projected(t, side ? SEG_V : SEG_K, c + z);
         if (a.history) a.hist[side][(v.conv * m + t) * kv + c + z] = cur;
         float val = 0;
         if (v.full) {
-          const float* dyn = x + a.layout.offsets[side ? SEG_V_DYN : SEG_K_DYN] + g * 4;
           val = __fmul_rn(w[c + z] + dyn[0], cur);
           val = __fadd_rn(val, __fmul_rn(w[kv + c + z] + dyn[1], last));
           val = __fadd_rn(val, __fmul_rn(w[2 * kv + c + z] + dyn[2], p));
@@ -603,8 +628,8 @@ __device__ void attention(VerifyScratch& scratch, const Verify& a, const LayerDa
     for (int k = 0; k < 4; ++k) {
       int c = h * D + 4 * lane + k;
       q[k] = x[c] * l.qs[c];
-      sq = fmaf(q[k], q[k], sq);
     }
+    sq = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
     const float qscale = clip(attn_sum(sq), QK_CLIP);
 #pragma unroll
     for (int k = 0; k < 4; ++k) q[k] = bf(bf(q[k] * qscale) * tau);
@@ -612,8 +637,11 @@ __device__ void attention(VerifyScratch& scratch, const Verify& a, const LayerDa
     rel = bf(bf(rel * clip(attn_sum(rel * rel), REL_CLIP)) * tau);
     constexpr float log2e = 1.4426950408889634f, qscale_log2 = .08838834764831845f * log2e;
     const float sink = x[a.layout.offsets[SEG_SINK] + h] * log2e;
-    // Exactly one partition contributes the learned sink mass.
-    float peak = sink, den = warp == 0 ? 1.f : 0.f;
+    if (m == 1) {
+#pragma unroll
+      for (int k = 0; k < 4; ++k) q[k] *= qscale_log2;
+    }
+    float peak = -CUDART_INF_F, den = 0.f;
     float num[4] = {};
     const int first = v.full ? 0 : max(0, pos + t - WINDOW + 1);
     for (int p = first + warp; p <= pos + t; p += warps) {
@@ -651,9 +679,19 @@ __device__ void attention(VerifyScratch& scratch, const Verify& a, const LayerDa
       load(a.values[v.full], 1, values);
 #pragma unroll
       for (int k = 0; k < 4; ++k) score = fmaf(q[k], keys[k], score);
+      if (m == 1) {
+        float first_four = __shfl_up_sync(0xffffffffu, score, 1);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) first_four = fmaf(q[k], keys[k], first_four);
+        score = __shfl_sync(0xffffffffu, first_four, lane | 1);
+#pragma unroll
+        for (int off = 2; off < 32; off *= 2) score += __shfl_xor_sync(0xffffffffu, score, off);
+      } else {
+        score = attn_sum(score) * qscale_log2;
+      }
       const int dist = pos + t - p;
       float bias = lane < D_REL && dist < REL_EXTENT ? rel * l.rp[lane * REL_EXTENT + dist] : 0.f;
-      score = fmaf(bf(attn_sum(bias)), log2e, attn_sum(score) * qscale_log2);
+      score = fmaf(bf(attn_sum(bias)), log2e, score);
       float next = fmaxf(peak, score), carry = exp2f(peak - next), weight = exp2f(score - next);
       den = den * carry + weight;
 #pragma unroll
@@ -670,7 +708,7 @@ __device__ void attention(VerifyScratch& scratch, const Verify& a, const LayerDa
     if (threadIdx.x < D) {
       float maximum = sink;
       for (int w = 0; w < warps; ++w) maximum = fmaxf(maximum, peaks[w]);
-      float total = 0, value = 0;
+      float total = exp2f(sink - maximum), value = 0;
       for (int w = 0; w < warps; ++w) {
         float rescale = exp2f(peaks[w] - maximum);
         total += sums[w] * rescale;
@@ -733,10 +771,6 @@ __device__ __forceinline__ void verify_phase(const DomainView& d, unsigned signa
 }
 
 __device__ __forceinline__ void reduce_projection(const DomainView& d, int count, unsigned signature) {
-  if (d.ranks == 1) {
-    barrier();
-    return;
-  }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1200
   asm volatile("fence.proxy.alias;" ::: "memory");
   verify_phase(d, signature, true);
@@ -759,14 +793,80 @@ __device__ __forceinline__ void reduce_projection(const DomainView& d, int count
 #endif
 }
 
+// Keep W2 dots outside the message buffers. A later token's convolution
+// still reads preceding rows while their CTAs can already start the next mix.
+static_assert(UNPADDED_VOCAB / 8 >= TOP_K * H);
+__device__ float* expert_slab(const Verify& a, int k) {
+  float* base = a.comm.ranks == 1 ? a.logits : a.comm.shards[a.comm.rank];
+  return base + k * a.m * H;
+}
+
+__device__ float weighted_experts(const Verify& a, int t, int c) {
+  float total = 0;
+  for (int k = 0; k < TOP_K; ++k)
+    total = __fadd_rn(total, __fmul_rn(a.wts[t * TOP_K + k], expert_slab(a, k)[t * H + c]));
+  return total;
+}
+
+// TP=1 has a full vocabulary buffer. Its last three rows of H floats are
+// disjoint from every projection plane. Save old history while producers
+// compute the next projection so each token CTA can finish its own window.
+__device__ float* old_window(const Verify& a) { return a.logits + a.m * UNPADDED_VOCAB - 3 * H; }
+
+__device__ void save_window(const Verify& a, int v, bool mlp) {
+  if (a.comm.ranks == 1) {
+    for (int i = tid(); i < 3 * H; i += stride())
+      old_window(a)[i] = a.state[2 + mlp][v * 3 * H + i];
+  }
+}
+
+template <bool Mlp>
+__device__ void local_epilogue(const Verify& a, int v, const float* conv, float* out) {
+  float* state = a.state[2 + Mlp] + v * 3 * H;
+  const auto& wo = a.layers[visit(v).layer].wo;
+  const auto part = projection_workspace(a, H, a.m == 1 ? 1 : a.layout.qdim / 384);
+  for (int t = blockIdx.x; t < a.m; t += gridDim.x) {
+    for (int c = threadIdx.x; c < H; c += verify_threads) {
+      float x[4]{};
+#pragma unroll 1
+      for (int j = 0; j < 4; ++j) {
+        const int row = t - 3 + j;
+        x[0] = x[1];
+        x[1] = x[2];
+        x[2] = x[3];
+        if (row < 0)
+          x[3] = old_window(a)[(row + 3) * H + c];
+        else if constexpr (Mlp)
+          x[3] = bf(weighted_experts(a, row, c));
+        else
+          x[3] = bf(part.sum(row * H + c) * (wo.scale ? wo.scale[c] : 1.f));
+      }
+      out[t * H + c] = residual_conv<Mlp>(reinterpret_cast<const float4*>(conv)[c], x);
+      if (a.history) a.hist[2 + Mlp][(v * a.m + t) * H + c] = x[3];
+      if (t + 1 == a.m) {
+#pragma unroll
+        for (int j = 0; j < 3; ++j) state[j * H + c] = x[j + 1];
+      }
+    }
+    // The following mix assigns this same row to this CTA.
+    __syncthreads();
+  }
+}
+
 __device__ void epilogue(const Verify& a, int v, const float* conv, float* out, bool mlp) {
+  if (a.comm.ranks == 1) {
+    if (mlp) local_epilogue<true>(a, v, conv, out);
+    else local_epilogue<false>(a, v, conv, out);
+    return;
+  }
   reduce_projection(a.comm, a.m * H, (a.m << 8) | (2 * v + mlp));
   float* state = a.state[2 + mlp] + v * 3 * H;
   for (int c = tid(); c < H; c += stride()) {
     const auto weights = reinterpret_cast<const float4*>(conv)[c];
     float x[4] = {state[c], state[H + c], state[2 * H + c], 0};
     for (int t = 0; t < a.m; ++t) {
-      x[3] = bf(a.comm.ranks == 1 ? out[t * H + c] : __ldcg(a.comm.local + slot + t * H + c));
+      const int i = t * H + c;
+      x[3] = bf(__ldcg(a.comm.local + slot + i));
       if (a.history) a.hist[2 + mlp][(v * a.m + t) * H + c] = x[3];
       out[t * H + c] = mlp ? residual_conv<true>(weights, x) : residual_conv<false>(weights, x);
       x[0] = x[1];
@@ -790,10 +890,10 @@ struct ActiveExperts {
 static_assert(sizeof(ActiveExperts) <= H * sizeof(float));
 static_assert(16 * TOP_K <= 256);
 
-__device__ void route(VerifyScratch& scratch, const Verify& a, const LayerData& l, ActiveExperts& plan) {
+__device__ void route(VerifyScratch& scratch, const Verify& a, const LayerData& l, ActiveExperts& plan, unsigned epoch) {
   Matrix router{l.router, nullptr, EXPERTS, H};
-  dense_project(scratch, router, 0, EXPERTS, a.xm, a.m, warps,
-                [&](int e, int t, float d) { a.y[t * EXPERTS + e] = sigmoid(d); });
+  const auto part = projection_workspace(a, EXPERTS, a.m == 1 ? 1 : 32);
+  dense_project(router, 0, EXPERTS, a.xm, a.m, part, EXPERTS);
   barrier();
   if (blockIdx.x == 0) {
     // All route selections and the membership plan fit in one CTA. Warp t
@@ -801,10 +901,12 @@ __device__ void route(VerifyScratch& scratch, const Verify& a, const LayerData& 
     const int lane = threadIdx.x % 32;
     for (int t = threadIdx.x / 32; t < a.m; t += warps) {
       unsigned ranked[EXPERTS / 32];
+      float scores[EXPERTS / 32];
 #pragma unroll
       for (int j = 0; j < EXPERTS / 32; ++j) {
         const int e = j * 32 + lane;
-        const unsigned bits = __float_as_uint((a.y[t * EXPERTS + e] + l.bias[e]) + 0.f);
+        scores[j] = sigmoid(part.sum(t * EXPERTS + e));
+        const unsigned bits = __float_as_uint((scores[j] + l.bias[e]) + 0.f);
         ranked[j] = bits & 0x80000000u ? ~bits : bits ^ 0x80000000u;
       }
       float selected = 0;
@@ -821,9 +923,11 @@ __device__ void route(VerifyScratch& scratch, const Verify& a, const LayerData& 
 #pragma unroll
         for (int j = 0; j < EXPERTS / 32; ++j)
           if (j * 32 + lane == e) ranked[j] = 0;
+        float score = e < 64 ? (e < 32 ? scores[0] : scores[1]) : (e < 96 ? scores[2] : scores[3]);
+        score = __shfl_sync(0xffffffffu, score, e % 32);
         if (lane == k) {
           a.ids[t * TOP_K + k] = e;
-          selected = a.y[t * EXPERTS + e];
+          selected = score;
         }
       }
       if (lane < TOP_K) {
@@ -858,13 +962,7 @@ __device__ void route(VerifyScratch& scratch, const Verify& a, const LayerData& 
       plan.count = count;
     }
   }
-  barrier();
-}
-
-// After the MLP gates, these eight [M,H] slabs are free until the next visit.
-__device__ inline float* expert_slab(const Verify& a, int k) {
-  static_assert(TOP_K == 8);
-  return k < 4 ? a.msgs + k * a.m * H : k < 7 ? a.attmix + (k - 4) * a.m * H : a.mlpmix;
+  publish_rows(a, 1, epoch);
 }
 
 template <bool Up, int Halves>
@@ -915,7 +1013,7 @@ __device__ __forceinline__ void expert_tile(const Verify& a, const LayerData& l,
 template <bool Up>
 __device__ __forceinline__ void expert_project(const Verify& a, const LayerData& l, const ActiveExperts& plan) {
   const int tiles = (Up ? 2 * l.width : H) / 16;
-  for (int i = int(blockIdx.x * warps + threadIdx.x / 32); i < plan.count * tiles; i += int(gridDim.x * warps)) {
+  for (int i = int(blockIdx.x + gridDim.x * (threadIdx.x / 32)); i < plan.count * tiles; i += int(gridDim.x * warps)) {
     const int u = i / tiles, row = 16 * (i % tiles), count = plan.members[u];
     if (count > 8)
       expert_tile<Up, 2>(a, l, plan, u, row, count);
@@ -925,32 +1023,41 @@ __device__ __forceinline__ void expert_project(const Verify& a, const LayerData&
   barrier();
 }
 
-__device__ void experts(VerifyScratch& scratch, const Verify& a, const LayerData& l) {
+__device__ void experts(VerifyScratch& scratch, const Verify& a, const LayerData& l, unsigned epoch) {
   auto& plan = *reinterpret_cast<ActiveExperts*>(a.y);
-  route(scratch, a, l, plan);
+  route(scratch, a, l, plan, epoch);
   expert_project<true>(a, l, plan);
   expert_project<false>(a, l, plan);
-  for (int i = tid(); i < a.m * H; i += stride()) {
-    float total = 0;
-    for (int k = 0; k < TOP_K; ++k)
-      total = __fadd_rn(total, __fmul_rn(a.wts[(i / H) * TOP_K + k], expert_slab(a, k)[i]));
-    (a.comm.ranks == 1 ? a.y2 : a.comm.local)[i] = total;
+  if (a.comm.ranks > 1) {
+    for (int i = tid(); i < a.m * H; i += stride())
+      a.comm.local[i] = weighted_experts(a, i / H, i % H);
   }
 }
 
 template <int Halves>
-__device__ __forceinline__ void verify_logits(VerifyScratch& scratch, const Verify& a, float* out) {
+__device__ void verify_logits(const Verify& a, float* out) {
   const auto& w = a.head;
-  const int warp = threadIdx.x / 32, g = (threadIdx.x % 32) / 4;
-  for (int row = 16 * blockIdx.x; row < w.rows; row += 16 * gridDim.x) {
-    MmaTile<Halves> d{};
-    // Each of the six warps computes one discrete 384-column partial.
-    if (warp < 6)
-      mma_columns<WeightType::Nvfp4, false>(d, w.codes, w.scales, w.outer_scale, H, row, w.rows,
-                                            g < a.m ? a.xf + g * H : nullptr,
-                                            g + 8 < a.m ? a.xf + (g + 8) * H : nullptr, 384 * warp, 384 * (warp + 1));
-    finish_tile(scratch, d, row, w.rows, a.m, 6,
-                [&](int r, int t, float v) { out[t * w.rows + r] = 30.f * tanhf(bf(v) / 30.f); });
+  const int lane = threadIdx.x % 32, g = lane / 4;
+  for (int tile = tid() / 32; tile < (w.rows + 15) / 16; tile += stride() / 32) {
+    const int row = tile * 16;
+    MmaTile<Halves> total{};
+#pragma unroll 1
+    for (int k = 0; k < H; k += 384) {
+      MmaTile<Halves> part{};
+      mma_columns<WeightType::Nvfp4, false>(part, w.codes, w.scales, w.outer_scale, H, row, w.rows,
+          g < a.m ? a.xf + g * H : nullptr, g + 8 < a.m ? a.xf + (g + 8) * H : nullptr, k, k + 384);
+#pragma unroll
+      for (int h = 0; h < Halves; ++h)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) total.d[h][j] += part.d[h][j];
+    }
+#pragma unroll
+    for (int h = 0; h < Halves; ++h)
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const int r = row + g + 8 * (j / 2), t = 8 * h + 2 * (lane % 4) + j % 2;
+        if (r < w.rows && t < a.m) out[t * w.rows + r] = 30.f * tanhf(bf(total.d[h][j]) / 30.f);
+      }
   }
 }
 
@@ -958,10 +1065,8 @@ __device__ void head_output(VerifyScratch& scratch, const Verify& a) {
   const auto& d = a.comm;
   const auto& w = a.head;
   float* logits = d.ranks == 1 ? a.logits : d.shards[d.rank];
-  if (a.m > 8)
-    verify_logits<2>(scratch, a, logits);
-  else
-    verify_logits<1>(scratch, a, logits);
+  if (a.m > 8) verify_logits<2>(a, logits);
+  else verify_logits<1>(a, logits);
   if (d.ranks == 1) return;
   // Neighboring ranks may have vocabulary shards of unequal width.
   verify_phase(d, (a.m << 8) | 96 | (int(a.full_logits) << 16), true);
@@ -1008,13 +1113,21 @@ __device__ void head_output(VerifyScratch& scratch, const Verify& a) {
   }
 }
 
-__global__ void __maxnreg__(96) verify_kernel(const __grid_constant__ Verify a) {
+// The two Blackwell instruction sets have different live ranges in the
+// unpack loop. The SM100 cap permits three 256-thread CTAs per SM.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1200
+constexpr int verify_registers = 80;
+#else
+constexpr int verify_registers = 92;
+#endif
+__global__ void __maxnreg__(verify_registers) verify_kernel(const __grid_constant__ Verify a) {
   // The host always launches a one-dimensional cooperative grid. Expose
   // its shape to the inlined cooperative-groups barrier and stride loops.
   __builtin_assume(blockDim.x == verify_threads && blockDim.y == 1 && blockDim.z == 1);
   __builtin_assume(threadIdx.y == 0 && threadIdx.z == 0 && blockIdx.y == 0 && blockIdx.z == 0);
   __builtin_assume(gridDim.y == 1 && gridDim.z == 1);
   auto& scratch = verify_scratch();
+  if (a.comm.ranks == 1 && tid() < ready_words) ready_flags(a)[tid()] = 0;
   const auto position = *a.pos;
   if (position < 0 || position > a.cap - a.m) asm volatile("trap;");
   for (int t = blockIdx.x; t < a.m; t += gridDim.x) {
@@ -1052,7 +1165,7 @@ __global__ void __maxnreg__(96) verify_kernel(const __grid_constant__ Verify a) 
     const float* write = (!i || restart) ? nullptr : a.y2;
     const float* dir = a.mdir ? a.mdir + prev * H : nullptr;
     const float* aw = a.mw ? a.mw + prev * 4 : nullptr;
-    Blocks b = blocks(a, n, p);
+    Blocks b = blocks(n, p);
     if (v.messages) {
       Blocks mb;
       mb.add(a.b2[p - 1]);
@@ -1062,21 +1175,27 @@ __global__ void __maxnreg__(96) verify_kernel(const __grid_constant__ Verify a) 
     }
     int tap = i == 5 ? 0 : i == 23 ? 1 : i == 41 ? 2 : -1;
     mix(scratch, a, b, base, write, dir, aw, hid != base ? hid : nullptr, l.attn_query, v.full ? 3 : 1, l.attn_norm,
-        v.messages ? a.attmix : nullptr, v.messages ? nullptr : a.xin, tap);
-    if (v.messages) gates(scratch, a, l.qkv_gate, a.attmix, a.msgs, 3, !v.full, l.qkv_norm, a.xin);
+        v.messages ? a.attmix : nullptr, v.messages ? nullptr : a.xin, tap, false, !v.messages, 3 * i + 1);
+    if (v.messages) gates(scratch, a, l.qkv_gate, a.attmix, a.msgs, 3, !v.full, l.qkv_norm, a.xin, 3 * i + 1);
     attention(scratch, a, l, v, int(position));
-    dense_project(scratch, l.wo, 0, H, a.out, a.m, warps,
-                  [&](int r, int t, float y) { (a.comm.ranks == 1 ? a.y : a.comm.local)[t * H + r] = y; });
+    save_window(a, i, false);
+    const auto wo = projection_workspace(a, H, a.m == 1 ? 1 : a.layout.qdim / 384);
+    dense_project(l.wo, 0, H, a.out, a.m, wo, H);
+    barrier();
+    if (a.comm.ranks > 1)
+      for (int i = tid(); i < a.m * H; i += stride())
+        a.comm.local[i] = wo.sum(i) * (l.wo.scale ? l.wo.scale[i % H] : 1.f);
     epilogue(a, i, l.ac, a.y, false);
     const bool boundary = n % 6 == 0;
     if (boundary) b.add(hid);
     mix(scratch, a, b, boundary ? nullptr : hid, a.y, a.adir ? a.adir + i * H : nullptr, a.aw ? a.aw + i * 4 : nullptr,
-        a.part, l.mlp_query, 1, l.mlp_norm, v.messages ? a.mlpmix : nullptr, v.messages ? nullptr : a.xm);
-    if (v.messages) gates(scratch, a, l.mlp_gate, a.mlpmix, a.msgs + 3 * a.m * H, 1, false, l.mlp_norm, a.xm);
-    experts(scratch, a, l);
+        a.part, l.mlp_query, 1, l.mlp_norm, v.messages ? a.mlpmix : nullptr, v.messages ? nullptr : a.xm, -1, false, !v.messages, 3 * i + 2);
+    if (v.messages) gates(scratch, a, l.mlp_gate, a.mlpmix, a.msgs + 3 * a.m * H, 1, false, l.mlp_norm, a.xm, 3 * i + 2);
+    save_window(a, i, true);
+    experts(scratch, a, l, 3 * i + 3);
     epilogue(a, i, l.mc, a.y2, true);
   }
-  mix(scratch, a, blocks(a, LAYERS, 0), a.part, a.y2, a.mdir ? a.mdir + 47 * H : nullptr,
+  mix(scratch, a, blocks(LAYERS, 0), a.part, a.y2, a.mdir ? a.mdir + 47 * H : nullptr,
       a.mw ? a.mw + 47 * 4 : nullptr, nullptr, a.final_q, 1, a.final_norm, nullptr, a.xf, 3, true);
   head_output(scratch, a);
 }

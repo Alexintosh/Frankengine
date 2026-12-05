@@ -304,34 +304,64 @@ bool test_down(Rng& rng, const ExpertWeight& w2, int M, const DecodeAB* matrix =
   DeviceArray<float> dw(wts), dcw(cw), dst(st0), out(size_t(M) * H), hist(size_t(M) * H);
   std::optional<DeviceArray<float>> workspace;
   if (matrix && matrix->loads_active) workspace.emplace(size_t(M) * TOPK * H);
-  auto run = [&](bool use_workspace = true) {
+  auto run = [&](bool use_workspace, bool check_fused) -> void* {
     if (workspace) INGINE_TEST_CUDA(cudaMemsetAsync(workspace->get(), 0xff, workspace->count * sizeof(float), g_stream));
     dst.upload(st0);
     INGINE_TEST_CUDA(cudaMemsetAsync(out.get(), 0xff, out.count * sizeof(float), g_stream));
     INGINE_TEST_CUDA(cudaMemsetAsync(hist.get(), 0xff, hist.count * sizeof(float), g_stream));
+    if (check_fused) INGINE_TEST_CUDA(cudaStreamBeginCapture(g_stream, cudaStreamCaptureModeThreadLocal));
     moe::moe_down(dact.get(), M, didx.get(), dw.get(), w2.codes->get(), w2.scales->get(), w2.nv ? w2.factor->get() : nullptr,
                   w2.nv ? moe::Format::NVFP4 : moe::Format::MXFP8, dcw.get(), dst.get(), out.get(), hist.get(), true,
                   g_stream, use_workspace && workspace ? workspace->get() : nullptr);
+    if (check_fused) {
+      // A supplied workspace must still capture one 16-row fused CTA per output tile.
+      cudaGraph_t graph;
+      INGINE_TEST_CUDA(cudaStreamEndCapture(g_stream, &graph));
+      size_t count = 0;
+      INGINE_TEST_CUDA(cudaGraphGetNodes(graph, nullptr, &count));
+      INGINE_CHECK(count == 1);
+      cudaGraphNode_t node;
+      INGINE_TEST_CUDA(cudaGraphGetNodes(graph, &node, &count));
+      cudaKernelNodeParams params{};
+      INGINE_TEST_CUDA(cudaGraphKernelNodeGetParams(node, &params));
+      INGINE_CHECK(params.gridDim.x == H / 16 && params.gridDim.y == 1 && params.gridDim.z == 1);
+      cudaGraphExec_t executable;
+      INGINE_TEST_CUDA(cudaGraphInstantiate(&executable, graph, 0));
+      INGINE_TEST_CUDA(cudaGraphLaunch(executable, g_stream));
+      sync();
+      INGINE_TEST_CUDA(cudaGraphExecDestroy(executable));
+      INGINE_TEST_CUDA(cudaGraphDestroy(graph));
+      return params.func;
+    }
     sync();
+    return nullptr;
   };
   auto check = [&](bool native) {
     if (matrix) matrix->select(native);
     if (matrix && matrix->loads_active && !native) matrix->loads("1");
-    run();
+    const bool check_fused = workspace && !native && (M == 1 || M == 9);
+    void* wide_kernel = run(true, check_fused);
     const auto s = hist.download(), o = out.download(), st = dst.download();
     const auto input = native ? quantized_rows(act, I, w2.nv) : act;
     const auto dots = native ? workspace->download() : std::vector<float>();
     bool ok = true;
     if (matrix && matrix->loads_active && !native) {
-      run(false);
+      run(false, false);
       ok &= same_bits("moe_down fused/workspace history", s, hist.download());
       ok &= same_bits("moe_down fused/workspace convolution", o, out.download());
       ok &= same_bits("moe_down fused/workspace state", st, dst.download());
       matrix->loads("0");
-      run();
+      void* narrow_kernel = run(true, check_fused);
       ok &= same_bits("moe_down history LD256", s, hist.download());
       ok &= same_bits("moe_down conv LD256", o, out.download());
       ok &= same_bits("moe_down state LD256", st, dst.download());
+      if (check_fused) {
+        INGINE_CHECK((wide_kernel == narrow_kernel) == w2.nv);
+        for (const char* policy : {static_cast<const char*>(nullptr), "auto"}) {
+          matrix->loads(policy);
+          INGINE_CHECK(run(true, true) == narrow_kernel);
+        }
+      }
     }
     std::vector<double> rs(s.size()), rsr(s.size()), ref_dots(dots.size());
     for (int m = 0; m < M; ++m)

@@ -170,16 +170,17 @@ double near(const T* actual, const T* expected, size_t n, float limit, const cha
   return relative;
 }
 
-void compare_logits(const Buffers& actual, const Buffers& reference) {
+void compare_logits(const Buffers& actual, const Buffers& reference, int position, const Weights& w, cudaStream_t s) {
   const size_t n = size_t(actual.m) * UNPADDED_VOCAB;
   const auto x = download<float>(actual.logits.data, n), y = download<float>(reference.logits.data, n);
-  double total_kl = 0;
+  double total_kl = 0, max_kl = 0;
+  int top1_matches = 0;
   for (int r = 0; r < actual.m; ++r) {
     const float* p = y.data() + r * UNPADDED_VOCAB;
     const float* q = x.data() + r * UNPADDED_VOCAB;
     const int best = std::max_element(p, p + UNPADDED_VOCAB) - p;
     const int found = std::max_element(q, q + UNPADDED_VOCAB) - q;
-    INGINE_CHECK(best == found);
+    top1_matches += best == found;
     double zp = 0, zq = 0, mean = 0;
     for (int i = 0; i < UNPADDED_VOCAB; ++i) {
       INGINE_CHECK(std::isfinite(p[i]) && std::isfinite(q[i]));
@@ -189,10 +190,32 @@ void compare_logits(const Buffers& actual, const Buffers& reference) {
       mean += mass * (p[i] - q[i]);
     }
     const double kl = mean / zp + (q[found] - p[best]) + std::log(zq / zp);
-    INGINE_CHECK(kl <= .25);
+    max_kl = std::max(max_kl, kl);
     total_kl += kl;
   }
-  INGINE_CHECK(total_kl / actual.m <= .01);
+  const double mean_kl = total_kl / actual.m;
+  std::fprintf(stderr, "verifier M=%d position=%d mean KL %.9g max KL %.9g top1 %d/%d\n",
+               actual.m, position, mean_kl, max_kl, top1_matches, actual.m);
+  if (mean_kl > .01 || max_kl > .25 || top1_matches != actual.m) {
+    // Re-project the very same normalized hidden state through the discrete
+    // head. This isolates head arithmetic from drift earlier in the visit loop.
+    DeviceBuffer replay(n * sizeof(float));
+    kernels::head::head_nvfp4(ptr<mega::Bf>(actual.xf), actual.m, w.unembed_nvfp4,
+                              static_cast<float*>(replay.p), nullptr, nullptr, false, s);
+    INGINE_TEST_CUDA(cudaStreamSynchronize(s));
+    const auto logits = download<float>(replay.p, n);
+    double max_error = 0;
+    for (size_t i = 0; i < n; ++i) max_error = std::max(max_error, std::abs(double(x[i]) - logits[i]));
+    const size_t channels = size_t(actual.m) * HIDDEN;
+    const auto xf = download<mega::Bf>(actual.xf.data, channels);
+    const auto ref_xf = download<mega::Bf>(reference.xf.data, channels);
+    const double xf_rms = near(xf.data(), ref_xf.data(), channels, INFINITY, "final RMSNorm", actual.m, position);
+    std::fprintf(stderr, "final RMSNorm relative RMS %.9g, same-input NVFP4 head max absolute logit difference %.9g\n",
+                 xf_rms, max_error);
+  }
+  INGINE_CHECK(top1_matches == actual.m);
+  INGINE_CHECK(max_kl <= .25);
+  INGINE_CHECK(mean_kl <= .01);
 }
 
 void verifier(const Weights& w, cudaStream_t s) {
@@ -229,7 +252,7 @@ void verifier(const Weights& w, cudaStream_t s) {
       }
       INGINE_TEST_CUDA(cudaGraphLaunch(exec, s));
       INGINE_TEST_CUDA(cudaStreamSynchronize(s));
-      compare_logits(x, y);
+      compare_logits(x, y, int(position), w, s);
       auto tt = download<mega::Bf>(x.taps.data, x.taps.bytes() / 2);
       auto tr = download<mega::Bf>(y.taps.data, y.taps.bytes() / 2);
       const double taps_rms = near(tt.data(), tr.data(), tt.size(), .03f, "taps", m, position);

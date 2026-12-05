@@ -25,7 +25,7 @@ void moe_up(const __nv_bfloat16* x, int M, const int* idx, const void* w13, cons
 // moe_down: W2 GEMV + routing-weighted sum + post-MLP conv with state update. act bf16 [M, 8, I],
 // wts fp32 [M, 8], w2 [128, H, I(/2)] + scales [128, H, I/16 | I/32] (+ factor), conv_w fp32 [H, 4],
 // conv_state fp32 [3, H], out fp32 [M, H], conv_hist fp32 [M, H] (BF16-rounded conv inputs) or null.
-// Optional FP32 workspace [M, 8, H] enables independent SM100 expert tiles.
+// Optional FP32 workspace [M, 8, H] is used only by the opt-in SM100 TCGEN05 path.
 // pdl: valid only right after moe_up (idx is read before the PDL wait).
 void moe_down(const __nv_bfloat16* act, int M, const int* idx, const float* wts, const void* w2,
               const void* w2_scale, const float* w2_factor, Format fmt, const float* conv_w, float* conv_state,
@@ -33,8 +33,8 @@ void moe_down(const __nv_bfloat16* act, int M, const int* idx, const float* wts,
 
 // Local W2 weighted sum before rank reduction. intermediate is the physical local row width.
 // Write FP32/BF16 [M, H] and/or unrounded per-expert dots [M, 8, H]. The wide in-block path sums in first-expert order.
-// An optional FP32 workspace [M, 8, H] enables the independent expert/tile kernel on every SM100 width and token count.
-// Other architectures use it for sharded widths at M >= 2.
+// An optional FP32 workspace [M, 8, H] enables the independent expert/tile kernel on every width and token count with SM100 TCGEN05.
+// The warp kernels use it for sharded widths at M >= 2.
 void moe_down_partial(const __nv_bfloat16* act, int M, const int* idx, const float* wts, const void* w2,
                       const void* w2_scale, const float* w2_factor, Format fmt, int intermediate,
                       __nv_bfloat16* out_bf16, float* out_f32, float* expert_dots,
@@ -59,7 +59,7 @@ struct Args {
 bool enabled();
 // Tests change the decode switch between identical launches on the current device.
 void reload_policy();
-// Refresh the lossless INGINE_SM100_MOE_LD256 load switch for A/B tests.
+// Refresh the opt-in INGINE_SM100_MOE_LD256 switch for aligned MXFP8 rows (default 0).
 void reload_load_policy();
 void run(Mode mode, Format format, const Args& args, bool pdl, cudaStream_t stream);
 }  // namespace sm100

@@ -1,6 +1,9 @@
 #include "model/dflash2.h"
 #ifdef INGINE_HAS_MEGAKERNEL
 #include "kernels/megakernel/megakernel.h"
+namespace ingine::kernels::mega {
+void draft_with_workspace(const Draft&, float* scratch, cudaStream_t);
+}
 #endif
 #include "model/dflash2_env.h"
 #include "model/tp_runtime.h"
@@ -1217,7 +1220,6 @@ struct DFlash2::Impl {
     a.attention = attention;
     a.projection = projection;
     a.gate = gate;
-    a.up = up;
     if (include_head && local_head.codes) {
       a.head = local_head;
       a.token_ids = local_head_ids;
@@ -1234,7 +1236,7 @@ struct DFlash2::Impl {
       a.ids = top_ids;
       a.raw_head = fused_head && !small_head;
     }
-    mega::draft(a, s);
+    mega::draft_with_workspace(a, attention_partial, s);
   }
 #endif
   bool dump_written = false;
@@ -1606,15 +1608,17 @@ struct DFlash2::Impl {
     value = allocate(Block * kv_dim);
     block_key = allocate(Block * kv_dim);
     attention = allocate(Block * q_dim);
-    attention_partial = allocate<float>(Block * q_heads * (gqa ? GqaSplits : MaxSplits) * (D + 2));
+    int attention_workspace = q_heads * (gqa ? GqaSplits : MaxSplits) * (D + 2);
     // projection holds q_proj ([Block, q_dim]) as well as o_proj/down_proj ([Block, H]).
     projection = allocate(Block * std::max(q_dim, H));
     gate = allocate(Block * i_dim);
 #ifdef INGINE_HAS_MEGAKERNEL
     persistent = (tp_size == 1 || tp) && !std::getenv("INKLING_DFLASH2_PROFILE") && dump_dir.empty() &&
                  kernels::mega::enabled("INGINE_SM100_DRAFT_MEGAKERNEL");
-    separate_gate_up |= persistent;
+    // The persistent kernel uses this idle workspace for eight FP32 K stripes per matrix.
+    if (persistent) attention_workspace = std::max(attention_workspace, 8 * std::max(H, 2 * i_dim));
 #endif
+    attention_partial = allocate<float>(Block * attention_workspace);
     if (separate_gate_up) up = allocate(Block * i_dim);
     if (tp_size > 1) partial_f32 = allocate<float>(Block * H);
     if (tp_size > 2 && (nvfp4 || !precision.empty()))

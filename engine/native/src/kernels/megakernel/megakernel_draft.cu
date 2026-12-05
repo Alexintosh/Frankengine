@@ -21,21 +21,22 @@ __device__ constexpr float RopeInvFreq[D / 2] = {
 
 constexpr int DraftThreads = 256, Warps = DraftThreads / 32;
 
-// One CTA owns 16 output rows. Its eight warps split the reduction over K.
 // Each lane streams two adjacent 16-byte chunks, then exchanges one with
 // its neighbor to get corresponding fragments for rows r and r+8.
 __device__ __forceinline__ dense::WeightPair weight_fragments(const uint8_t* data, int pitch_bytes, int row,
-                                                              int col_bytes, int end_bytes) {
+                                                              int col_bytes, int end_bytes,
+                                                              bool lower = true, bool upper = true) {
   const uint8_t* a = data + size_t(row) * pitch_bytes;
   const uint8_t* b = a + 8 * pitch_bytes;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1200
   // The condition is warp-uniform, including the TP=8 partial K stripe.
   if (!((reinterpret_cast<uintptr_t>(data) | pitch_bytes) & 31) && (col_bytes & ~63) + 64 <= end_bytes) {
-    return dense::unpack_mma_rows(dense::load_mma_rows<l2::Evict::none>(a, b, col_bytes, true, true, 0));
+    return dense::unpack_mma_rows(dense::load_mma_rows<l2::Evict::none>(a, b, col_bytes, lower, upper, 0));
   }
 #endif
   if (col_bytes < end_bytes)
-    return {l2::ld_stream<l2::Evict::none>(a + col_bytes, 0), l2::ld_stream<l2::Evict::none>(b + col_bytes, 0)};
+    return {lower ? l2::ld_stream<l2::Evict::none>(a + col_bytes, 0) : uint4{},
+            upper ? l2::ld_stream<l2::Evict::none>(b + col_bytes, 0) : uint4{}};
   return {};
 }
 
@@ -45,157 +46,279 @@ __device__ __forceinline__ uint32_t fp8_pair(unsigned x) {
   return nvfp4::pack_bf16(pair.x, pair.y);
 }
 
+// Convert just the eight weights consumed by the next pair of MMA
+// instructions. Streaming the packed words bounds the live BF16 fragments.
 template <int Bits>
-__device__ __forceinline__ void decode_chunk(uint4 raw, const Matrix& w, size_t index, bool live,
-                                             uint32_t (&result)[64 / Bits]) {
+__device__ __forceinline__ void unpack_eight(uint4& raw, float factor, uint16_t scale, uint32_t (&out)[4]) {
   if constexpr (Bits == 16) {
-    result[0] = raw.x;
-    result[1] = raw.y;
-    result[2] = raw.z;
-    result[3] = raw.w;
+    out[0] = raw.x;
+    out[1] = raw.y;
+    out[2] = raw.z;
+    out[3] = raw.w;
   } else if constexpr (Bits == 8) {
-    const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      result[2 * i] = fp8_pair(words[i]);
-      result[2 * i + 1] = fp8_pair(words[i] >> 16);
-    }
+    out[0] = fp8_pair(raw.x);
+    out[1] = fp8_pair(raw.x >> 16);
+    out[2] = fp8_pair(raw.y);
+    out[3] = fp8_pair(raw.y >> 16);
+    raw.x = raw.z;
+    raw.y = raw.w;
   } else {
 #if defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FAMILY_SPECIFIC__)
-    const uint16_t scale = live ? *reinterpret_cast<const uint16_t*>(w.packed.scales + index / 16) : 0;
-    nvfp4::decode(raw, scale, w.packed.outer_scale, result);
-#else
-#pragma unroll
-    for (int i = 0; i < 16; ++i)
-      result[i] = live ? nvfp4::pack_bf16(fp4(w.packed.codes, w.packed.scales, index + 2 * i, w.packed.outer_scale),
-                                          fp4(w.packed.codes, w.packed.scales, index + 2 * i + 1, w.packed.outer_scale))
-                       : 0;
-#endif
-  }
-}
-
-template <int Tokens>
-struct ProjectionTile {
-  union WarpTile {
-    uint4 inputs[Tokens * 128 / 8];
-    float sums[Tokens * 16];
-  } warp[Warps];
-};
-
-template <int Tokens, int Bits>
-__device__ __forceinline__ void accumulate(const Draft& a, const Matrix& w, const Bf* x, int first,
-                                           ProjectionTile<Tokens>& tile, float (&acc)[Tokens / 8][4]) {
-  constexpr int Columns = 128 / Bits, Span = 4 * Columns;
-  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-  const int row = first + lane / 4, pitch = w.pitch ? w.pitch : w.cols;
-  const auto* data = Bits == 4 ? w.packed.codes : static_cast<const uint8_t*>(w.weights);
-  for (int base = warp * Span; base < w.cols; base += Warps * Span) {
-    uint4* input = tile.warp[warp].inputs;
-    for (int i = lane; i < Tokens * Span / 8; i += 32) {
-      const int token = i / (Span / 8), col = base + (i % (Span / 8)) * 8;
-      input[i] = token < a.rows && col < w.cols ? dense::ld_act(x + token * w.cols + col) : uint4{};
-    }
-    const int col = base + (lane % 4) * Columns;
-    auto weights = weight_fragments(data, pitch * Bits / 8, row, col * Bits / 8, w.cols * Bits / 8);
-    uint32_t lo[Columns / 2], hi[Columns / 2];
-    decode_chunk<Bits>(weights.lo, w, size_t(row) * pitch + col, col < w.cols, lo);
-    decode_chunk<Bits>(weights.hi, w, size_t(row + 8) * pitch + col, col < w.cols, hi);
-    __syncwarp();
-#pragma unroll
-    for (int chunk = 0; chunk < Columns / 8; ++chunk) {
-#pragma unroll
-      for (int h = 0; h < Tokens / 8; ++h) {
-        const uint4 v = input[(8 * h + lane / 4) * (Span / 8) + (lane % 4) * (Columns / 8) + chunk];
-        nvfp4::mma_bf16(acc[h], lo[4 * chunk], hi[4 * chunk], lo[4 * chunk + 1], hi[4 * chunk + 1], v.x, v.y);
-        nvfp4::mma_bf16(acc[h], lo[4 * chunk + 2], hi[4 * chunk + 2], lo[4 * chunk + 3], hi[4 * chunk + 3], v.z, v.w);
-      }
-    }
-    __syncwarp();
-  }
-}
-
-// All DFlash2 row counts, including the TP slices, are multiples of 16.
-// The thread that owns a result also owns its epilogue for both gate and up.
-template <int Tokens>
-__device__ __forceinline__ float project_tile(const Draft& a, const Matrix& w, const Bf* x, int first,
-                                              ProjectionTile<Tokens>& tile) {
-  float acc[Tokens / 8][4]{};
-  if (w.packed.codes)
-    accumulate<Tokens, 4>(a, w, x, first, tile, acc);
-  else if (w.scale)
-    accumulate<Tokens, 8>(a, w, x, first, tile, acc);
-  else
-    accumulate<Tokens, 16>(a, w, x, first, tile, acc);
-  const int lane = threadIdx.x % 32;
-#pragma unroll
-  for (int h = 0; h < Tokens / 8; ++h)
+    nvfp4::f16x2_from_e2m1x4(raw.x, out);
+    const uint32_t packed_scale = nvfp4::f16x2_from_e4m3x2(scale);
+    const __half2 group_scale = __low2half2(*reinterpret_cast<const __half2*>(&packed_scale));
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-      const int token = 8 * h + 2 * (lane % 4) + i % 2, row = lane / 4 + 8 * (i / 2);
-      tile.warp[threadIdx.x / 32].sums[token * 16 + row] = acc[h][i];
+      const float2 pair = __half22float2(__hmul2(*reinterpret_cast<const __half2*>(&out[i]), group_scale));
+      out[i] = nvfp4::pack_bf16(pair.x * factor, pair.y * factor);
     }
-  __syncthreads();
-  float value = 0;
-  if (threadIdx.x < a.rows * 16) {
+#else
+    const auto byte = static_cast<uint8_t>(scale);
+    const float group_scale = float(*reinterpret_cast<const __nv_fp8_e4m3*>(&byte));
 #pragma unroll
-    for (int i = 0; i < Warps; ++i) value += tile.warp[i].sums[threadIdx.x];
-    if (w.scale) value *= w.scale[first + threadIdx.x % 16];
+    for (int i = 0; i < 4; ++i) {
+      const uint32_t codes = raw.x >> (8 * i);
+      out[i] = nvfp4::pack_bf16(fp4_value(codes & 15, group_scale, factor), fp4_value((codes >> 4) & 15, group_scale, factor));
+    }
+#endif
+    raw.x = raw.y;
+    raw.y = raw.z;
+    raw.z = raw.w;
+  }
+}
+
+template <int Tokens, int Bits, typename Input>
+__device__ __forceinline__ void mma_fragments(dense::WeightPair weights, float factor, uint16_t lower_scale,
+                                              uint16_t upper_scale, Input input, float (&acc)[Tokens / 8][4]) {
+#pragma unroll 1
+  for (int chunk = 0; chunk < 16 / Bits; ++chunk) {
+    uint32_t lo[4], hi[4];
+    const int shift = 8 * (chunk / 2);
+    unpack_eight<Bits>(weights.lo, factor, lower_scale >> shift, lo);
+    unpack_eight<Bits>(weights.hi, factor, upper_scale >> shift, hi);
+#pragma unroll
+    for (int h = 0; h < Tokens / 8; ++h) {
+      const uint4 v = input(h, chunk);
+      nvfp4::mma_bf16(acc[h], lo[0], hi[0], lo[1], hi[1], v.x, v.y);
+      nvfp4::mma_bf16(acc[h], lo[2], hi[2], lo[3], hi[3], v.z, v.w);
+    }
+  }
+}
+
+// A single down-projection stripe needs at most 896 columns. Four
+// interleaved stripes of the 2304-column gate or QKV input need at most
+// 1280. Skew adjacent token rows by one vector to spread shared banks.
+constexpr int Stripes = 8, MaxColumns = 1280;
+struct ProjectionTile {
+  uint4 input[8][MaxColumns / 8 + 1];
+  float sums[2][Stripes][8 * 16];
+};
+
+template <int Bits, int Count>
+__device__ __forceinline__ void stage_input(const Draft& a, const Matrix& w, const Bf* x, int stripe, int panel,
+                                            ProjectionTile& tile) {
+  constexpr int Span = 512 / Bits, Vectors = Span / 8;
+  const int steps = (w.cols + Stripes * Span - 1 - stripe * Span) / (Stripes * Span);
+  for (int i = threadIdx.x; i < steps * Count * 8 * Vectors; i += DraftThreads) {
+    const int part = i / (8 * Vectors), t = i / Vectors % 8, v = i % Vectors;
+    const int base = (stripe + part / Count * Stripes + part % Count) * Span;
+    if (base < w.cols) {
+      const int col = base + v * 8, token = 8 * panel + t;
+      tile.input[t][part * Vectors + v] = token < a.rows && col < w.cols ? dense::ld_act(x + token * w.cols + col) : uint4{};
+    }
   }
   __syncthreads();
-  return value;
 }
 
-template <int Tokens>
-__device__ __forceinline__ void write_tile(const Draft& a, const Matrix& w, const Bf* x, Bf* out, int first,
-                                           ProjectionTile<Tokens>& tile) {
-  float value = project_tile<Tokens>(a, w, x, first, tile);
-  const int token = threadIdx.x / 16;
-  if (token < a.rows) {
-    const int i = token * w.rows + first + threadIdx.x % 16;
-    if (out)
-      out[i] = __float2bfloat16_rn(value);
-    else
-      a.partial[i] = a.fp32_wire && w.scale ? value : bf(value);
-  }
-}
-
-template <int Tokens>
-__device__ __forceinline__ void linear(const Draft& a, const Matrix& w, const Bf* x, Bf* out,
-                                       ProjectionTile<Tokens>& tile) {
-  for (int r = blockIdx.x * 16; r < w.rows; r += gridDim.x * 16) write_tile<Tokens>(a, w, x, out, r, tile);
-  barrier();
-}
-
-template <int Tokens>
-__device__ __forceinline__ void qkv(const Draft& a, const DraftLayer& l, ProjectionTile<Tokens>& tile) {
-  for (int r = blockIdx.x * 16; r < l.q.rows + l.k.rows + l.v.rows; r += gridDim.x * 16) {
-    const Matrix* matrix = &l.q;
-    Bf* out = a.q;
-    int row = r;
-    if (r >= l.q.rows + l.k.rows) {
-      matrix = &l.v;
-      out = a.v;
-      row -= l.q.rows + l.k.rows;
-    } else if (r >= l.q.rows) {
-      matrix = &l.k;
-      out = a.k;
-      row -= l.q.rows;
+template <int Bits, int Count>
+__device__ __forceinline__ void accumulate_stripe(const Matrix& w, int stripe, int row, const ProjectionTile& tile,
+                                                  float (&acc)[1][4]) {
+  constexpr int Columns = 128 / Bits, Span = 4 * Columns;
+  const int lane = threadIdx.x % 32, pitch = w.pitch ? w.pitch : w.cols;
+  const auto* data = Bits == 4 ? w.packed.codes : static_cast<const uint8_t*>(w.weights);
+  for (int base = stripe * Span, part = stripe % Count; base < w.cols; base += Stripes * Span, part += Count) {
+    const int col = base + (lane % 4) * Columns;
+    auto weights = weight_fragments(data, pitch * Bits / 8, row, col * Bits / 8, w.cols * Bits / 8);
+    uint16_t lower = 0, upper = 0;
+    if constexpr (Bits == 4) {
+      if (col < w.cols) {
+        const uint8_t* scale = w.packed.scales + (size_t(row) * pitch + col) / 16;
+        lower = *reinterpret_cast<const uint16_t*>(scale);
+        upper = *reinterpret_cast<const uint16_t*>(scale + 8 * pitch / 16);
+      }
     }
-    write_tile<Tokens>(a, *matrix, a.conv, out, row, tile);
+    auto input = [&](int, int chunk) {
+      return tile.input[lane / 4][part * (Span / 8) + (lane % 4) * (Columns / 8) + chunk];
+    };
+    mma_fragments<8, Bits>(weights, w.packed.outer_scale, lower, upper, input, acc);
+  }
+}
+
+template <int Bits>
+__device__ __forceinline__ void project_stripe(const Draft& a, const Matrix& w, const Bf* x, float* partial,
+                                               int stripe, int panel, int block, int blocks, ProjectionTile& tile) {
+  stage_input<Bits, 1>(a, w, x, stripe, panel, tile);
+  const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+  partial += stripe * a.rows * w.rows;
+  for (int tile_id = block + warp * blocks; tile_id < w.rows / 16; tile_id += blocks * Warps) {
+    const int row = tile_id * 16 + lane / 4;
+    float acc[1][4]{};
+    accumulate_stripe<Bits, 1>(w, stripe, row, tile, acc);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int token = 8 * panel + 2 * (lane % 4) + i % 2;
+      if (token < a.rows) partial[token * w.rows + row + 8 * (i / 2)] = acc[0][i];
+    }
+  }
+}
+
+template <int Tokens, int Bits>
+__device__ __forceinline__ void project_grouped(const Draft& a, const Matrix& w, const Bf* x, float* out, Bf* direct,
+                                                int block, int blocks, ProjectionTile& tile) {
+  constexpr int Panels = Tokens / 8;
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  const int jobs = (w.rows + 31) / 32 * Panels;
+  for (int job = block; job < jobs; job += blocks) {
+    const int first = job / Panels * 32, panel = job % Panels;
+    const int row = first + warp / 4 * 16 + lane / 4;
+#pragma unroll 1
+    for (int half = 0; half < Stripes; half += 4) {
+      stage_input<Bits, 4>(a, w, x, half, panel, tile);
+      const int stripe = half + warp % 4;
+      if (row < w.rows) {
+        float acc[1][4]{};
+        accumulate_stripe<Bits, 4>(w, stripe, row, tile, acc);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const int t = 2 * (lane % 4) + i % 2, r = lane / 4 + 8 * (i / 2);
+          tile.sums[warp / 4][stripe][16 * t + r] = acc[0][i];
+        }
+      }
+      __syncthreads();
+    }
+    const int group = threadIdx.x / 128, idx = threadIdx.x % 128;
+    const int token = 8 * panel + idx / 16, dest = first + 16 * group + idx % 16;
+    if (dest < w.rows && token < a.rows) {
+      float sum = 0;
+#pragma unroll
+      for (int stripe = 0; stripe < Stripes; ++stripe) sum += tile.sums[group][stripe][idx];
+      const int i = token * w.rows + dest;
+      if (direct) direct[i] = __float2bfloat16_rn(w.scale ? sum * w.scale[dest] : sum);
+      else out[i] = sum;
+    }
+  }
+}
+
+template <int Tokens>
+__device__ __forceinline__ void project(const Draft& a, const Matrix& w, const Bf* x, float* partial,
+                                       int block, int blocks, ProjectionTile& tile) {
+  constexpr int partitions = Stripes * (Tokens / 8);
+  const int group = block / partitions;
+  if (group >= w.rows / 16) return;
+  for (int part = block % partitions; part < partitions; part += blocks) {
+    const int groups = max(1, (blocks + partitions - 1 - part) / partitions);
+    const int stripe = part % Stripes, panel = part / Stripes;
+    if (w.packed.codes)
+      project_stripe<4>(a, w, x, partial, stripe, panel, group, groups, tile);
+    else if (w.scale)
+      project_stripe<8>(a, w, x, partial, stripe, panel, group, groups, tile);
+    else
+      project_stripe<16>(a, w, x, partial, stripe, panel, group, groups, tile);
+    if (blocks < partitions) __syncthreads();
+  }
+}
+
+__device__ __forceinline__ float finish(const float* partial, const Matrix& w, int rows, int i, bool grouped = false) {
+  float value = 0;
+  if (grouped) {
+    value = partial[i];
+  } else {
+#pragma unroll
+    for (int s = 0; s < Stripes; ++s) value += partial[s * rows * w.rows + i];
+  }
+  return w.scale ? value * w.scale[i % w.rows] : value;
+}
+
+__device__ __forceinline__ void write_projection(const Draft& a, const Matrix& w, const float* scratch, Bf* out) {
+  for (int i = tid(); i < a.rows * w.rows; i += stride()) {
+    const float value = finish(scratch, w, a.rows, i);
+    if (out) out[i] = __float2bfloat16_rn(value);
+    else a.partial[i] = a.fp32_wire && w.scale ? value : bf(value);
+  }
+}
+
+enum class Stage { Conv, Qkv, GateUp, Output };
+
+template <int Tokens>
+__device__ __forceinline__ void project_layer(const Draft& a, const DraftLayer& l, const DraftConv& conv,
+                                              bool mlp, Stage stage, bool grouped, float* scratch, ProjectionTile& tile) {
+  // Subdivide the grid in proportion to output width (Q:K:V = 4:1:1).
+  // Each group owns a contiguous range in scratch for all eight K stripes.
+  const int grid = gridDim.x;
+  const int jobs = stage == Stage::Qkv ? max(6, grid) : stage == Stage::GateUp ? max(2, grid) : grid;
+  for (int job = blockIdx.x; job < jobs; job += grid) {
+    int begin = 0, end = jobs, offset = 0;
+    const Matrix* w;
+    const Bf* x;
+    Bf* direct = nullptr;
+    if (stage == Stage::Qkv) {
+      x = a.conv;
+      const int q_end = jobs * 4 / 6, k_end = q_end + (jobs - q_end) / 2;
+      if (job < q_end) {
+        w = &l.q;
+        direct = a.q;
+        end = q_end;
+      } else if (job < k_end) {
+        w = &l.k;
+        direct = a.k;
+        begin = q_end;
+        end = k_end;
+        offset = l.q.rows;
+      } else {
+        w = &l.v;
+        direct = a.v;
+        begin = k_end;
+        offset = l.q.rows + l.k.rows;
+      }
+    } else if (stage == Stage::GateUp) {
+      x = a.conv;
+      if (job < jobs / 2) {
+        w = &l.gate;
+        end = jobs / 2;
+      } else {
+        w = &l.up;
+        begin = jobs / 2;
+        offset = l.gate.rows;
+      }
+    } else if (stage == Stage::Conv) {
+      x = a.norm;
+      w = &conv.weights;
+    } else {
+      x = mlp ? a.gate : a.attention;
+      w = mlp ? &l.down : &l.o;
+    }
+    float* dest = scratch + Stripes * a.rows * offset;
+    if (grouped) {
+      if (w->packed.codes)
+        project_grouped<Tokens, 4>(a, *w, x, dest, direct, job - begin, end - begin, tile);
+      else if (w->scale)
+        project_grouped<Tokens, 8>(a, *w, x, dest, direct, job - begin, end - begin, tile);
+      else
+        project_grouped<Tokens, 16>(a, *w, x, dest, direct, job - begin, end - begin, tile);
+    } else {
+      project<Tokens>(a, *w, x, dest, job - begin, end - begin, tile);
+    }
+    if (grid < jobs) __syncthreads();
   }
   barrier();
 }
 
-template <int Tokens>
-__device__ __forceinline__ void gated_mlp(const Draft& a, const DraftLayer& l, ProjectionTile<Tokens>& tile) {
-  for (int r = blockIdx.x * 16; r < l.gate.rows; r += gridDim.x * 16) {
-    const float g = bf(project_tile<Tokens>(a, l.gate, a.conv, r, tile));
-    const Bf up = __float2bfloat16_rn(project_tile<Tokens>(a, l.up, a.conv, r, tile));
-    if (threadIdx.x / 16 < a.rows)
-      a.gate[(threadIdx.x / 16) * l.gate.rows + r + threadIdx.x % 16] =
-          __hmul(__float2bfloat16_rn(g / (1.f + expf(-g))), up);
+__device__ __forceinline__ void finish_gated(const Draft& a, const DraftLayer& l, const float* scratch, bool grouped) {
+  const float* up = scratch + Stripes * a.rows * l.gate.rows;
+  for (int i = tid(); i < a.rows * l.gate.rows; i += stride()) {
+    const float g = bf(finish(scratch, l.gate, a.rows, i, grouped));
+    a.gate[i] = __hmul(__float2bfloat16_rn(g / (1.f + expf(-g))), __float2bfloat16_rn(finish(up, l.up, a.rows, i, grouped)));
   }
-  barrier();
 }
 
 __device__ __forceinline__ void normalize(const Draft& a, const Bf* w) {
@@ -413,55 +536,6 @@ __device__ __forceinline__ void select16(const Draft& a, head::Candidate* lists,
   }
 }
 
-template <int Tokens>
-__device__ __noinline__ void project_head(const Draft& a) {
-  head_logits<(Tokens > 8)>(a.head, a.norm + H, a.rows - 1, a.logits, false, a.raw_head);
-  barrier();
-  // The final projection is dead after final_norm. Its H BF16 values per
-  // token hold up to 36 stripe lists while preserving all vocabulary logits.
-  constexpr int MaxStripes = H * sizeof(Bf) / (16 * sizeof(head::Candidate));
-  const int stripes = min(MaxStripes, (a.head.rows + DraftThreads - 1) / DraftThreads);
-  auto* scratch = reinterpret_cast<head::Candidate*>(a.projection);
-  for (int j = blockIdx.x; j < (a.rows - 1) * stripes; j += gridDim.x) {
-    const int row = j / stripes;
-    select16<false>(a, scratch + row * stripes * 16, row, j % stripes, stripes);
-  }
-  if (stripes > 1) {
-    barrier();
-    for (int row = blockIdx.x; row < a.rows - 1; row += gridDim.x)
-      select16<true>(a, scratch + row * stripes * 16, row, 0, stripes);
-  }
-}
-
-// The exact block shape and an out-of-line collective keep the CUDA 13.5
-// allocator from carrying rendezvous state through the projection loop.
-// Earlier ptxas releases allocate fewer registers with the collective inlined.
-#if __CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 5)
-#define DRAFT_BLOCK_SHAPE __block_size__((DraftThreads, 1, 1))
-#define DRAFT_COLLECTIVE __noinline__
-#else
-#define DRAFT_BLOCK_SHAPE
-#define DRAFT_COLLECTIVE __forceinline__
-#endif
-__device__ DRAFT_COLLECTIVE void reduce_projection(const Draft& a, int op) {
-  allreduce(a.comm, a.partial, a.rows * H, (a.rows << 8) | op);
-}
-
-template <int Tokens>
-__device__ __forceinline__ void projection(const Draft& a, const Matrix& w, const Bf* x, int op,
-                                           ProjectionTile<Tokens>& tile) {
-  const bool local = a.comm.ranks == 1;
-  for (int r = blockIdx.x * 16; r < w.rows; r += gridDim.x * 16)
-    write_tile<Tokens>(a, w, x, local ? a.projection : nullptr, r, tile);
-  if (local) {
-    barrier();
-    return;
-  }
-  reduce_projection(a, op);
-  for (int i = tid(); i < a.rows * H; i += stride()) a.projection[i] = __float2bfloat16_rn(a.partial[i]);
-  barrier();
-}
-
 __device__ __forceinline__ void merge_head(const Draft& a) {
   const auto& d = a.comm;
   auto* local = reinterpret_cast<head::Candidate*>(d.shards[d.rank]);
@@ -491,50 +565,160 @@ __device__ __forceinline__ void merge_head(const Draft& a) {
   rendezvous(d, 0, false);
 }
 
-// A 96-register cap leaves room for two 256-thread CTAs per SM. A
-// two-block launch bound alone permits 128 registers on SM100.
+// The packed head uses six contiguous 384-column sums. Tail rows still
+// participate in the warp shuffles but never issue a weight or scale load.
 template <int Tokens>
-__global__ void DRAFT_BLOCK_SHAPE __maxnreg__(96) draft_kernel(const __grid_constant__ Draft a) {
-  __shared__ ProjectionTile<Tokens> tile;
+__device__ __forceinline__ void draft_logits(const Draft& a) {
+  const auto& w = a.head;
+  const int lane = threadIdx.x % 32, tokens = a.rows - 1;
+  for (int tile = tid() / 32; tile < (w.rows + 15) / 16; tile += stride() / 32) {
+    const int row = tile * 16 + lane / 4;
+    float total[Tokens / 8][4]{};
+#pragma unroll 1
+    for (int split = 0; split < 6; ++split) {
+      float acc[Tokens / 8][4]{};
+#pragma unroll 1
+      for (int step = 0; step < 3; ++step) {
+        const int col = (split * 3 + step) * 128 + (lane % 4) * 32;
+        auto weights = weight_fragments(w.codes, H / 2, row, col / 2, H / 2, row < w.rows, row + 8 < w.rows);
+        const uint8_t* scale = w.scales + (size_t(row) * H + col) / 16;
+        const uint16_t lower = row < w.rows ? *reinterpret_cast<const uint16_t*>(scale) : 0;
+        const uint16_t upper = row + 8 < w.rows ? *reinterpret_cast<const uint16_t*>(scale + 8 * H / 16) : 0;
+        auto input = [&](int half, int chunk) {
+          const int t = half * 8 + lane / 4;
+          return t < tokens ? dense::ld_act(a.norm + (1 + t) * H + col + 8 * chunk) : uint4{};
+        };
+        mma_fragments<Tokens, 4>(weights, w.outer_scale, lower, upper, input, acc);
+      }
+#pragma unroll
+      for (int h = 0; h < Tokens / 8; ++h)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) total[h][i] += acc[h][i];
+    }
+#pragma unroll
+    for (int h = 0; h < Tokens / 8; ++h)
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const int r = row + 8 * (i / 2), t = 8 * h + 2 * (lane % 4) + i % 2;
+        if (r < w.rows && t < tokens) a.logits[t * w.rows + r] = a.raw_head ? total[h][i] : bf(total[h][i]);
+      }
+  }
+}
+
+template <int Tokens>
+__device__ __forceinline__ void project_head(const Draft& a) {
+  draft_logits<Tokens>(a);
+  barrier();
+  // The final projection is dead after final_norm. Its H BF16 values per
+  // token hold up to 36 stripe lists while preserving all vocabulary logits.
+  constexpr int MaxStripes = H * sizeof(Bf) / (16 * sizeof(head::Candidate));
+  const int stripes = min(MaxStripes, (a.head.rows + DraftThreads - 1) / DraftThreads);
+  auto* scratch = reinterpret_cast<head::Candidate*>(a.projection);
+  for (int j = blockIdx.x; j < (a.rows - 1) * stripes; j += gridDim.x) {
+    const int row = j / stripes;
+    select16<false>(a, scratch + row * stripes * 16, row, j % stripes, stripes);
+  }
+  if (stripes > 1) {
+    barrier();
+    for (int row = blockIdx.x; row < a.rows - 1; row += gridDim.x)
+      select16<true>(a, scratch + row * stripes * 16, row, 0, stripes);
+  }
+}
+
+template <int Tokens>
+__device__ __forceinline__ void finish_head(const Draft& a) {
+  if (a.head.codes) project_head<Tokens>(a);
+  if (a.sharded_head) merge_head(a);
+}
+
+// Keep NVLS rendezvous registers out of the projection loop.
+__device__ __noinline__ void reduce_projection(const Draft& a, int op) {
+  allreduce(a.comm, a.partial, a.rows * H, (a.rows << 8) | op);
+}
+
+template <int Tokens>
+__global__ void __maxnreg__(80) draft_kernel(const __grid_constant__ Draft a, float* scratch) {
+  __shared__ ProjectionTile tile;
   const int pos = a.position ? *a.position : a.start;
   if (pos < 0 || pos > INT_MAX - a.rows) asm volatile("trap;");
-  for (int op = 0; op < 10; ++op) {
+#pragma unroll 1
+  for (int pass = 0; pass < 30; ++pass) {
+    const int op = pass / 3, phase = pass % 3;
     const bool mlp = op & 1;
     const auto& l = a.layers[op / 2];
     const DraftConv& conv = mlp ? l.mlp : l.attention;
-    normalize(a, mlp ? l.post : l.pre);
-    linear<Tokens>(a, conv.weights, a.norm, a.coeff, tile);
-    convolve(a, conv, false);
-    if (mlp) {
-      gated_mlp<Tokens>(a, l, tile);
-    } else {
-      qkv<Tokens>(a, l, tile);
+    const Stage stage = phase == 0 ? Stage::Conv : phase == 2 ? Stage::Output : mlp ? Stage::GateUp : Stage::Qkv;
+    if (stage == Stage::Conv) normalize(a, mlp ? l.post : l.pre);
+    const int tiles = stage == Stage::Qkv ? (l.q.rows + l.k.rows + l.v.rows) / 16 :
+                      stage == Stage::GateUp ? (l.gate.rows + l.up.rows) / 16 : 0;
+    const int pairs = (tiles * (Tokens / 8) + 1) / 2;
+    // When tile pairs can keep roughly one CTA per SM busy, four warps
+    // per tile reduce locally. Narrow matrices spread K across the grid.
+    const bool grouped = pairs >= (int(gridDim.x) + 2) / 3;
+    project_layer<Tokens>(a, l, conv, mlp, stage, grouped, scratch, tile);
+    if (stage == Stage::Conv) {
+      write_projection(a, conv.weights, scratch, a.coeff);
+      barrier();
+      convolve(a, conv, false);
+    } else if (stage == Stage::GateUp) {
+      finish_gated(a, l, scratch, grouped);
+      barrier();
+    } else if (stage == Stage::Qkv) {
+      if (!grouped) {
+        const float* k = scratch + Stripes * a.rows * l.q.rows;
+        write_projection(a, l.q, scratch, a.q);
+        write_projection(a, l.k, k, a.k);
+        write_projection(a, l.v, k + Stripes * a.rows * l.k.rows, a.v);
+        barrier();
+      }
       rope(a, a.q, l.qnorm, l.q.rows / D, pos);
       rope(a, a.k, l.knorm, l.k.rows / D, pos);
       barrier();
       if (pos > 64) attend<true>(a, l, pos);
       else attend<false>(a, l, pos);
+    } else {
+      const bool local = a.comm.ranks == 1;
+      write_projection(a, mlp ? l.down : l.o, scratch, local ? a.projection : nullptr);
+      if (!local) {
+        reduce_projection(a, op);
+        for (int i = tid(); i < a.rows * H; i += stride()) a.projection[i] = __float2bfloat16_rn(a.partial[i]);
+      }
+      barrier();
+      convolve(a, conv, true);
     }
-    projection<Tokens>(a, mlp ? l.down : l.o, mlp ? a.gate : a.attention, op, tile);
-    convolve(a, conv, true);
   }
   normalize(a, a.final_norm);
-  if (a.head.codes) project_head<Tokens>(a);
-  if (a.sharded_head) merge_head(a);
+  if (a.head.codes || a.sharded_head) finish_head<Tokens>(a);
 }
-#undef DRAFT_BLOCK_SHAPE
-#undef DRAFT_COLLECTIVE
 }  // namespace
 
-void draft(const Draft& args, cudaStream_t stream) {
+void draft_with_workspace(const Draft& args, float* scratch, cudaStream_t stream) {
   if (args.rows < 1 || args.rows > 16) throw std::invalid_argument("invalid draft width");
   auto kernel = args.rows <= 8 ? draft_kernel<8> : draft_kernel<16>;
   int device, sms, resident;
   CUDA_CHECK(cudaGetDevice(&device));
   CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
   CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&resident, kernel, DraftThreads, 0));
-  void* argv[] = {const_cast<Draft*>(&args)};
+  void* argv[] = {const_cast<Draft*>(&args), &scratch};
   CUDA_CHECK(cudaLaunchCooperativeKernel(reinterpret_cast<const void*>(kernel), dim3(sms * resident),
                                          dim3(DraftThreads), argv, 0, stream));
+}
+
+void draft(const Draft& args, cudaStream_t stream) {
+  if (args.rows < 1 || args.rows > 16) throw std::invalid_argument("invalid draft width");
+  int width = H;
+  for (const auto& l : args.layers) {
+    width = std::max(width, l.q.rows + l.k.rows + l.v.rows);
+    width = std::max(width, l.gate.rows + l.up.rows);
+  }
+  float* scratch;
+  CUDA_CHECK(cudaMallocAsync(&scratch, size_t(Stripes) * args.rows * width * sizeof(float), stream));
+  try {
+    draft_with_workspace(args, scratch, stream);
+  } catch (...) {
+    cudaFreeAsync(scratch, stream);
+    throw;
+  }
+  CUDA_CHECK(cudaFreeAsync(scratch, stream));
 }
 }  // namespace ingine::kernels::mega
