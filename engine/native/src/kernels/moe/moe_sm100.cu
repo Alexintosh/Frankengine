@@ -1,12 +1,12 @@
-// Decode consumes BF16 activations. Expand checkpoint weights to the BF16 values
-// of decode_experts before issuing dense BF16 x BF16 UMMA with FP32 accumulation.
+// Native block-scaled decode. Eight token rows occupy A and 32 checkpoint rows occupy B.
+// A has zero stride between groups of eight rows. Only the first eight accumulator lanes
+// are consumed. This avoids allocating 128 physical A rows for the 128x32 instruction.
 #include "kernels/moe/moe.h"
-#include "kernels/common/l2.cuh"
-#include "kernels/common/nvfp4.cuh"
 #include "kernels/common/tcgen05.cuh"
 #include "kernels/prefill/common.cuh"
 #include "core/device.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <stdexcept>
@@ -14,151 +14,181 @@
 
 namespace ingine::kernels::moe::sm100 {
 namespace {
-constexpr int H = 2304, Top = 8, Rows = 128, Tokens = 16, Step = 64, Stages = 3;
+constexpr int H = 2304, Top = 8, Rows = 32, Tokens = 8, Threads = 128, Stages = 3;
 
 struct Control {
     uint64_t barrier[Stages];
     uint32_t tmem;
-    int expert[Top * Tokens], owner[Top * Tokens];
-    unsigned slots[Tokens];  // low eight bits select this expert in each token
-    float weights[Top * Tokens];
+    int expert[Top * Tokens];
+    unsigned slots[Tokens];
+    int order[Top * Tokens];
+    float factor[Tokens];
+    float tile[Tokens][Rows];
 };
 
 template <bool NV>
-struct Stage {
-    static constexpr int packed_row = NV ? Step / 2 : Step;
-    alignas(1024) uint8_t a[Rows * 128], b[Tokens * 128];
-    uint8_t codes[Rows][packed_row];
-    uint32_t scales[Rows];
+struct alignas(1024) Stage {
+    static constexpr int Step = NV ? 256 : 128;
+    static constexpr int Atoms = NV ? 4 : 1;
+    uint8_t a[Tokens * 128], b[Rows * 128];
+    uint8_t sfa[Atoms][512], sfb[Atoms][512];
 };
-static_assert(sizeof(Stage<true>) == 23 * 1024 && sizeof(Stage<false>) == 27 * 1024);
+static_assert(Stages * sizeof(Stage<true>) + sizeof(Control) < 32768);
 
 #if INGINE_ARCH_TCGEN05
+template <bool Up>
+__device__ __forceinline__ int input_row(const Control& ctl, int t) {
+    const int token = blockIdx.z * Tokens + t;
+    return Up ? token : token * Top + __ffs(ctl.slots[t]) - 1;
+}
+
+// A row factor keeps the entire BF16 activation range available to UE4M3 block scales.
+template <bool Up>
+__device__ void row_factors(Control& ctl, const Args& g, int k) {
+    const int lane = threadIdx.x % 32;
+    for (int t = threadIdx.x / 32; t < Tokens; t += Threads / 32) {
+        float peak = 0.f;
+        if (ctl.slots[t]) {
+            const auto* x = g.x + size_t(input_row<Up>(ctl, t)) * k;
+            for (int i = lane; i < k; i += 32) peak = fmaxf(peak, fabsf(__bfloat162float(x[i])));
+        }
+        peak = prefill::warp_max(peak);
+        if (!lane) ctl.factor[t] = peak > 0.f ? peak / (448.f * 6.f) : 1.f;
+    }
+    __syncthreads();
+}
+
+__device__ __forceinline__ uint32_t pack_fp4(const float (&x)[8]) {
+    uint32_t out;
+    asm("{ .reg .b8 a,b,c,d; "
+        "cvt.rn.satfinite.e2m1x2.f32 a, %2, %1; cvt.rn.satfinite.e2m1x2.f32 b, %4, %3; "
+        "cvt.rn.satfinite.e2m1x2.f32 c, %6, %5; cvt.rn.satfinite.e2m1x2.f32 d, %8, %7; "
+        "mov.b32 %0, {a,b,c,d}; }"
+        : "=r"(out) : "f"(x[0]), "f"(x[1]), "f"(x[2]), "f"(x[3]), "f"(x[4]), "f"(x[5]), "f"(x[6]), "f"(x[7]));
+    return out;
+}
+
 template <bool NV, bool Up>
 __device__ __forceinline__ void stage_inputs(Stage<NV>& s, const Args& g, const Control& ctl,
                                             int e, int rows, int k, int step) {
-    constexpr int packed = Stage<NV>::packed_row;
+    using S = Stage<NV>;
     const int tid = threadIdx.x, base = blockIdx.x * Rows;
     const int stride = NV ? k / 2 : k, sfstride = NV ? k / 16 : (k + 31) / 32;
     const size_t first = size_t(e) * rows + base;
-    const auto policy = l2::policy<l2::Evict::first>();
-    for (int i = tid; i < Rows * (packed / 16); i += Rows) {
-        const int row = i / (packed / 16), col = (i % (packed / 16)) * 16;
-        const int offset = step * packed + col;
-        const bool live = base + row < rows && offset < stride;
-        auto* dst = s.codes[row] + col;
-        const auto* src = g.codes + (live ? (first + row) * stride + offset : 0);
-        if (NV && (stride & 15)) {
-            // I=144 has 72-byte rows. Both the odd rows and the tail are only 8-byte aligned.
+    for (int i = tid; i < Rows * 8; i += Threads) {
+        const int row = i / 8, sector = i % 8, pos = step * 128 + sector * 16;
+        const bool live = base + row < rows && pos < stride;
+        auto* dst = s.b + tcgen05::swz128(row, sector);
+        if ((stride & 15) == 0) {
+            prefill::cp_async16(dst, live ? g.codes + (first + row) * stride + pos : g.codes, live ? 16 : 0);
+        } else {
+            // NVFP4 I=144 has eight-byte-aligned rows and a short final sector.
 #pragma unroll
             for (int j = 0; j < 16; j += 8) {
-                const bool valid = live && offset + j < stride;
-                const auto addr = tcgen05::to_smem_u32(dst + j);
-                const auto* source = valid ? src + j : g.codes;
-                if constexpr (l2::hinted<l2::Evict::first>)
-                    asm volatile("cp.async.ca.shared.global.L2::cache_hint [%0], [%1], 8, %2, %3;"
-                                 :: "r"(addr), "l"(source), "r"(valid ? 8 : 0), "l"(policy) : "memory");
-                else
-                    asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;"
-                                 :: "r"(addr), "l"(source), "r"(valid ? 8 : 0) : "memory");
+                const bool valid = live && pos + j < stride;
+                const auto* src = valid ? g.codes + (first + row) * stride + pos + j : g.codes;
+                asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;"
+                    :: "r"(tcgen05::to_smem_u32(dst + j)), "l"(src), "r"(valid ? 8 : 0) : "memory");
             }
-        } else if constexpr (l2::hinted<l2::Evict::first>) {
-            asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, %3;"
-                         :: "r"(tcgen05::to_smem_u32(dst)), "l"(src), "r"(live ? 16 : 0), "l"(policy) : "memory");
-        } else {
-            prefill::cp_async16(dst, src, live ? 16 : 0);
         }
     }
-
-    constexpr int blocks = NV ? Step / 16 : Step / 32;
-    uint32_t scales = 0;
-    if (base + tid < rows) {
-#pragma unroll
-        for (int b = 0; b < blocks; ++b) {
-            const int pos = step * blocks + b;
-            if (pos < sfstride)
-                scales |= uint32_t(__ldg(g.scales + (first + tid) * sfstride + pos)) << (8 * b);
-        }
-    }
-    s.scales[tid] = scales;
-
-    const int t = tid / 8, col = tid % 8;
-    const unsigned slots = ctl.slots[t];
-    const int k0 = step * Step + col * 8;
-    const bool live = slots && k0 < k;
-    const int row = Up ? t : t * Top + __ffs(slots) - 1;
-    const auto* src = g.x + (live ? size_t(row) * k + k0 : 0);
-    prefill::cp_async16(s.b + tcgen05::swz128(t, col), src, live ? 16 : 0);
     prefill::cp_commit();
-}
 
-template <bool NV>
-__device__ __forceinline__ void expand_weights(Stage<NV>& s, float factor) {
-    const int tid = threadIdx.x;
-#pragma unroll
-    for (int i = tid; i < Rows * 8; i += Rows) {
-        const int row = i / 8, sector = i % 8;
-        uint32_t halves[4];
-        float multiplier;
-        __half2 nv_scale;
-        if constexpr (NV) {
-            const uint32_t codes = reinterpret_cast<const uint32_t*>(s.codes[row])[sector];
-            nvfp4::f16x2_from_e2m1x4(codes, halves);
-            const uint8_t sc = uint8_t(s.scales[row] >> (8 * (sector / 2)));
-            const uint32_t pair = nvfp4::f16x2_from_e4m3x2(sc);
-            nv_scale = __low2half2(*reinterpret_cast<const __half2*>(&pair));
-            multiplier = factor;
-        } else {
-            const uint2 codes = reinterpret_cast<const uint2*>(s.codes[row])[sector];
-            halves[0] = nvfp4::f16x2_from_e4m3x2(uint16_t(codes.x));
-            halves[1] = nvfp4::f16x2_from_e4m3x2(uint16_t(codes.x >> 16));
-            halves[2] = nvfp4::f16x2_from_e4m3x2(uint16_t(codes.y));
-            halves[3] = nvfp4::f16x2_from_e4m3x2(uint16_t(codes.y >> 16));
-            const uint8_t sc = uint8_t(s.scales[row] >> (8 * (sector / 4)));
-            multiplier = __uint_as_float(sc ? uint32_t(sc) << 23 : 0x00400000u);
+    // One warp quantizes a token row. Every lane reads one aligned vector
+    // and writes one packed word. Neighbor lanes share the block maximum.
+    constexpr int Block = NV ? 16 : 32, Blocks = S::Step / Block, Elements = S::Step / 32;
+    constexpr int Lanes = Block / Elements;
+    const int lane = tid % 32, b = lane / Lanes;
+    for (int t = tid / 32; t < Tokens; t += Threads / 32) {
+        const int k0 = step * S::Step + lane * Elements;
+        uint4 words{};
+        if (ctl.slots[t] && k0 < k) {
+            const auto* x = g.x + size_t(input_row<Up>(ctl, t)) * k + k0;
+            if constexpr (NV) words = *reinterpret_cast<const uint4*>(x);
+            else {
+                const uint2 pair = *reinterpret_cast<const uint2*>(x);
+                words.x = pair.x;
+                words.y = pair.y;
+            }
         }
-        uint4 result;
-        auto pair = [&](int j) {
-            __half2 h = *reinterpret_cast<const __half2*>(&halves[j]);
-            if constexpr (NV) h = __hmul2(h, nv_scale);
-            const float2 v = __half22float2(h);
-            return nvfp4::pack_bf16(__fmul_rn(v.x, multiplier), __fmul_rn(v.y, multiplier));
-        };
-        result = make_uint4(pair(0), pair(1), pair(2), pair(3));
-        *reinterpret_cast<uint4*>(s.a + tcgen05::swz128(row, sector)) = result;
+        const uint32_t packed[] = {words.x, words.y, words.z, words.w};
+        float values[Elements], peak = 0.f;
+#pragma unroll
+        for (int i = 0; i < Elements; ++i) {
+            values[i] = i % 2 ? prefill::bf_hi(packed[i / 2]) : prefill::bf_lo(packed[i / 2]);
+            peak = fmaxf(peak, fabsf(values[i]));
+        }
+#pragma unroll
+        for (int d = 1; d < Lanes; d *= 2) peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, d));
+        uint8_t scale;
+        uint32_t code;
+        if constexpr (NV) {
+            scale = prefill::f2e4m3(__fdiv_rn(peak, 6.f * ctl.factor[t]));
+            const float sc = float(*reinterpret_cast<const __nv_fp8_e4m3*>(&scale)) * ctl.factor[t];
+            const float inv = sc > 0.f ? __frcp_rn(sc) : 0.f;
+#pragma unroll
+            for (float& x : values) x = isinf(inv) ? __fdiv_rn(x, sc) : x * inv;
+            code = pack_fp4(values);
+        } else {
+            const int ex = prefill::mx_exp(peak);
+            scale = uint8_t(ex + 127);
+            const float inv = prefill::mx_inv(ex);
+            code = prefill::cvt_e4m3x4(values[0] * inv, values[1] * inv, values[2] * inv, values[3] * inv);
+        }
+        if (lane % Lanes == 0) s.sfa[b / 4][tcgen05::sf_smem_byte(t, b % 4)] = scale;
+        *reinterpret_cast<uint32_t*>(s.a + tcgen05::swz128(t, lane / 4) + (lane % 4) * 4) = code;
+    }
+    if (tid < Rows) {
+#pragma unroll
+        for (int atom = 0; atom < S::Atoms; ++atom) {
+            uint32_t word = 0;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int b = step * Blocks + 4 * atom + i;
+                if (base + tid < rows && b < sfstride)
+                    word |= uint32_t(g.scales[(first + tid) * sfstride + b]) << (8 * i);
+            }
+            *reinterpret_cast<uint32_t*>(s.sfb[atom] + tcgen05::sf_smem_byte(tid, 0)) = word;
+        }
     }
 }
 
 template <bool NV, bool Up>
-__device__ __forceinline__ void dot(Stage<NV>* stages, Control& ctl, const Args& g, int expert,
-                                    int rows, int k, unsigned& phases) {
-    const int steps = (k + Step - 1) / Step;
+__device__ void dot(Stage<NV>* stages, Control& ctl, const Args& g, int expert,
+                    int rows, int k, unsigned& phases) {
+    using S = Stage<NV>;
+    const int steps = (k + S::Step - 1) / S::Step;
     const int preload = min(2, steps);
     for (int p = 0; p < preload; ++p) stage_inputs<NV, Up>(stages[p], g, ctl, expert, rows, k, p);
-    const float factor = NV ? __ldg(g.factors + expert) : 1.f;
-    // A previous expert may have read this same D tile from all four warps.
     tcgen05::fence_after_thread_sync();
     unsigned pending = 0;
-    // Two outstanding copy groups leave a third slot free. Wait on the
-    // issuing warp's completion barrier before recycling a slot for new inputs.
     for (int p = 0; p < steps; ++p) {
         const int slot = p % Stages;
         auto& s = stages[slot];
         if (p + 1 < steps) prefill::cp_wait<1>();
         else prefill::cp_wait<0>();
-        __syncthreads();
-        expand_weights(s, factor);
         tcgen05::fence_async_smem();
         __syncthreads();
-
         if (threadIdx.x < 32 && tcgen05::elect_one()) {
-            constexpr auto idesc = tcgen05::make_idesc_bf16(Rows, Tokens);
+            const unsigned sf = ctl.tmem + 32 + slot * (8 * S::Atoms);
 #pragma unroll
-            for (int sub = 0; sub < Step / 16; ++sub) {
-                if (p * Step + sub * 16 >= k) break;
-                const auto da = tcgen05::make_smem_desc_k_sw128(tcgen05::to_smem_u32(s.a) + sub * 32);
-                const auto db = tcgen05::make_smem_desc_k_sw128(tcgen05::to_smem_u32(s.b) + sub * 32);
-                tcgen05::mma_bf16(ctl.tmem, da, db, idesc, p != 0 || sub != 0);
+            for (int sub = 0; sub < 4; ++sub) {
+                if (p * S::Step + sub * (S::Step / 4) >= k) break;
+                const int atom = NV ? sub : 0;
+                const auto sa = tcgen05::tmem_addr(sf + 4 * atom);
+                const auto sb = tcgen05::tmem_addr(sf + 4 * (S::Atoms + atom));
+                if (NV || sub == 0) {
+                    tcgen05::cp_sf_32x128b(sa, tcgen05::make_smem_desc_utccp(tcgen05::to_smem_u32(s.sfa[atom])));
+                    tcgen05::cp_sf_32x128b(sb, tcgen05::make_smem_desc_utccp(tcgen05::to_smem_u32(s.sfb[atom])));
+                }
+                const auto da = tcgen05::make_smem_desc(tcgen05::to_smem_u32(s.a) + 32 * sub,
+                                                        0, 16, tcgen05::LayoutType::Swizzle128B);
+                const auto db = tcgen05::make_smem_desc_k_sw128(tcgen05::to_smem_u32(s.b) + 32 * sub);
+                if constexpr (NV)
+                    tcgen05::mma_nvfp4(ctl.tmem, da, db, tcgen05::make_idesc_nvfp4(128, Rows), sa, sb, p || sub);
+                else
+                    tcgen05::mma_mxfp8(ctl.tmem, da, db, tcgen05::make_idesc_mxfp8(128, Rows, sub, sub),
+                                       sa, sb, p || sub);
             }
             tcgen05::commit(&ctl.barrier[slot]);
         }
@@ -182,117 +212,137 @@ __device__ __forceinline__ void dot(Stage<NV>* stages, Control& ctl, const Args&
     }
     __syncthreads();
     tcgen05::fence_after_thread_sync();
+    if (threadIdx.x < 32) {
+#pragma unroll
+        for (int c = 0; c < Rows; c += 8) {
+            float v[8];
+            tcgen05::ld_32x32b_x8(v, tcgen05::tmem_addr(ctl.tmem + c));
+            tcgen05::wait_ld();
+            if (threadIdx.x < Tokens)
+#pragma unroll
+                for (int j = 0; j < 8; ++j) ctl.tile[threadIdx.x][c + j] = v[j];
+        }
+    }
+    tcgen05::fence_before_thread_sync();
+    __syncthreads();
 }
 #endif
 
 template <bool NV, Mode mode>
-__global__ void __launch_bounds__(Rows) decode_kernel(Args g) {
+__global__ void __launch_bounds__(Threads, 1) decode_kernel(Args g) {
 #if INGINE_ARCH_TCGEN05
-    constexpr bool up = mode == Mode::Up;
-    constexpr bool independent = up || mode == Mode::Dots;
-    extern __shared__ __align__(1024) uint8_t storage[];
-    auto* stages = reinterpret_cast<Stage<NV>*>(storage);
-    auto& ctl = *reinterpret_cast<Control*>(stages + Stages);
-    auto* sums = reinterpret_cast<float*>(&ctl + 1);
-
-    const int tid = threadIdx.x, warp = tid / 32, row = blockIdx.x * Rows + tid;
-    const int nslots = Top * g.tokens;
+    constexpr bool up = mode == Mode::Up, independent = mode != Mode::Partial;
+    constexpr int tcols = NV ? 128 : 64;
+    __shared__ Stage<NV> stages[Stages];
+    __shared__ Control ctl;
+    const int tid = threadIdx.x, t0 = blockIdx.z * Tokens;
+    const int slots = min(Tokens, g.tokens - t0) * Top;
     const int rows = up ? 2 * g.intermediate : H, k = up ? H : g.intermediate;
     asm volatile("griddepcontrol.wait;" ::: "memory");
     if constexpr (independent) asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-    if (tid < nslots) {
-        asm volatile("ld.global.s32 %0, [%1];" : "=r"(ctl.expert[tid]) : "l"(g.idx + tid) : "memory");
-        if constexpr (!independent)
-            asm volatile("ld.global.f32 %0, [%1];" : "=f"(ctl.weights[tid]) : "l"(g.weights + tid) : "memory");
-    }
+    if (independent && blockIdx.y >= slots) return;
+    if (tid < slots) ctl.expert[tid] = g.idx[t0 * Top + tid];
     __syncthreads();
-    if (tid < nslots) {
-        const int e = ctl.expert[tid];
-        bool first = true;
-        for (int i = 0; i < tid && first; ++i) first = ctl.expert[i] != e;
-        ctl.owner[tid] = first;
-    }
-    __syncthreads();
-    const int begin = independent ? int(blockIdx.y) : 0;
-    const int end = independent ? begin + 1 : nslots;
-    if (independent && !ctl.owner[begin]) return;
-
+    auto first = [&](int sl) {
+        for (int j = 0; j < sl; ++j) if (ctl.expert[j] == ctl.expert[sl]) return false;
+        return true;
+    };
+    const int begin = independent ? blockIdx.y : 0, end = independent ? begin + 1 : slots;
+    if (independent && !first(begin)) return;
     if constexpr (!independent) {
-        if (g.tokens > 8)
-            for (int t = 0; t < g.tokens; ++t) sums[t * Rows + tid] = 0.f;
+        // Match the narrow slot-order reduction and the wide first-expert
+        // reduction, including experts first selected by another token group.
+        if (tid < Top * Tokens) {
+            int rank = tid % Top;
+            if (g.tokens > 8) {
+                int seen = 0;
+                if (tid < slots)
+                    while (g.idx[seen] != ctl.expert[tid]) ++seen;
+                rank = 0;
+#pragma unroll
+                for (int j = 0; j < Top; ++j) {
+                    const int other = __shfl_sync(0xffffffffu, seen, j, Top);
+                    rank += other < seen || (other == seen && j < tid % Top);
+                }
+            }
+            ctl.order[tid] = rank;
+        }
     }
+    // UTCCP copies whole 512-byte atoms, including unused scale rows.
+#pragma unroll
+    for (int slot = 0; slot < Stages; ++slot)
+#pragma unroll
+        for (int a = 0; a < Stage<NV>::Atoms; ++a) {
+            const int off = tcgen05::sf_smem_byte(tid, 0);
+            if (tid >= Tokens) *reinterpret_cast<uint32_t*>(stages[slot].sfa[a] + off) = 0;
+            if (tid >= Rows) *reinterpret_cast<uint32_t*>(stages[slot].sfb[a] + off) = 0;
+        }
     if (tid < Stages) tcgen05::mbar_init(&ctl.barrier[tid], 1);
     tcgen05::fence_async_smem();
-    if (warp == 0) {
-        tcgen05::tmem_alloc(&ctl.tmem, 32);
+    if (tid < 32) {
+        tcgen05::tmem_alloc(&ctl.tmem, tcols);
         tcgen05::tmem_relinquish_alloc_permit();
     }
     __syncthreads();
     unsigned phases = 0;
+    float products[Tokens * Rows / Threads][Top]{};
     for (int owner = begin; owner < end; ++owner) {
-        if (!ctl.owner[owner]) continue;
+        if (!independent && !first(owner)) continue;
         const int expert = ctl.expert[owner];
         if (tid < Tokens) {
             unsigned mask = 0;
-            if (tid < g.tokens) {
+            if (tid * Top < slots)
 #pragma unroll
                 for (int j = 0; j < Top; ++j) mask |= unsigned(ctl.expert[tid * Top + j] == expert) << j;
-            }
             ctl.slots[tid] = mask;
         }
         __syncthreads();
+        if constexpr (NV) row_factors<up>(ctl, g, k);
         dot<NV, up>(stages, ctl, g, expert, rows, k, phases);
-        // TMEM lanes are weight rows. Each lane reads eight token columns.
-        // Gate/up rows are interleaved pairs in the checkpoint.
-        for (int t0 = 0; t0 < g.tokens; t0 += 8) {
-            float v[8];
-            tcgen05::ld_32x32b_x8(v, tcgen05::tmem_addr(ctl.tmem + t0, warp * 32));
-            tcgen05::wait_ld();
+        const float factor = NV ? g.factors[expert] : 1.f;
 #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const int t = t0 + j;
-                unsigned slots = ctl.slots[t];
-                if (!slots) continue;
-                float value = v[j];
-                if constexpr (up) {
-                    const float gate = prefill::round_bf16(value);
-                    const float u = __shfl_xor_sync(0xffffffffu, gate, 1);
-                    if ((tid & 1) || row >= rows) continue;
-                    value = tanhf(gate / 4.f) * 4.f * (1.f / (1.f + expf(-gate))) * (tanhf(u / 25.f) * 25.f);
-                }
-                while (slots) {
-                    const int sl = t * Top + __ffs(slots) - 1;
-                    slots &= slots - 1;
-                    if constexpr (up) {
-                        g.bf16[size_t(sl) * g.intermediate + row / 2] = __float2bfloat16_rn(value);
-                    } else {
-                        if (g.dots) g.dots[size_t(sl) * H + row] = value;
-                        if constexpr (!independent) {
-                            const float product = __fmul_rn(ctl.weights[sl], value);
-                            // The narrow fallback reduces in slot order. The wide
-                            // fallback reduces in first-occurrence expert order.
-                            if (g.tokens <= 8) sums[sl * Rows + tid] = product;
-                            else sums[t * Rows + tid] = __fadd_rn(sums[t * Rows + tid], product);
-                        }
+        for (int j = 0; j < Tokens * Rows / Threads; ++j) {
+            const int i = j * Threads + tid, t = i / Rows, c = i % Rows, row = blockIdx.x * Rows + c;
+            unsigned mask = ctl.slots[t];
+            if (!mask || row >= rows) continue;
+            const float scale = NV ? ctl.factor[t] * factor : 1.f;
+            float v = ctl.tile[t][c] * scale;
+            if constexpr (up) {
+                if (c & 1) continue;
+                const float gate = prefill::round_bf16(v);
+                const float u = prefill::round_bf16(ctl.tile[t][c + 1] * scale);
+                v = tanhf(gate / 4.f) * 4.f * (1.f / (1.f + expf(-gate))) * (tanhf(u / 25.f) * 25.f);
+            }
+            while (mask) {
+                const int sl = (t + t0) * Top + __ffs(mask) - 1;
+                mask &= mask - 1;
+                if constexpr (up) g.bf16[size_t(sl) * g.intermediate + row / 2] = __float2bfloat16_rn(v);
+                else {
+                    if (g.dots) g.dots[size_t(sl) * H + row] = v;
+                    if constexpr (!independent) {
+                        const int pos = ctl.order[sl - t0 * Top];
+                        const float product = __fmul_rn(g.weights[sl], v);
+#pragma unroll
+                        for (int k = 0; k < Top; ++k)
+                            if (k == pos) products[j][k] = product;
                     }
                 }
             }
         }
-        tcgen05::fence_before_thread_sync();
         __syncthreads();
     }
     tcgen05::fence_after_thread_sync();
-    if (warp == 0) tcgen05::tmem_dealloc(ctl.tmem, 32);
-
+    if (tid < 32) tcgen05::tmem_dealloc(ctl.tmem, tcols);
     if constexpr (!independent) {
         asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-        for (int t = 0; t < g.tokens; ++t) {
-            float sum = 0.f;
-            if (g.tokens <= 8) {
 #pragma unroll
-                for (int j = 0; j < Top; ++j) sum = __fadd_rn(sum, sums[(t * Top + j) * Rows + tid]);
-            } else sum = sums[t * Rows + tid];
-            const int dst = t * H + row;
+        for (int j = 0; j < Tokens * Rows / Threads; ++j) {
+            const int i = j * Threads + tid, t = t0 + i / Rows;
+            if (t >= g.tokens) continue;
+            const int dst = t * H + blockIdx.x * Rows + i % Rows;
+            float sum = 0.f;
+#pragma unroll
+            for (int k = 0; k < Top; ++k) sum = __fadd_rn(sum, products[j][k]);
             if (g.out) g.out[dst] = sum;
             if (g.bf16) g.bf16[dst] = __float2bfloat16_rn(sum);
         }
@@ -304,35 +354,26 @@ constexpr int Devices = 64;
 std::atomic<int> policy[Devices]{};  // 0 unknown, 1 disabled, 2 enabled
 
 bool read_policy() {
-    if (!tcgen05::kernel_ready(decode_kernel<true, Mode::Up>)) return false;
     const char* env = std::getenv("INGINE_SM100_DECODE_MOE_TCGEN05");
     const std::string_view value = env ? env : "";
-    if (value.empty() || value == "auto" || value == "1") return true;
-    if (value == "0") return false;
+    if (value.empty() || value == "auto" || value == "0") return false;
+    if (value == "1") return tcgen05::kernel_ready(decode_kernel<true, Mode::Up>);
     throw std::invalid_argument("INGINE_SM100_DECODE_MOE_TCGEN05 must be auto, 1 or 0");
 }
 
 template <bool NV, Mode mode>
 void launch(const Args& g, bool pdl, cudaStream_t stream) {
     constexpr bool independent = mode == Mode::Up || mode == Mode::Dots;
-    constexpr int fixed = Stages * sizeof(Stage<NV>) + sizeof(Control);
-    constexpr int max_bytes = fixed + (independent ? 0 : 8 * Top * Rows * sizeof(float));
-    const int extra = independent ? 0 : g.tokens * (g.tokens <= 8 ? Top : 1) * Rows * sizeof(float);
-    int dev;
-    CUDA_CHECK(cudaGetDevice(&dev));
-    static std::atomic<bool> configured[Devices]{};
-    if (dev >= Devices || !configured[dev].load(std::memory_order_acquire)) {
-        CUDA_CHECK(cudaFuncSetAttribute(decode_kernel<NV, mode>, cudaFuncAttributeMaxDynamicSharedMemorySize, max_bytes));
-        if (dev < Devices) configured[dev].store(true, std::memory_order_release);
-    }
     cudaLaunchAttribute attribute{};
     attribute.id = cudaLaunchAttributeProgrammaticStreamSerialization;
     attribute.val.programmaticStreamSerializationAllowed = 1;
     cudaLaunchConfig_t cfg{};
     const int rows = mode == Mode::Up ? 2 * g.intermediate : H;
-    cfg.gridDim = dim3((rows + Rows - 1) / Rows, independent ? Top * g.tokens : 1);
-    cfg.blockDim = dim3(Rows);
-    cfg.dynamicSmemBytes = fixed + extra;
+    const int min_tokens = std::min(Tokens, g.tokens);
+    cfg.gridDim = dim3((rows + Rows - 1) / Rows, independent ? Top * min_tokens : 1,
+                       (g.tokens + Tokens - 1) / Tokens);
+    cfg.blockDim = dim3(Threads);
+    cfg.dynamicSmemBytes = 0;
     cfg.stream = stream;
     cfg.attrs = &attribute;
     cfg.numAttrs = pdl ? 1 : 0;

@@ -101,8 +101,12 @@ __device__ __forceinline__ void exchange_squares(float (&sq)[M], float* red, flo
   mb_wait(mb);
 }
 
+// The unhoisted five- and six-token CL=16 paths need the same register
+// allocation latitude as the wide tiles to keep their down weights resident.
 template <int CL, bool FG32, int M, bool Hoist = false, class Args = GateArgs>
-__global__ void __launch_bounds__(GateCfg<CL, FG32>::NT, M > 8 ? 1 : 0) gates_kernel(Args a) {
+__global__ void __launch_bounds__(GateCfg<CL, FG32>::NT,
+                                  M > 8 || (!Hoist && CL == 16 && !FG32 && (M == 5 || M == 6)) ? 1 : 0)
+gates_kernel(Args a) {
   using C = GateCfg<CL, FG32>;
   constexpr int DCH = H / (8 * 32);  // 9 chunks of 8 down weights per lane
   constexpr int XPT = H / C::NT;     // inputs per thread per half when staging x

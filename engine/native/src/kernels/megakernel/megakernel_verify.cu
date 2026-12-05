@@ -50,54 +50,85 @@ struct Verify {
 };
 static_assert(sizeof(Verify) < 32764);
 
-constexpr int tile_cols = 256, input_cols = 128;
-struct WarpTile {
-  uint4 weights[tile_cols * sizeof(Bf) / sizeof(uint4)];
-  uint4 scales[2];
-  uint4 inputs[16][input_cols * sizeof(Bf) / sizeof(uint4)];
+constexpr int verify_threads = 256, warps = verify_threads / 32;
+union WarpScratch {
+  uint4 inputs[4 * 32];
+  float partial[8][32];
 };
-union VerifyScratch {
-  struct { float current[H], mixed[H], inv[6], scores[6]; } mix;
-  struct { Bf inputs[2 * H]; float down[GATE_RANK], gated[H]; } gate;
-  struct { float numerators[threads / 32][D], peaks[threads / 32], sums[threads / 32]; } attn;
-  WarpTile tiles[threads / 32];
-  struct { float score[EXPERTS], ranked[EXPERTS]; } router;
+
+union alignas(16) VerifyScratch {
+  struct {
+    float current[H], mixed[H], inv[6], scores[6];
+    float2 moments[6][H / 128];
+  } mix;
+  float embed_sums[512];
+  struct {
+    float numerators[warps][D], peaks[warps], sums[warps];
+  } attn;
+  WarpScratch mma[warps];
   int expert_index[EXPERTS];
-  head::Candidate candidates[threads];
+  head::Candidate candidates[verify_threads];
 };
+static_assert(sizeof(VerifyScratch) <= 48 * 1024);
+
+__device__ __forceinline__ VerifyScratch& verify_scratch() {
+  __shared__ VerifyScratch scratch;
+  return scratch;
+}
+
+__device__ __forceinline__ float verify_sum(float x) {
+  __shared__ float partial[warps];
+  const int lane = threadIdx.x % 32;
+  x = warp_sum(x);
+  if (!lane) partial[threadIdx.x / 32] = x;
+  __syncthreads();
+  x = warp_sum(lane < warps ? partial[lane] : 0.f);
+  __syncthreads();
+  return x;
+}
+
+template <class T>
+__device__ __forceinline__ float verify_inverse_rms(const T* x, int n) {
+  float s = 0;
+  for (int c = threadIdx.x; c < n; c += verify_threads) s = fmaf(float(x[c]), float(x[c]), s);
+  return rsqrtf(verify_sum(s) / n + EPS);
+}
 
 struct Blocks {
   const float *b0{}, *b1{}, *b2{}, *end{}, *extra{};
   int count{};
-  __device__ void add(const float* x) { extra = x; ++count; }
+  __device__ void add(const float* x) {
+    extra = x;
+    ++count;
+  }
   __device__ const float* get(int j) const {
     if (extra && j == count - 1) return extra;
     return j == 0 ? b0 : j == 1 ? b1 : j == 2 ? b2 : end;
   }
 };
 __device__ Blocks blocks(const Verify& a, int layer, int pass) {
-  return {a.b0, a.b1, a.b2[layer < LOOP_END ? pass : 2], a.end[2], nullptr,
-          (layer >= 1) + (layer >= 7) + (layer >= 13) + (layer >= 19)};
+  return {a.b0,     a.b1,    a.b2[layer < LOOP_END ? pass : 2],
+          a.end[2], nullptr, (layer >= 1) + (layer >= 7) + (layer >= 13) + (layer >= 19)};
 }
 
-__device__ void mix(VerifyScratch& scratch, const Verify& a, Blocks blocks, const float* base, const float* write, const float* dir,
-                    const float* aw, float* partial, const float* query, int nq, const float* norm,
-                    float* out, Bf* normalized, int tap = -1, bool copy_norm = false) {
-  auto& [current, mixed, inv, scores] = scratch.mix;
+__device__ void mix(VerifyScratch& scratch, const Verify& a, Blocks blocks, const float* base, const float* write,
+                    const float* dir, const float* aw, float* partial, const float* query, int nq, const float* norm,
+                    float* out, Bf* normalized, int tap = -1, bool copy_norm = false, bool publish = true) {
+  auto& [current, mixed, inv, scores, moments] = scratch.mix;
   for (int r = blockIdx.x; r < a.m; r += gridDim.x) {
     const int off = r * H;
     float amount = 0;
     if (write && dir) {
       float d = 0, detector = 0;
-      for (int c = threadIdx.x; c < H; c += threads) {
+      for (int c = threadIdx.x; c < H; c += verify_threads) {
         d = fmaf(write[off + c], dir[c], d);
         if (a.detect) detector = fmaf(write[off + c], dir[NUM_VISITS * H + c], detector);
       }
-      d = sum(d);
-      if (a.detect) detector = sum(detector);
+      d = verify_sum(d);
+      if (a.detect) detector = verify_sum(detector);
       if (!a.detect || detector > aw[3]) amount = aw[0] * fmaxf(d - aw[1], aw[2]);
     }
-    for (int c = threadIdx.x; c < H; c += threads) {
+    for (int c = threadIdx.x; c < H; c += verify_threads) {
       float val = base ? base[off + c] : 0.f;
       if (write) val += write[off + c] - (dir ? amount * dir[c] : 0.f);
       current[c] = val;
@@ -107,39 +138,57 @@ __device__ void mix(VerifyScratch& scratch, const Verify& a, Blocks blocks, cons
     __syncthreads();
     for (int q = 0; q < nq; ++q) {
       if (blocks.count) {
-        float peak = -CUDART_INF_F;
-        for (int j = 0; j <= blocks.count; ++j) {
+        constexpr int parts = H / 128;
+        const int lane = threadIdx.x % 32;
+        // The discrete mixer reduces contiguous float4s, then adds its
+        // eighteen warp totals in channel order for every state and query.
+        for (int i = threadIdx.x / 32; i < (blocks.count + 1) * parts; i += warps) {
+          const int j = i / parts, k = i % parts;
           const float* x = j == blocks.count ? current : blocks.get(j) + off;
-          float d = 0;
-          for (int c = threadIdx.x; c < H; c += threads)
-            d = fmaf(x[c], query[q * H + c], d);
-          const float s = inverse_rms(x, H);
-          float score = sum(d) * s / 48.f;
-          if (!threadIdx.x) {
-            scores[j] = score;
-            inv[j] = s;
-          }
-          peak = fmaxf(peak, score);
+          float4 z = reinterpret_cast<const float4*>(x)[k * 32 + lane];
+          float4 w = reinterpret_cast<const float4*>(query + q * H)[k * 32 + lane];
+          float sq = warp_sum(z.x * z.x + z.y * z.y + z.z * z.z + z.w * z.w);
+          float dot = warp_sum(w.x * z.x + w.y * z.y + w.z * z.z + w.w * z.w);
+          if (!lane) moments[j][k] = make_float2(sq, dot);
         }
         __syncthreads();
-        float den = 0;
-        for (int j = 0; j <= blocks.count; ++j)
-          den += expf(scores[j] - peak);
-        for (int c = threadIdx.x; c < H; c += threads) {
+        if (threadIdx.x <= blocks.count) {
+          const int j = threadIdx.x;
+          float sq = 0, dot = 0;
+#pragma unroll
+          for (int k = 0; k < parts; ++k) {
+            float2 p = moments[j][k];
+            sq += p.x;
+            dot += p.y;
+          }
+          inv[j] = rsqrtf(sq / H + EPS);
+          scores[j] = dot * inv[j] * (1.f / 48.f);
+        }
+        __syncthreads();
+        if (!threadIdx.x) {
+          float peak = scores[0], den = 0;
+          for (int j = 1; j <= blocks.count; ++j) peak = fmaxf(peak, scores[j]);
+          for (int j = 0; j <= blocks.count; ++j) {
+            scores[j] = expf(scores[j] - peak);
+            den += scores[j];
+          }
+          for (int j = 0; j <= blocks.count; ++j) scores[j] /= den;
+        }
+        __syncthreads();
+        for (int c = threadIdx.x; c < H; c += verify_threads) {
           float val = 0;
           for (int j = 0; j <= blocks.count; ++j) {
             float x = j == blocks.count ? current[c] : blocks.get(j)[off + c];
-            val += expf(scores[j] - peak) / den * x * inv[j];
+            val += scores[j] * (x * inv[j]);
           }
           mixed[c] = val;
         }
       } else {
-        for (int c = threadIdx.x; c < H; c += threads)
-          mixed[c] = current[c];
+        for (int c = threadIdx.x; c < H; c += verify_threads) mixed[c] = current[c];
       }
       __syncthreads();
-      float s = normalized ? inverse_rms(mixed, H) : 1.f;
-      for (int c = threadIdx.x; c < H; c += threads) {
+      float s = normalized ? verify_inverse_rms(mixed, H) : 1.f;
+      for (int c = threadIdx.x; c < H; c += verify_threads) {
         int i = (q * a.m + r) * H + c;
         if (out) out[i] = mixed[c];
         if (normalized) {
@@ -151,190 +200,398 @@ __device__ void mix(VerifyScratch& scratch, const Verify& a, Blocks blocks, cons
       __syncthreads();
     }
   }
-  barrier();
+  if (publish) barrier();
 }
-
-__device__ void gates(VerifyScratch& scratch, const Verify& a, const Gates& w, const float* hidden, const float* msgs, int groups,
-                      bool shared_hidden, const float* norm, Bf* output) {
-  auto& [inputs, down, gated] = scratch.gate;
-  for (int j = blockIdx.x; j < groups * a.m; j += gridDim.x) {
-    const int g = j / a.m;
-    auto h = hidden + (shared_hidden ? j % a.m : j) * H;
-    auto m = msgs + j * H;
-    const float hi = inverse_rms(h, H), mi = inverse_rms(m, H);
-    for (int c = threadIdx.x; c < H; c += threads) {
-      inputs[c] = __float2bfloat16_rn(h[c] * hi);
-      inputs[H + c] = __float2bfloat16_rn(m[c] * mi);
-    }
-    __syncthreads();
-    for (int k = threadIdx.x / 32; k < GATE_RANK; k += threads / 32) {
-      const Bf* row = w.down + (g * GATE_RANK + k) * 2 * H;
-      float v = 0;
-      for (int c = threadIdx.x % 32; c < 2 * H; c += 32)
-        v = fmaf(float(inputs[c]), float(row[c]), v);
-      v = bf(warp_sum(v));
-      if (!(threadIdx.x % 32)) down[k] = v;
-    }
-    __syncthreads();
-    for (int c = threadIdx.x; c < H; c += threads) {
-      float f = 0, gain = 0;
-      for (int k = 0; k < GATE_RANK; ++k) {
-        const int i = (g * H + c) * GATE_RANK + k;
-        f = fmaf(float(w.forget[i]), down[k], f);
-        gain = fmaf(float(w.gain[i]), down[k], gain);
-      }
-      gated[c] = (1.f - tanhf(f)) * h[c] + tanhf(gain) * m[c];
-    }
-    __syncthreads();
-    float s = inverse_rms(gated, H);
-    for (int c = threadIdx.x; c < H; c += threads)
-      output[j * H + c] = __float2bfloat16_rn(gated[c] * s * norm[g * H + c]);
-    __syncthreads();
-  }
-  barrier();
-}
-
-__device__ float clip(float sq, float cap) { return fminf(1.f, cap / (sqrtf(sq) + 1.e-6f)); }
 
 enum class WeightType { Bf16, Fp8, Nvfp4, Mxfp8 };
 
-// Lane j supplies the activation row for member j and receives its final dot.
-// Each accumulator follows the scalar kernel's column order and XOR reduction.
-template <WeightType type>
-__device__ __forceinline__ float token_dots(WarpTile& tile, const uint8_t* weights, const uint8_t* scales,
-                                            float factor, int cols, const Bf* x, int input_row, int count) {
-  constexpr bool nv = type == WeightType::Nvfp4, mx = type == WeightType::Mxfp8;
-  constexpr int bytes = type == WeightType::Bf16 ? 2 : 1, divisor = nv ? 2 : 1;
-  const int lane = threadIdx.x % 32;
-  float acc[16]{};
-  for (int base = 0; base < cols; base += tile_cols) {
-    const int n = min(tile_cols, cols - base);
-    stream_weight_tile(tile.weights, weights + base * bytes / divisor, n * bytes / divisor);
-    float scale = 0;
-    if constexpr (nv || mx) {
-      constexpr int block = nv ? 16 : 32;
-      const uint8_t* first = scales + base / block;
-      // The packed scale tensor begins and ends on 16-byte boundaries.
-      // A TP row can begin inside a vector, or span two adjacent vectors.
-      const int prefix = reinterpret_cast<uintptr_t>(first) & 15;
-      const int size = (prefix + n / block + 15) & ~15;
-      stream_weight_tile(tile.scales, first - prefix, size);
-      if (lane < n / block) {
-        const auto* src = reinterpret_cast<const uint8_t*>(tile.scales) + prefix;
-        if constexpr (nv) scale = float(reinterpret_cast<const __nv_fp8_e4m3*>(src)[lane]);
-        else scale = int(src[lane]) - 127;
-      }
-    }
-    for (int first = 0; first < n; first += input_cols) {
-      const int length = min(input_cols, n - first);
-      constexpr int vectors = input_cols / 8;
-      for (int t = 0; t < count; t += 32 / vectors) {
-        const int member = t + lane / vectors, v = lane % vectors;
-        const int row = __shfl_sync(0xffffffff, input_row, member);
-        if (member < count && 8 * v < length)
-          tile.inputs[member][v] = reinterpret_cast<const uint4*>(x + row * cols + base + first)[v];
-      }
-      __syncwarp();
-      for (int i = lane; i < length; i += 32) {
-        const int c = first + i;
-        float w;
-        if constexpr (nv) {
-          const unsigned byte = reinterpret_cast<const uint8_t*>(tile.weights)[c / 2];
-          w = fp4_value((byte >> (4 * (c & 1))) & 15, __shfl_sync(0xffffffff, scale, c / 16), factor);
-        } else if constexpr (type == WeightType::Bf16) {
-          w = float(reinterpret_cast<const Bf*>(tile.weights)[c]);
-        } else {
-          w = float(reinterpret_cast<const __nv_fp8_e4m3*>(tile.weights)[c]);
-          if constexpr (mx) w = bf(ldexpf(w, int(__shfl_sync(0xffffffff, scale, c / 32))));
-        }
-#pragma unroll
-        for (int j = 0; j < 16; ++j)
-          if (j < count) acc[j] = fmaf(w, float(reinterpret_cast<const Bf*>(tile.inputs[j])[i]), acc[j]);
-      }
-      __syncwarp();
-    }
-  }
-  float result = 0;
-#pragma unroll
-  for (int j = 0; j < 16; ++j) {
-    if (j < count) {
-      float v = warp_sum(acc[j]);
-      if (lane == j) result = v;
-    }
-  }
-  return result;
+// Each lane supplies contiguous columns for two weight rows and one token per
+// N=8 fragment. The K permutation is identical for weights and activations.
+template <int Halves>
+struct MmaTile {
+  float d[Halves][4]{};
+};
+
+// Four uint4s per lane cover the two widest FP8 B fragments. Copy them
+// before fetching A, so the warp can decode its weights while B is in flight.
+__device__ __forceinline__ uint4* activation_tile_lane() {
+  return verify_scratch().mma[threadIdx.x / 32].inputs + threadIdx.x % 32;
 }
 
-__device__ inline float dense_dots(VerifyScratch& scratch, const Matrix& w, int r, const Bf* x, int m) {
-  WarpTile& tile = scratch.tiles[threadIdx.x / 32];
-  const int lane = threadIdx.x % 32;
-  size_t offset = size_t(r) * w.cols;
-  auto* bytes = static_cast<const uint8_t*>(w.weights);
-  if (w.scale)
-    return token_dots<WeightType::Fp8>(tile, bytes + offset, nullptr, 1, w.cols, x, lane, m) * w.scale[r];
-  return token_dots<WeightType::Bf16>(tile, bytes + 2 * offset, nullptr, 1, w.cols, x, lane, m);
+template <WeightType Type, bool ExpertOrder = true, int Halves>
+__device__ __forceinline__ void mma_columns(MmaTile<Halves>& total, const uint8_t* weights, const uint8_t* scales,
+                                            float factor, int pitch, int row, int end_row, const Bf* x0, const Bf* x1,
+                                            int begin, int end) {
+  constexpr bool nv = Type == WeightType::Nvfp4, mx = Type == WeightType::Mxfp8;
+  constexpr int chunk = nv || mx ? 32 : Type == WeightType::Fp8 ? 16 : 8;
+  constexpr int bytes = Type == WeightType::Bf16 ? 2 : 1;
+  const int lane = threadIdx.x % 32, r = row + lane / 4;
+  const size_t i = size_t(r) * pitch;
+  const int row_bytes = pitch * bytes / (nv ? 2 : 1);
+  const uint8_t* a = weights + i * bytes / (nv ? 2 : 1);
+  const uint8_t* b = a + 8 * row_bytes;
+  for (int k = begin; k < end; k += 4 * chunk) {
+    const int c = k + (lane % 4) * chunk;
+    const bool live = c < end;
+    if constexpr (!nv && !mx) {
+#pragma unroll
+      for (int h = 0; h < Halves; ++h) {
+        const auto* x = h ? x1 : x0;
+#pragma unroll
+        for (int j = 0; j < chunk / 8; ++j) {
+          auto* dst = activation_tile_lane() + (h * 2 + j) * 32;
+          if (live && x)
+            dense::cp_async16(dst, x + c + j * 8);
+          else
+            *dst = {};
+        }
+      }
+      asm volatile("cp.async.commit_group;" ::: "memory");
+    }
+    uint4 lo{}, hi{};
+    dense::WeightPair lo_mx{}, hi_mx{};
+    if constexpr (mx) {
+      // Expert rows and K shards are padded to whole 32-element blocks.
+      if (live) {
+        lo_mx = dense::ld_global_256_nc_na<l2::Evict::none, true>(a + c, 0);
+        hi_mx = dense::ld_global_256_nc_na<l2::Evict::none, true>(b + c, 0);
+      }
+    } else {
+      const int off = c * bytes / (nv ? 2 : 1);
+      // A partial K tile or a TP NVFP4 row with 16-byte-only alignment
+      // must use individual uint4s. Rows can also end inside an M tile.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1200
+      if (!(reinterpret_cast<uintptr_t>(weights) & 31) && (row_bytes % 32 == 0) && k + 4 * chunk <= end) {
+        auto pair =
+            dense::unpack_mma_rows(dense::load_mma_rows<l2::Evict::none>(a, b, off, r < end_row, r + 8 < end_row, 0));
+        lo = pair.lo;
+        hi = pair.hi;
+      } else
+#endif
+      {
+        if (live && r < end_row) lo = l2::ld_stream<l2::Evict::none>(a + off, 0);
+        if (live && r + 8 < end_row) hi = l2::ld_stream<l2::Evict::none>(b + off, 0);
+      }
+    }
+    // Expert formats reuse the per-warp scratch for compressed weights.
+    // Each lane stores its own codewords in separate 32-bank planes.
+    auto word_plane = [&](int slot) {
+      auto& storage = verify_scratch().mma[threadIdx.x / 32];
+      return reinterpret_cast<uint32_t*>(storage.inputs) + slot * 128 + (threadIdx.x % 32);
+    };
+    auto stage_weight = [&](int slot, uint4 v) {
+      auto p = word_plane(slot);
+      p[0] = v.x;
+      p[32] = v.y;
+      p[64] = v.z;
+      p[96] = v.w;
+    };
+    if constexpr (nv || mx) {
+      stage_weight(0, mx ? lo_mx.lo : lo);
+      stage_weight(1, mx ? hi_mx.lo : hi);
+      if constexpr (mx) {
+        stage_weight(2, lo_mx.hi);
+        stage_weight(3, hi_mx.hi);
+      }
+    }
+    auto scale_at = [&](size_t index, int row) -> unsigned {
+      if (!live || row >= end_row) return 0;
+      if constexpr (nv) return *reinterpret_cast<const uint16_t*>(scales + index / 16);
+      if constexpr (mx) return scales[index / 32];
+      return 0;
+    };
+    unsigned sa = scale_at(i + c, r), sb = scale_at(i + 8 * pitch + c, r + 8);
+    if constexpr (!nv && !mx) asm volatile("cp.async.wait_group 0;" ::: "memory");
+    MmaTile<Halves> part{};
+    // Rolling the decode on SM12 keeps both token fragments within 96 registers.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#pragma unroll 1
+#else
+#pragma unroll
+#endif
+    for (int j = 0; j < chunk; j += 8) {
+      auto decode = [&](uint4 raw, int side, unsigned scale) {
+        if constexpr (Type == WeightType::Bf16) return raw;
+        uint4 ret;
+        if constexpr (nv) {
+          auto word = static_cast<volatile uint32_t*>(word_plane(side))[32 * (j / 8)];
+          const unsigned scale_byte = (scale >> (j >= 16 ? 8 : 0)) & 255;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && \
+    (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FAMILY_SPECIFIC__))
+          uint32_t decoded[16];
+          nvfp4::decode(make_uint4(word, 0, 0, 0), scale_byte, factor, decoded);
+          ret = make_uint4(decoded[0], decoded[1], decoded[2], decoded[3]);
+#else
+          unsigned char b = scale_byte;
+          float sf = float(*reinterpret_cast<const __nv_fp8_e4m3*>(&b));
+#pragma unroll
+          for (int p = 0; p < 4; ++p)
+            reinterpret_cast<uint32_t*>(&ret)[p] = nvfp4::pack_bf16(fp4_value((word >> (8 * p)) & 15, sf, factor),
+                                                                    fp4_value((word >> (8 * p + 4)) & 15, sf, factor));
+#endif
+        } else {
+          float sf = mx ? __uint_as_float(scale ? scale << 23 : 0x00400000u) : 1.f;
+#pragma unroll
+          for (int p = 0; p < 4; ++p) {
+            int w = (j % 16) / 4 + p / 2;
+            uint32_t word;
+            if constexpr (mx)
+              word = static_cast<volatile uint32_t*>(word_plane(2 * (j / 16) + side))[32 * w];
+            else
+              word = w < 2 ? (w ? raw.y : raw.x) : (w == 2 ? raw.z : raw.w);
+            uint16_t bits = word >> (16 * (p % 2));
+#if defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && (__CUDA_ARCH_FAMILY_SPECIFIC__ >= 1000) && \
+    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2))
+            if constexpr (!mx) {
+              asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(reinterpret_cast<uint32_t*>(&ret)[p]) : "h"(bits));
+              continue;
+            }
+#endif
+            uint32_t h = nvfp4::f16x2_from_e4m3x2(bits);
+            float2 f = __half22float2(*reinterpret_cast<const __half2*>(&h));
+            reinterpret_cast<uint32_t*>(&ret)[p] = nvfp4::pack_bf16(f.x * sf, f.y * sf);
+          }
+        }
+        return ret;
+      };
+      auto wa = decode(lo, 0, sa), wb = decode(hi, 1, sb);
+
+#pragma unroll
+      for (int h = 0; h < Halves; ++h) {
+        auto x = h ? x1 : x0;
+        uint4 v;
+        if constexpr (nv || mx)
+          v = live && x ? dense::ld_act(x + c + j) : uint4{};
+        else
+          v = activation_tile_lane()[(h * 2 + j / 8) * 32];
+        auto& d = ExpertOrder && (nv || mx) ? part.d[h] : total.d[h];
+        nvfp4::mma_bf16(d, wa.x, wb.x, wa.y, wb.y, v.x, v.y);
+        nvfp4::mma_bf16(d, wa.z, wb.z, wa.w, wb.w, v.z, v.w);
+      }
+    }
+    // Discrete MoE adds FP32 partials, one per four 32-element chunks.
+    if constexpr (ExpertOrder && (nv || mx))
+#pragma unroll
+      for (int h = 0; h < Halves; ++h)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) total.d[h][j] += part.d[h][j];
+  }
+}
+
+template <int Halves, class Store>
+__device__ __forceinline__ void finish_tile(VerifyScratch& scratch, const MmaTile<Halves>& d, int first, int end, int m,
+                                            int splits, Store store) {
+  const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+  if (warp < splits) {
+#pragma unroll
+    for (int h = 0; h < Halves; ++h)
+#pragma unroll
+      for (int j = 0; j < 4; ++j) scratch.mma[warp].partial[h * 4 + j][lane] = d.d[h][j];
+  }
+  __syncthreads();
+  // One consumer warp per accumulator component. The producers and
+  // consumers both access 32 contiguous banks for each shared instruction.
+  const int row = first + lane / 4 + (warp % 4 / 2) * 8;
+  const int token = (warp / 4) * 8 + 2 * (lane % 4) + warp % 2;
+  if (warp < Halves * 4 && row < end && token < m) {
+    float val = 0;
+    for (int s = 0; s < splits; ++s) val += scratch.mma[s].partial[warp][lane];
+    store(row, token, val);
+  }
+  __syncthreads();
+}
+
+template <int Halves, class Store>
+__device__ __forceinline__ void dense_tile(VerifyScratch& scratch, const Matrix& w, int first, int end, const Bf* x,
+                                           int m, int splits, Store store) {
+  const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, g = lane / 4;
+  const Bf* x0 = g < m ? x + g * w.cols : nullptr;
+  const Bf* x1 = g + 8 < m ? x + (g + 8) * w.cols : nullptr;
+  MmaTile<Halves> d{};
+  if (warp < splits) {
+    const int chunk = w.scale ? 64 : 32;
+    const int steps = (w.cols + chunk - 1) / chunk;
+    const int start = (steps * warp / splits) * chunk;
+    const int stop = min(w.cols, steps * (warp + 1) / splits * chunk);
+    auto* data = static_cast<const uint8_t*>(w.weights);
+    if (w.scale)
+      mma_columns<WeightType::Fp8>(d, data, nullptr, 1, w.cols, first, end, x0, x1, start, stop);
+    else
+      mma_columns<WeightType::Bf16>(d, data, nullptr, 1, w.cols, first, end, x0, x1, start, stop);
+  }
+  finish_tile(scratch, d, first, end, m, splits,
+              [&](int r, int t, float v) { store(r, t, w.scale ? v * w.scale[r] : v); });
+}
+
+template <class Store>
+__device__ __forceinline__ void dense_project(VerifyScratch& scratch, const Matrix& w, int first, int end, const Bf* x,
+                                              int m, int splits, Store store) {
+  for (int r = first + 16 * blockIdx.x; r < end; r += 16 * gridDim.x) {
+    if (m > 8)
+      dense_tile<2>(scratch, w, r, end, x, m, splits, store);
+    else
+      dense_tile<1>(scratch, w, r, end, x, m, splits, store);
+  }
+}
+
+template <int Halves>
+__device__ __forceinline__ void apply_gates(const Verify& a, const Gates& w, const float* hidden, float* msgs,
+                                            const Bf* down, int groups, bool shared_hidden) {
+  const int lane = threadIdx.x % 32, g = lane / 4;
+  for (int tile = int(blockIdx.x * warps + threadIdx.x / 32); tile < groups * (H / 16);
+       tile += int(gridDim.x * warps)) {
+    const int group = tile / (H / 16), row = tile % (H / 16) * 16;
+    const Bf* x = down + group * a.m * GATE_RANK;
+    const Bf* x0 = g < a.m ? x + g * GATE_RANK : nullptr;
+    const Bf* x1 = g + 8 < a.m ? x + (g + 8) * GATE_RANK : nullptr;
+    MmaTile<Halves> forget{}, gain{};
+    auto project = [&](const Bf* weights, MmaTile<Halves>& d) {
+      auto bytes = reinterpret_cast<const uint8_t*>(weights + group * H * GATE_RANK);
+      mma_columns<WeightType::Bf16>(d, bytes, nullptr, 1, GATE_RANK, row, H, x0, x1, 0, GATE_RANK);
+    };
+    project(w.forget, forget);
+    project(w.gain, gain);
+#pragma unroll
+    for (int h = 0; h < Halves; ++h)
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const int t = h * 8 + 2 * (lane % 4) + j % 2, c = row + g + (j / 2) * 8;
+        if (t < a.m) {
+          const int i = (group * a.m + t) * H + c;
+          msgs[i] =
+              (1.f - tanhf(forget.d[h][j])) * hidden[shared_hidden ? t * H + c : i] + tanhf(gain.d[h][j]) * msgs[i];
+        }
+      }
+  }
+}
+
+__device__ __forceinline__ void gates(VerifyScratch& scratch, const Verify& a, const Gates& w, const float* hidden,
+                                      float* msgs, int groups, bool shared_hidden, const float* norm, Bf* output) {
+  // y and y2 each hold two BF16 slabs. For the third QKV group the
+  // three-slab output is free until every down projection finishes.
+  auto inputs = [&](int g) {
+    return g == 2 ? output : reinterpret_cast<Bf*>(g ? a.y2 : a.y);
+  };
+  for (int j = blockIdx.x; j < groups * a.m; j += gridDim.x) {
+    const int g = j / a.m, t = j % a.m;
+    const float* h = hidden + (shared_hidden ? t : j) * H;
+    const float* msg = msgs + j * H;
+    auto dst = inputs(g) + t * 2 * H;
+    const float hi = verify_inverse_rms(h, H), mi = verify_inverse_rms(msg, H);
+    for (int c = threadIdx.x; c < H; c += verify_threads) {
+      dst[c] = __float2bfloat16_rn(h[c] * hi);
+      dst[c + H] = __float2bfloat16_rn(msg[c] * mi);
+    }
+  }
+  barrier();
+  Bf* down = reinterpret_cast<Bf*>(a.proj[0]);
+  constexpr int tiles = GATE_RANK / 16;
+  for (int tile = blockIdx.x; tile < groups * tiles; tile += gridDim.x) {
+    const int g = tile / tiles, row = tile % tiles * 16;
+    Matrix weights{w.down + g * GATE_RANK * 2 * H, nullptr, GATE_RANK, 2 * H};
+    auto store = [&](int r, int t, float v) {
+      down[(g * a.m + t) * GATE_RANK + r] = __float2bfloat16_rn(v);
+    };
+    if (a.m > 8)
+      dense_tile<2>(scratch, weights, row, GATE_RANK, inputs(g), a.m, warps, store);
+    else
+      dense_tile<1>(scratch, weights, row, GATE_RANK, inputs(g), a.m, warps, store);
+  }
+  barrier();
+  if (a.m > 8)
+    apply_gates<2>(a, w, hidden, msgs, down, groups, shared_hidden);
+  else
+    apply_gates<1>(a, w, hidden, msgs, down, groups, shared_hidden);
+  barrier();
+  for (int j = blockIdx.x; j < groups * a.m; j += gridDim.x) {
+    const float* gated = msgs + j * H;
+    const float s = verify_inverse_rms(gated, H);
+    for (int c = threadIdx.x; c < H; c += verify_threads)
+      output[j * H + c] = __float2bfloat16_rn(gated[c] * s * norm[(j / a.m) * H + c]);
+  }
+  barrier();
+}
+
+__device__ __forceinline__ float attn_sum(float x) {
+#pragma unroll
+  for (int o = 1; o < 32; o *= 2) x += __shfl_xor_sync(0xffffffffu, x, o);
+  return x;
+}
+
+__device__ float clip(float sq, float cap) {
+  const float norm = sq > 0.f ? sq * rsqrtf(sq) : 0.f;
+  return fminf(1.f, __fdividef(cap, norm + 1.e-6f));
 }
 
 __device__ void attention(VerifyScratch& scratch, const Verify& a, const LayerData& l, Visit v, int pos) {
   const int m = a.m, kv = a.layout.kvdim, hq = a.layout.qdim / D;
   const int stride_r = a.layout.rows[v.full];
   float* proj = a.proj[v.full];
-  for (int r = tid() / 32; r < l.proj.rows; r += stride() / 32) {
-    int t = threadIdx.x % 32, seg = 0;
-    while (r >= a.layout.weight_offsets[seg + 1])
-      ++seg;
-    int input = (!v.full && !v.messages) || seg < SEG_K ? 0 : (seg == SEG_K || seg == SEG_K_DYN ? 1 : 2);
-    float y = dense_dots(scratch, l.proj, r, a.xin + input * m * H, m);
-    if (t < m) proj[t * stride_r + a.layout.offsets[seg] + r - a.layout.weight_offsets[seg]] = bf(y);
+  for (int seg = 0; seg < (v.full ? NUM_SEGS : SEG_K_DYN); ++seg) {
+    const int first = a.layout.weight_offsets[seg], end = a.layout.weight_offsets[seg + 1];
+    const int input = (!v.full && !v.messages) || seg < SEG_K ? 0 : (seg == SEG_K || seg == SEG_K_DYN ? 1 : 2);
+    dense_project(scratch, l.proj, first, end, a.xin + input * m * H, m, 6,
+                  [&](int r, int t, float y) { proj[t * stride_r + a.layout.offsets[seg] + r - first] = bf(y); });
   }
   barrier();
   // Retain every old ring entry until all M queries have consumed it.
   // Temporary new keys and values fit in the completed attention mix buffer.
   float* fresh = a.attmix;
   const bool fp8 = a.fp8[v.full];
-  for (int j = blockIdx.x; j < 2 * kv / D; j += gridDim.x) {
-    const int side = j / (kv / D), g = j % (kv / D), c = g * D + threadIdx.x;
+  for (int j = int(blockIdx.x * warps + threadIdx.x / 32); j < 2 * kv / D; j += int(gridDim.x * warps)) {
+    const int side = j / (kv / D), g = j % (kv / D);
+    const int c = g * D + 4 * (threadIdx.x % 32);
     float* state = a.state[side] + v.conv * 3 * kv;
     const float* w = side ? l.vc : l.kc;
-    float o = state[c], p = state[kv + c], last = state[2 * kv + c];
+    float4 older = reinterpret_cast<const float4*>(state + c)[0];
+    float4 prior = reinterpret_cast<const float4*>(state + kv + c)[0];
+    float4 recent = reinterpret_cast<const float4*>(state + 2 * kv + c)[0];
     for (int t = 0; t < m; ++t) {
       const float* x = proj + t * stride_r;
-      const float cur = x[a.layout.offsets[side ? SEG_V : SEG_K] + c];
-      if (a.history) a.hist[side][(v.conv * m + t) * kv + c] = cur;
-      float val = 0;
-      if (v.full) {
-        const float* dyn = x + a.layout.offsets[side ? SEG_V_DYN : SEG_K_DYN] + g * 4;
-        val = __fmul_rn(w[c] + dyn[0], cur);
-        val = __fadd_rn(val, __fmul_rn(w[kv + c] + dyn[1], last));
-        val = __fadd_rn(val, __fmul_rn(w[2 * kv + c] + dyn[2], p));
-        val = __fadd_rn(val, __fmul_rn(w[3 * kv + c] + dyn[3], o));
-        val = bf((val + cur) * (1.f / 3));
-      } else {
-        val = __fmul_rn(w[c * 4], o);
-        val = __fadd_rn(val, __fmul_rn(w[c * 4 + 1], p));
-        val = __fadd_rn(val, __fmul_rn(w[c * 4 + 2], last));
-        val = __fadd_rn(val, __fmul_rn(w[c * 4 + 3], cur));
-        val = bf((val + cur) * .4472135954999579f);
+      float y[4];
+#pragma unroll
+      for (int z = 0; z < 4; ++z) {
+        const float o = reinterpret_cast<float*>(&older)[z], p = reinterpret_cast<float*>(&prior)[z];
+        const float last = reinterpret_cast<float*>(&recent)[z];
+        const float cur = x[a.layout.offsets[side ? SEG_V : SEG_K] + c + z];
+        if (a.history) a.hist[side][(v.conv * m + t) * kv + c + z] = cur;
+        float val = 0;
+        if (v.full) {
+          const float* dyn = x + a.layout.offsets[side ? SEG_V_DYN : SEG_K_DYN] + g * 4;
+          val = __fmul_rn(w[c + z] + dyn[0], cur);
+          val = __fadd_rn(val, __fmul_rn(w[kv + c + z] + dyn[1], last));
+          val = __fadd_rn(val, __fmul_rn(w[2 * kv + c + z] + dyn[2], p));
+          val = __fadd_rn(val, __fmul_rn(w[3 * kv + c + z] + dyn[3], o));
+          val = bf((val + cur) * (1.f / 3));
+        } else {
+          val = __fmul_rn(w[(c + z) * 4], o);
+          val = __fadd_rn(val, __fmul_rn(w[(c + z) * 4 + 1], p));
+          val = __fadd_rn(val, __fmul_rn(w[(c + z) * 4 + 2], last));
+          val = __fadd_rn(val, __fmul_rn(w[(c + z) * 4 + 3], cur));
+          val = bf((val + cur) * .4472135954999579f);
+        }
+        y[z] = val;
+        reinterpret_cast<float*>(&older)[z] = p;
+        reinterpret_cast<float*>(&prior)[z] = last;
+        reinterpret_cast<float*>(&recent)[z] = cur;
       }
-      float sq = sum(val * val);
-      val = bf(val * (side ? rsqrtf(sq / D + EPS) : clip(sq, QK_CLIP)));
-      fresh[(side * m + t) * kv + c] = fp8 ? float(__nv_fp8_e4m3(val)) : val;
-      o = p;
-      p = last;
-      last = cur;
+      const float sq = attn_sum(y[0] * y[0] + y[1] * y[1] + y[2] * y[2] + y[3] * y[3]);
+      const float scale = side ? rsqrtf(sq / D + EPS) : clip(sq, QK_CLIP);
+#pragma unroll
+      for (int z = 0; z < 4; ++z) {
+        float val = bf(y[z] * scale);
+        fresh[(side * m + t) * kv + c + z] = fp8 ? float(__nv_fp8_e4m3(val)) : val;
+      }
     }
-    state[c] = o;
-    state[kv + c] = p;
-    state[2 * kv + c] = last;
+    *reinterpret_cast<float4*>(state + c) = older;
+    *reinterpret_cast<float4*>(state + kv + c) = prior;
+    *reinterpret_cast<float4*>(state + 2 * kv + c) = recent;
   }
   barrier();
   const int rows = v.full ? a.cap : WINDOW;
   size_t base = size_t(v.kv) * rows * kv;
-  auto load = [&](const void* cache, size_t i) {
-    return fp8 ? float(static_cast<const __nv_fp8_e4m3*>(cache)[i]) : float(static_cast<const Bf*>(cache)[i]);
-  };
-  // Four warps scan disjoint keys of the same query. Only the merge
-  // synchronizes the CTA, including for a long full-attention prefix.
+  // One CTA per query and head. Eight warps cover disjoint KV positions.
+  // Each pair of lanes reads one aligned vector of eight BF16 channels.
   auto& [numerators, peaks, sums] = scratch.attn;
   const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
   for (int j = blockIdx.x; j < m * hq; j += gridDim.x) {
@@ -344,41 +601,63 @@ __device__ void attention(VerifyScratch& scratch, const Verify& a, const LayerDa
     float q[4], sq = 0;
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
-      int c = h * D + 32 * k + lane;
+      int c = h * D + 4 * lane + k;
       q[k] = x[c] * l.qs[c];
       sq = fmaf(q[k], q[k], sq);
     }
-    const float qscale = clip(warp_sum(sq), QK_CLIP);
+    const float qscale = clip(attn_sum(sq), QK_CLIP);
 #pragma unroll
-    for (int k = 0; k < 4; ++k)
-      q[k] = bf(bf(q[k] * qscale) * tau);
+    for (int k = 0; k < 4; ++k) q[k] = bf(bf(q[k] * qscale) * tau);
     float rel = lane < D_REL ? x[a.layout.offsets[SEG_REL] + h * D_REL + lane] * l.rs[h * D_REL + lane] : 0.f;
-    rel = bf(bf(rel * clip(warp_sum(rel * rel), REL_CLIP)) * tau);
-    const float sink = x[a.layout.offsets[SEG_SINK] + h];
+    rel = bf(bf(rel * clip(attn_sum(rel * rel), REL_CLIP)) * tau);
+    constexpr float log2e = 1.4426950408889634f, qscale_log2 = .08838834764831845f * log2e;
+    const float sink = x[a.layout.offsets[SEG_SINK] + h] * log2e;
     // Exactly one partition contributes the learned sink mass.
     float peak = sink, den = warp == 0 ? 1.f : 0.f;
     float num[4] = {};
     const int first = v.full ? 0 : max(0, pos + t - WINDOW + 1);
-    for (int p = first + warp; p <= pos + t; p += threads / 32) {
+    for (int p = first + warp; p <= pos + t; p += warps) {
       int row = v.full ? p : p % WINDOW;
       if (!v.full && p < pos && a.ringpos[v.kv * WINDOW + row] != p) continue;
-      const size_t addr = base + size_t(row) * kv + g * D + lane;
-      const int new_index = max(0, p - pos) * kv + g * D + lane;
-      float score = 0, values[4];
+      const size_t addr = base + size_t(row) * kv + g * D + 4 * lane;
+      const int fresh_index = max(0, p - pos) * kv + g * D + 4 * lane;
+      auto load = [&](const void* cache, int side, float(&out)[4]) {
+        if (p >= pos) {
+          float4 v = *reinterpret_cast<const float4*>(fresh + side * m * kv + fresh_index);
+          out[0] = v.x;
+          out[1] = v.y;
+          out[2] = v.z;
+          out[3] = v.w;
+        } else if (fp8) {
+          uint4 v{};
+          if (!(lane % 4)) v = *reinterpret_cast<const uint4*>(static_cast<const uint8_t*>(cache) + addr);
+          const int first = lane & ~3;
+          uint32_t v0 = __shfl_sync(0xffffffffu, v.x, first), v1 = __shfl_sync(0xffffffffu, v.y, first);
+          uint32_t v2 = __shfl_sync(0xffffffffu, v.z, first), v3 = __shfl_sync(0xffffffffu, v.w, first);
+          dense::unpack_e4m3x4(lane & 2 ? (lane & 1 ? v3 : v2) : (lane & 1 ? v1 : v0), out);
+        } else {
+          uint4 v{};
+          if (!(lane & 1)) v = *reinterpret_cast<const uint4*>(static_cast<const Bf*>(cache) + addr);
+          uint32_t hi0 = __shfl_xor_sync(0xffffffffu, v.z, 1), hi1 = __shfl_xor_sync(0xffffffffu, v.w, 1);
+          uint32_t a = lane & 1 ? hi0 : v.x, b = lane & 1 ? hi1 : v.y;
+          out[0] = dense::bf_lo(a);
+          out[1] = dense::bf_hi(a);
+          out[2] = dense::bf_lo(b);
+          out[3] = dense::bf_hi(b);
+        }
+      };
+      float score = 0, keys[4], values[4];
+      load(a.keys[v.full], 0, keys);
+      load(a.values[v.full], 1, values);
 #pragma unroll
-      for (int k = 0; k < 4; ++k) {
-        float key = p < pos ? load(a.keys[v.full], addr + 32 * k) : fresh[new_index + 32 * k];
-        values[k] = p < pos ? load(a.values[v.full], addr + 32 * k) : fresh[m * kv + new_index + 32 * k];
-        score = fmaf(q[k], key, score);
-      }
+      for (int k = 0; k < 4; ++k) score = fmaf(q[k], keys[k], score);
       const int dist = pos + t - p;
       float bias = lane < D_REL && dist < REL_EXTENT ? rel * l.rp[lane * REL_EXTENT + dist] : 0.f;
-      score = warp_sum(score) * .08838834764831844f + bf(warp_sum(bias));
-      float next = fmaxf(peak, score), carry = expf(peak - next), weight = expf(score - next);
+      score = fmaf(bf(attn_sum(bias)), log2e, attn_sum(score) * qscale_log2);
+      float next = fmaxf(peak, score), carry = exp2f(peak - next), weight = exp2f(score - next);
       den = den * carry + weight;
 #pragma unroll
-      for (int k = 0; k < 4; ++k)
-        num[k] = num[k] * carry + weight * values[k];
+      for (int k = 0; k < 4; ++k) num[k] = num[k] * carry + weight * values[k];
       peak = next;
     }
     if (!lane) {
@@ -386,21 +665,21 @@ __device__ void attention(VerifyScratch& scratch, const Verify& a, const LayerDa
       sums[warp] = den;
     }
 #pragma unroll
-    for (int k = 0; k < 4; ++k)
-      numerators[warp][32 * k + lane] = num[k];
+    for (int k = 0; k < 4; ++k) numerators[warp][4 * lane + k] = num[k];
     __syncthreads();
-    float maximum = sink;
-    for (int w = 0; w < threads / 32; ++w)
-      maximum = fmaxf(maximum, peaks[w]);
-    float total = 0, value = 0;
-    for (int w = 0; w < threads / 32; ++w) {
-      float rescale = expf(peaks[w] - maximum);
-      total += sums[w] * rescale;
-      value += numerators[w][threadIdx.x] * rescale;
+    if (threadIdx.x < D) {
+      float maximum = sink;
+      for (int w = 0; w < warps; ++w) maximum = fmaxf(maximum, peaks[w]);
+      float total = 0, value = 0;
+      for (int w = 0; w < warps; ++w) {
+        float rescale = exp2f(peaks[w] - maximum);
+        total += sums[w] * rescale;
+        value += numerators[w][threadIdx.x] * rescale;
+      }
+      const int channel = h * D + threadIdx.x;
+      a.out[t * a.layout.qdim + channel] =
+          __float2bfloat16_rn(bf(value / total) * sigmoid(x[a.layout.offsets[SEG_GATE] + channel]));
     }
-    const int channel = h * D + threadIdx.x;
-    a.out[t * a.layout.qdim + channel] =
-        __float2bfloat16_rn(bf(value / total) * sigmoid(x[a.layout.offsets[SEG_GATE] + channel]));
     __syncthreads();
   }
   barrier();
@@ -417,20 +696,79 @@ __device__ void attention(VerifyScratch& scratch, const Verify& a, const LayerDa
     }
     if (!v.full && i % kv == 0) a.ringpos[v.kv * WINDOW + s] = p;
   }
-  barrier();
+  // Wo only reads the completed attention output. Its allreduce fences the cache stores.
 }
 
-template <bool Mlp>
-__device__ void epilogue(const Verify& a, int v, const float* conv, float* out) {
-  allreduce(a.comm, out, a.m * H, (a.m << 8) | (2 * v + Mlp));
-  float* state = a.state[2 + Mlp] + v * 3 * H;
+// The producing warp writes directly to the FP32 multicast input. The
+// epilogue consumes the result through its unicast alias after the done phase.
+__device__ __forceinline__ void verify_phase(const DomainView& d, unsigned signature, bool ready) {
+  __threadfence_system();
+  barrier();
+  if (!tid()) {
+    auto* local = d.control[d.rank];
+    const auto phase = acquire(&local->phase) + 1;
+    if (ready) release(&local->signature, signature);
+    release(&local->phase, phase);
+    const auto start = timer();
+    bool failed = false;
+    for (int r = 0; r < d.ranks && !failed; ++r) {
+      auto* peer = d.control[r];
+      while (acquire(&peer->phase) < phase) {
+        if (acquire(&peer->failed_epoch) || timer() - start >= d.timeout_ns) {
+          failed = true;
+          break;
+        }
+        __nanosleep(128);
+      }
+      failed |= acquire(&peer->failed_epoch) != 0 || (ready && acquire(&peer->signature) != signature);
+    }
+    if (failed) {
+      release(&local->failed_epoch, (acquire(&local->phase) + 1) / 2);
+      asm volatile("trap;");
+    }
+    if (!ready) release(&local->completed, phase / 2);
+  }
+  barrier();
+  asm volatile("fence.acq_rel.sys;" ::: "memory");
+}
+
+__device__ __forceinline__ void reduce_projection(const DomainView& d, int count, unsigned signature) {
+  if (d.ranks == 1) {
+    barrier();
+    return;
+  }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1200
+  asm volatile("fence.proxy.alias;" ::: "memory");
+  verify_phase(d, signature, true);
+  asm volatile("fence.proxy.alias;" ::: "memory");
+  for (int i = 4 * (d.rank + tid() * d.ranks); i < count; i += 4 * stride() * d.ranks) {
+    float x, y, z, w;
+    asm volatile("multimem.ld_reduce.relaxed.sys.global.add.v4.f32 {%0,%1,%2,%3}, [%4];"
+                 : "=f"(x), "=f"(y), "=f"(z), "=f"(w)
+                 : "l"(d.mc + i)
+                 : "memory");
+    asm volatile("multimem.st.relaxed.sys.global.v4.f32 [%0], {%1,%2,%3,%4};" ::"l"(d.mc + slot + i), "f"(x), "f"(y),
+                 "f"(z), "f"(w)
+                 : "memory");
+  }
+  asm volatile("fence.proxy.alias;" ::: "memory");
+  verify_phase(d, 0, false);
+  asm volatile("fence.proxy.alias;" ::: "memory");
+#else
+  asm volatile("trap;");
+#endif
+}
+
+__device__ void epilogue(const Verify& a, int v, const float* conv, float* out, bool mlp) {
+  reduce_projection(a.comm, a.m * H, (a.m << 8) | (2 * v + mlp));
+  float* state = a.state[2 + mlp] + v * 3 * H;
   for (int c = tid(); c < H; c += stride()) {
     const auto weights = reinterpret_cast<const float4*>(conv)[c];
     float x[4] = {state[c], state[H + c], state[2 * H + c], 0};
     for (int t = 0; t < a.m; ++t) {
-      x[3] = bf(out[t * H + c]);
-      if (a.history) a.hist[2 + Mlp][(v * a.m + t) * H + c] = x[3];
-      out[t * H + c] = residual_conv<Mlp>(weights, x);
+      x[3] = bf(a.comm.ranks == 1 ? out[t * H + c] : __ldcg(a.comm.local + slot + t * H + c));
+      if (a.history) a.hist[2 + mlp][(v * a.m + t) * H + c] = x[3];
+      out[t * H + c] = mlp ? residual_conv<true>(weights, x) : residual_conv<false>(weights, x);
       x[0] = x[1];
       x[1] = x[2];
       x[2] = x[3];
@@ -453,41 +791,50 @@ static_assert(sizeof(ActiveExperts) <= H * sizeof(float));
 static_assert(16 * TOP_K <= 256);
 
 __device__ void route(VerifyScratch& scratch, const Verify& a, const LayerData& l, ActiveExperts& plan) {
-  const int lane = threadIdx.x % 32;
-  // y is free after the attention residual mix. It holds M x EXPERTS scores.
-  WarpTile& tile = scratch.tiles[threadIdx.x / 32];
-  for (int e = tid() / 32; e < EXPERTS; e += stride() / 32) {
-    auto* row = reinterpret_cast<const uint8_t*>(l.router + e * H);
-    float d = token_dots<WeightType::Bf16>(tile, row, nullptr, 1, H, a.xm, lane, a.m);
-    if (lane < a.m) a.y[lane * EXPERTS + e] = sigmoid(d);
-  }
-  barrier();
-  auto& [score, ranked] = scratch.router;
-  for (int t = blockIdx.x; t < a.m; t += gridDim.x) {
-    for (int e = threadIdx.x; e < EXPERTS; e += threads) {
-      score[e] = a.y[t * EXPERTS + e];
-      ranked[e] = score[e] + l.bias[e];
-    }
-    __syncthreads();
-    if (!threadIdx.x) {
-      float den = 0;
-      for (int k = 0; k < TOP_K; ++k) {
-        int best = 0;
-        for (int e = 1; e < EXPERTS; ++e)
-          if (ranked[e] > ranked[best]) best = e;
-        ranked[best] = -CUDART_INF_F;
-        den += score[best];
-        a.ids[t * TOP_K + k] = best;
-      }
-      for (int k = 0; k < TOP_K; ++k)
-        a.wts[t * TOP_K + k] = score[a.ids[t * TOP_K + k]] / (den + 1.e-20f) * ROUTE_SCALE;
-    }
-    __syncthreads();
-  }
+  Matrix router{l.router, nullptr, EXPERTS, H};
+  dense_project(scratch, router, 0, EXPERTS, a.xm, a.m, warps,
+                [&](int e, int t, float d) { a.y[t * EXPERTS + e] = sigmoid(d); });
   barrier();
   if (blockIdx.x == 0) {
+    // All route selections and the membership plan fit in one CTA. Warp t
+    // selects its token's eight experts, breaking ties by increasing ID.
+    const int lane = threadIdx.x % 32;
+    for (int t = threadIdx.x / 32; t < a.m; t += warps) {
+      unsigned ranked[EXPERTS / 32];
+#pragma unroll
+      for (int j = 0; j < EXPERTS / 32; ++j) {
+        const int e = j * 32 + lane;
+        const unsigned bits = __float_as_uint((a.y[t * EXPERTS + e] + l.bias[e]) + 0.f);
+        ranked[j] = bits & 0x80000000u ? ~bits : bits ^ 0x80000000u;
+      }
+      float selected = 0;
+      for (int k = 0; k < TOP_K; ++k) {
+        unsigned best = 0;
+#pragma unroll
+        for (int j = 0; j < EXPERTS / 32; ++j) best = max(best, ranked[j]);
+        best = __reduce_max_sync(0xffffffffu, best);
+        int e = EXPERTS;
+#pragma unroll
+        for (int j = 0; j < EXPERTS / 32; ++j)
+          if (ranked[j] == best) e = min(e, j * 32 + lane);
+        e = __reduce_min_sync(0xffffffffu, e);
+#pragma unroll
+        for (int j = 0; j < EXPERTS / 32; ++j)
+          if (j * 32 + lane == e) ranked[j] = 0;
+        if (lane == k) {
+          a.ids[t * TOP_K + k] = e;
+          selected = a.y[t * EXPERTS + e];
+        }
+      }
+      if (lane < TOP_K) {
+        float total = selected;
+#pragma unroll
+        for (int d = 4; d; d /= 2) total += __shfl_xor_sync(0xffu, total, d);
+        a.wts[t * TOP_K + lane] = selected / (total + 1.e-20f) * ROUTE_SCALE;
+      }
+    }
     auto& index = scratch.expert_index;
-    for (int e = threadIdx.x; e < EXPERTS; e += threads) index[e] = -1;
+    for (int e = threadIdx.x; e < EXPERTS; e += verify_threads) index[e] = -1;
     __syncthreads();
     if (!threadIdx.x) {
       int count = 0;
@@ -514,57 +861,96 @@ __device__ void route(VerifyScratch& scratch, const Verify& a, const LayerData& 
   barrier();
 }
 
-__device__ inline float expert_dots(WarpTile& tile, const ExpertWeights& w, bool nv, int e, int rows, int cols,
-                                    int row, const Bf* x, int input, int count) {
-  const size_t base = (size_t(e) * rows + row) * cols;
-  if (nv)
-    return token_dots<WeightType::Nvfp4>(tile, w.codes + base / 2, w.scales + base / 16,
-                                         w.factor[e], cols, x, input, count);
-  return token_dots<WeightType::Mxfp8>(tile, w.codes + base, w.scales + base / 32, 1, cols, x, input, count);
-}
-
 // After the MLP gates, these eight [M,H] slabs are free until the next visit.
 __device__ inline float* expert_slab(const Verify& a, int k) {
   static_assert(TOP_K == 8);
   return k < 4 ? a.msgs + k * a.m * H : k < 7 ? a.attmix + (k - 4) * a.m * H : a.mlpmix;
 }
 
+template <bool Up, int Halves>
+__device__ __forceinline__ void expert_tile(const Verify& a, const LayerData& l, const ActiveExperts& plan, int u,
+                                            int row, int count) {
+  const int e = plan.expert[u], cols = Up ? H : l.width, rows = Up ? 2 * l.width : H;
+  const int lane = threadIdx.x % 32, g = lane / 4;
+  auto input = [&](int t) -> const Bf* {
+    if (t >= count) return nullptr;
+    const int slot = plan.entries[u][t].first_slot;
+    return Up ? a.xm + (slot / TOP_K) * H : a.act + slot * cols;
+  };
+  auto x0 = input(g), x1 = Halves > 1 ? input(8 + g) : nullptr;
+  const auto& w = Up ? l.up : l.down;
+  const size_t base = size_t(e) * rows * cols;
+  MmaTile<Halves> d{};
+  if (l.nv)
+    mma_columns<WeightType::Nvfp4>(d, w.codes + base / 2, w.scales + base / 16, w.factor[e], cols, row, rows, x0, x1, 0,
+                                   cols);
+  else
+    mma_columns<WeightType::Mxfp8>(d, w.codes + base, w.scales + base / 32, 1.f, cols, row, rows, x0, x1, 0, cols);
+#pragma unroll
+  for (int h = 0; h < Halves; ++h)
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int t = h * 8 + 2 * (lane % 4) + j % 2, r = row + g + 8 * (j / 2);
+      float y = d.d[h][j];
+      if constexpr (Up) {
+        float gate = bf(y);
+        float value = __shfl_xor_sync(0xffffffffu, gate, 4);
+        y = bf(4.f * tanhf(gate / 4.f) * sigmoid(gate) * (25.f * tanhf(value / 25.f)));
+      } else if (a.comm.ranks == 1)
+        y = bf(y);
+      if (t < count && (!Up || !(g & 1))) {
+        const auto member = plan.entries[u][t];
+        const int tok = member.first_slot / TOP_K;
+        for (int mask = member.mask; mask; mask &= mask - 1) {
+          const int k = __ffs(mask) - 1;
+          if constexpr (Up)
+            a.act[(tok * TOP_K + k) * l.width + r / 2] = __float2bfloat16_rn(y);
+          else
+            expert_slab(a, k)[tok * H + r] = y;
+        }
+      }
+    }
+}
+
+template <bool Up>
+__device__ __forceinline__ void expert_project(const Verify& a, const LayerData& l, const ActiveExperts& plan) {
+  const int tiles = (Up ? 2 * l.width : H) / 16;
+  for (int i = int(blockIdx.x * warps + threadIdx.x / 32); i < plan.count * tiles; i += int(gridDim.x * warps)) {
+    const int u = i / tiles, row = 16 * (i % tiles), count = plan.members[u];
+    if (count > 8)
+      expert_tile<Up, 2>(a, l, plan, u, row, count);
+    else
+      expert_tile<Up, 1>(a, l, plan, u, row, count);
+  }
+  barrier();
+}
+
 __device__ void experts(VerifyScratch& scratch, const Verify& a, const LayerData& l) {
-  // The attention write and router scores in y retire before the plan is built.
   auto& plan = *reinterpret_cast<ActiveExperts*>(a.y);
   route(scratch, a, l, plan);
-  const int lane = threadIdx.x % 32, width = l.width;
-  WarpTile& tile = scratch.tiles[threadIdx.x / 32];
-  for (int i = tid() / 32; i < plan.count * width; i += stride() / 32) {
-    const int u = i / width, row = i % width, count = plan.members[u], e = plan.expert[u];
-    const Membership member = lane < count ? plan.entries[u][lane] : Membership{};
-    const int slot = member.first_slot;
-    float g = bf(expert_dots(tile, l.up, l.nv, e, 2 * width, H, 2 * row, a.xm, slot / TOP_K, count));
-    float v = bf(expert_dots(tile, l.up, l.nv, e, 2 * width, H, 2 * row + 1, a.xm, slot / TOP_K, count));
-    if (lane < count) {
-      Bf y = __float2bfloat16_rn(4.f * tanhf(g / 4.f) * sigmoid(g) * (25.f * tanhf(v / 25.f)));
-      for (int mask = member.mask; mask; mask &= mask - 1)
-        a.act[((slot / TOP_K) * TOP_K + __ffs(mask) - 1) * width + row] = y;
-    }
-  }
-  barrier();
-  for (int i = tid() / 32; i < plan.count * H; i += stride() / 32) {
-    const int u = i / H, row = i % H, count = plan.members[u];
-    const Membership member = lane < count ? plan.entries[u][lane] : Membership{};
-    const int slot = member.first_slot;
-    float y = expert_dots(tile, l.down, l.nv, plan.expert[u], H, width, row, a.act, slot, count);
-    if (lane < count) {
-      y = a.comm.ranks == 1 ? bf(y) : y;
-      for (int mask = member.mask; mask; mask &= mask - 1)
-        expert_slab(a, __ffs(mask) - 1)[(slot / TOP_K) * H + row] = y;
-    }
-  }
-  barrier();
+  expert_project<true>(a, l, plan);
+  expert_project<false>(a, l, plan);
   for (int i = tid(); i < a.m * H; i += stride()) {
     float total = 0;
     for (int k = 0; k < TOP_K; ++k)
       total = __fadd_rn(total, __fmul_rn(a.wts[(i / H) * TOP_K + k], expert_slab(a, k)[i]));
-    a.y2[i] = total;
+    (a.comm.ranks == 1 ? a.y2 : a.comm.local)[i] = total;
+  }
+}
+
+template <int Halves>
+__device__ __forceinline__ void verify_logits(VerifyScratch& scratch, const Verify& a, float* out) {
+  const auto& w = a.head;
+  const int warp = threadIdx.x / 32, g = (threadIdx.x % 32) / 4;
+  for (int row = 16 * blockIdx.x; row < w.rows; row += 16 * gridDim.x) {
+    MmaTile<Halves> d{};
+    // Each of the six warps computes one discrete 384-column partial.
+    if (warp < 6)
+      mma_columns<WeightType::Nvfp4, false>(d, w.codes, w.scales, w.outer_scale, H, row, w.rows,
+                                            g < a.m ? a.xf + g * H : nullptr,
+                                            g + 8 < a.m ? a.xf + (g + 8) * H : nullptr, 384 * warp, 384 * (warp + 1));
+    finish_tile(scratch, d, row, w.rows, a.m, 6,
+                [&](int r, int t, float v) { out[t * w.rows + r] = 30.f * tanhf(bf(v) / 30.f); });
   }
 }
 
@@ -572,10 +958,13 @@ __device__ void head_output(VerifyScratch& scratch, const Verify& a) {
   const auto& d = a.comm;
   const auto& w = a.head;
   float* logits = d.ranks == 1 ? a.logits : d.shards[d.rank];
-  project_logits(w, a.xf, a.m, logits, true, false);
+  if (a.m > 8)
+    verify_logits<2>(scratch, a, logits);
+  else
+    verify_logits<1>(scratch, a, logits);
   if (d.ranks == 1) return;
   // Neighboring ranks may have vocabulary shards of unequal width.
-  rendezvous(d, (a.m << 8) | 96 | (int(a.full_logits) << 16), true);
+  verify_phase(d, (a.m << 8) | 96 | (int(a.full_logits) << 16), true);
   if (a.full_logits && !d.rank) {
     for (int r = 0; r < d.ranks; ++r) {
       int first = UNPADDED_VOCAB * r / d.ranks, n = UNPADDED_VOCAB * (r + 1) / d.ranks - first;
@@ -587,13 +976,13 @@ __device__ void head_output(VerifyScratch& scratch, const Verify& a) {
     auto& tmp = scratch.candidates;
     for (int t = blockIdx.x; t < a.m; t += gridDim.x) {
       head::Candidate best{-CUDART_INF_F, INT_MAX};
-      for (int i = threadIdx.x; i < w.rows; i += threads) {
+      for (int i = threadIdx.x; i < w.rows; i += verify_threads) {
         float v = __ldcg(logits + t * w.rows + i);
         if (v > best.val) best = {v, i + a.head.v_begin};
       }
       tmp[threadIdx.x] = best;
       __syncthreads();
-      for (int s = threads / 2; s; s >>= 1) {
+      for (int s = verify_threads / 2; s; s >>= 1) {
         if (threadIdx.x < s) {
           auto& x = tmp[threadIdx.x];
           auto y = tmp[threadIdx.x + s];
@@ -605,7 +994,7 @@ __device__ void head_output(VerifyScratch& scratch, const Verify& a) {
       __syncthreads();
     }
   }
-  rendezvous(d, 0, false);
+  verify_phase(d, 0, false);
   if (!a.full_logits) {
     for (int t = tid(); t < a.m; t += stride()) {
       head::Candidate best{-CUDART_INF_F, INT_MAX};
@@ -619,15 +1008,38 @@ __device__ void head_output(VerifyScratch& scratch, const Verify& a) {
   }
 }
 
-__global__ void verify_kernel(const __grid_constant__ Verify a) {
-  __shared__ VerifyScratch scratch;
+__global__ void __maxnreg__(96) verify_kernel(const __grid_constant__ Verify a) {
+  // The host always launches a one-dimensional cooperative grid. Expose
+  // its shape to the inlined cooperative-groups barrier and stride loops.
+  __builtin_assume(blockDim.x == verify_threads && blockDim.y == 1 && blockDim.z == 1);
+  __builtin_assume(threadIdx.y == 0 && threadIdx.z == 0 && blockIdx.y == 0 && blockIdx.z == 0);
+  __builtin_assume(gridDim.y == 1 && gridDim.z == 1);
+  auto& scratch = verify_scratch();
   const auto position = *a.pos;
   if (position < 0 || position > a.cap - a.m) asm volatile("trap;");
   for (int t = blockIdx.x; t < a.m; t += gridDim.x) {
     auto x = a.embed + size_t(a.tokens[t]) * H;
-    float inv = inverse_rms(x, H);
-    for (int c = threadIdx.x; c < H; c += threads)
-      a.b0[t * H + c] = bf(float(x[c]) * inv * a.enorm[c]);
+    // Match the discrete embed reduction, including M=1's 512 virtual lanes.
+    const int width = a.m == 1 ? 512 : a.m < 4 ? 256 : a.m < 8 ? 128 : 64;
+    for (int i = threadIdx.x; i < width; i += verify_threads) {
+      float acc[4]{};
+      for (int q = i; q < H / 4; q += width) {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+          float v = float(x[q * 4 + k]);
+          acc[k] = __fadd_rn(acc[k], __fmul_rn(v, v));
+        }
+      }
+      scratch.embed_sums[i] = ((acc[0] + acc[1]) + acc[2]) + acc[3];
+    }
+    for (int offset = width / 2; offset; offset /= 2) {
+      __syncthreads();
+      if (threadIdx.x < offset) scratch.embed_sums[threadIdx.x] += scratch.embed_sums[threadIdx.x + offset];
+    }
+    __syncthreads();
+    float inv = rsqrtf(__fadd_rn(__fmul_rn(scratch.embed_sums[0], 1.f / H), EPS));
+    for (int c = threadIdx.x; c < H; c += verify_threads) a.b0[t * H + c] = bf(float(x[c]) * inv * a.enorm[c]);
+    __syncthreads();
   }
   barrier();
   for (int i = 0; i < NUM_VISITS; ++i) {
@@ -645,26 +1057,24 @@ __global__ void verify_kernel(const __grid_constant__ Verify a) {
       Blocks mb;
       mb.add(a.b2[p - 1]);
       mix(scratch, a, mb, restart ? a.part : a.end[p - 1], restart ? a.y2 : nullptr, dir, aw,
-          restart ? a.end[p - 1] : nullptr, a.message_q + (n - 6) * 4 * H, 4, nullptr, a.msgs, nullptr);
+          restart ? a.end[p - 1] : nullptr, a.message_q + (n - 6) * 4 * H, 4, nullptr, a.msgs, nullptr, -1, false,
+          false);
     }
     int tap = i == 5 ? 0 : i == 23 ? 1 : i == 41 ? 2 : -1;
     mix(scratch, a, b, base, write, dir, aw, hid != base ? hid : nullptr, l.attn_query, v.full ? 3 : 1, l.attn_norm,
         v.messages ? a.attmix : nullptr, v.messages ? nullptr : a.xin, tap);
     if (v.messages) gates(scratch, a, l.qkv_gate, a.attmix, a.msgs, 3, !v.full, l.qkv_norm, a.xin);
     attention(scratch, a, l, v, int(position));
-    for (int r = tid() / 32; r < H; r += stride() / 32) {
-      float y = dense_dots(scratch, l.wo, r, a.out, a.m);
-      int t = threadIdx.x % 32;
-      if (t < a.m) a.y[t * H + r] = y;
-    }
-    epilogue<false>(a, i, l.ac, a.y);
+    dense_project(scratch, l.wo, 0, H, a.out, a.m, warps,
+                  [&](int r, int t, float y) { (a.comm.ranks == 1 ? a.y : a.comm.local)[t * H + r] = y; });
+    epilogue(a, i, l.ac, a.y, false);
     const bool boundary = n % 6 == 0;
     if (boundary) b.add(hid);
     mix(scratch, a, b, boundary ? nullptr : hid, a.y, a.adir ? a.adir + i * H : nullptr, a.aw ? a.aw + i * 4 : nullptr,
         a.part, l.mlp_query, 1, l.mlp_norm, v.messages ? a.mlpmix : nullptr, v.messages ? nullptr : a.xm);
     if (v.messages) gates(scratch, a, l.mlp_gate, a.mlpmix, a.msgs + 3 * a.m * H, 1, false, l.mlp_norm, a.xm);
     experts(scratch, a, l);
-    epilogue<true>(a, i, l.mc, a.y2);
+    epilogue(a, i, l.mc, a.y2, true);
   }
   mix(scratch, a, blocks(a, LAYERS, 0), a.part, a.y2, a.mdir ? a.mdir + 47 * H : nullptr,
       a.mw ? a.mw + 47 * 4 : nullptr, nullptr, a.final_q, 1, a.final_norm, nullptr, a.xf, 3, true);
@@ -887,6 +1297,12 @@ void verify(const void* owner, const Weights& w, const Ablation& abl, State& st,
   a.xf = ptr<Bf>(b.xf);
   a.taps = ptr<Bf>(b.taps);
   a.logits = ptr<float>(b.logits);
-  device::launch(verify_kernel, a, stream);
+  int gpu, sms, resident;
+  CUDA_CHECK(cudaGetDevice(&gpu));
+  CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, gpu));
+  CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&resident, verify_kernel, verify_threads, 0));
+  void* argv[] = {&a};
+  CUDA_CHECK(cudaLaunchCooperativeKernel(reinterpret_cast<const void*>(verify_kernel), dim3(sms * resident),
+                                         dim3(verify_threads), argv, 0, stream));
 }
 }  // namespace ingine::kernels::mega

@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <filesystem>
 #include <numeric>
 
@@ -152,7 +153,8 @@ std::vector<T> download(const void* ptr, size_t count) {
 }
 
 template <class T>
-void near(const T* actual, const T* expected, size_t n, float limit) {
+double near(const T* actual, const T* expected, size_t n, float limit, const char* field = "draft",
+            int m = 0, int position = -1, int visit = -1) {
   double error = 0, energy = 0;
   for (size_t i = 0; i < n; ++i) {
     const double x = float(actual[i]), y = float(expected[i]);
@@ -161,8 +163,11 @@ void near(const T* actual, const T* expected, size_t n, float limit) {
     energy += y * y;
   }
   const double relative = std::sqrt(error / std::max(energy, 1.e-12));
-  if (relative > limit) std::fprintf(stderr, "relative RMS error %.6g exceeds %.6g\n", relative, limit);
+  if (relative > limit)
+    std::fprintf(stderr, "%s M=%d position=%d visit=%d relative RMS %.6g exceeds %.6g\n",
+                 field, m, position, visit, relative, limit);
   INGINE_CHECK(relative <= limit);
+  return relative;
 }
 
 void compare_logits(const Buffers& actual, const Buffers& reference) {
@@ -192,12 +197,12 @@ void compare_logits(const Buffers& actual, const Buffers& reference) {
 
 void verifier(const Weights& w, cudaStream_t s) {
   auto abl = load_ablation({});
-  auto baseline = make_state(96, true), fused = make_state(96, true);
+  auto baseline = make_state(128, true), fused = make_state(128, true);
   Decoder reference(w, abl, baseline, false, nullptr, nullptr, nullptr, 16);
   Decoder persistent(w, abl, fused, false, nullptr, nullptr, nullptr, 16);
   DeviceBuffer pos(sizeof(std::int64_t));
   std::int64_t position = 0;
-  for (int m : {1, 8, 16}) {
+  for (int m : {1, 8, 16, 9}) {
     auto x = make_buffers(m), y = make_buffers(m);
     INGINE_TEST_CUDA(cudaDeviceSynchronize());
     cudaGraph_t graph{};
@@ -227,18 +232,21 @@ void verifier(const Weights& w, cudaStream_t s) {
       compare_logits(x, y);
       auto tt = download<mega::Bf>(x.taps.data, x.taps.bytes() / 2);
       auto tr = download<mega::Bf>(y.taps.data, y.taps.bytes() / 2);
-      near(tt.data(), tr.data(), tt.size(), .03f);
-      for (auto member : {&Buffers::hist_attn, &Buffers::hist_mlp, &Buffers::hist_k, &Buffers::hist_v}) {
+      const double taps_rms = near(tt.data(), tr.data(), tt.size(), .03f, "taps", m, position);
+      std::printf("verifier M=%d position=%d taps relative RMS %.6g\n", m, int(position), taps_rms);
+      for (auto [name, member] : {std::pair{"hist_attn", &Buffers::hist_attn}, {"hist_mlp", &Buffers::hist_mlp},
+                                  {"hist_k", &Buffers::hist_k}, {"hist_v", &Buffers::hist_v}}) {
         auto ref = download<float>((y.*member).data, (y.*member).bytes() / 4);
         auto out = download<float>((x.*member).data, ref.size());
-        near(out.data(), ref.data(), ref.size(), .03f);
+        near(out.data(), ref.data(), ref.size(), .03f, name, m, position);
       }
       INGINE_CHECK(download<std::int64_t>(baseline.ring_pos.data, baseline.ring_pos.bytes() / 8) ==
                    download<std::int64_t>(fused.ring_pos.data, fused.ring_pos.bytes() / 8));
-      for (auto member : {&State::conv_k, &State::conv_v, &State::conv_attn, &State::conv_mlp}) {
+      for (auto [name, member] : {std::pair{"conv_k", &State::conv_k}, {"conv_v", &State::conv_v},
+                                  {"conv_attn", &State::conv_attn}, {"conv_mlp", &State::conv_mlp}}) {
         auto ref = download<float>((baseline.*member).data, (baseline.*member).bytes() / sizeof(float));
         auto out = download<float>((fused.*member).data, ref.size());
-        near(out.data(), ref.data(), ref.size(), .03f);
+        near(out.data(), ref.data(), ref.size(), .03f, name, m, position);
       }
       const size_t count = m * KV_DIM;
       for (int v = 0; v < NUM_VISITS; ++v) {
@@ -256,11 +264,11 @@ void verifier(const Weights& w, cudaStream_t s) {
             std::vector<float> r(count), x(count);
             std::transform(rb.begin(), rb.end(), r.begin(), e4m3_to_float);
             std::transform(xb.begin(), xb.end(), x.begin(), e4m3_to_float);
-            near(x.data(), r.data(), count, .05f);
+            near(x.data(), r.data(), count, .05f, key ? "full K" : "full V", m, position, v);
           } else {
             auto r = download<mega::Bf>(ptr<mega::Bf>(ref) + offset, count);
             auto x = download<mega::Bf>(ptr<mega::Bf>(out) + offset, count);
-            near(x.data(), r.data(), count, .03f);
+            near(x.data(), r.data(), count, .03f, key ? "ring K" : "ring V", m, position, v);
           }
         }
       }

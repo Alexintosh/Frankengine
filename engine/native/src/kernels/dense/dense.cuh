@@ -76,13 +76,13 @@ __device__ __forceinline__ WeightPair load_mma_rows(const uint8_t* a, const uint
 
 // Even lanes fetched two fragments from row A, odd lanes from row B. Exchange the
 // inner fragments after the PDL wait to recover the original MMA lane and K order.
-__device__ __forceinline__ WeightPair unpack_mma_rows(WeightPair v) {
+__device__ __forceinline__ WeightPair unpack_mma_rows(WeightPair v, unsigned mask = 0xffffffffu) {
   const bool odd = threadIdx.x & 1;
   uint4 exchange = odd ? v.lo : v.hi;
-  exchange.x = __shfl_xor_sync(0xffffffffu, exchange.x, 1);
-  exchange.y = __shfl_xor_sync(0xffffffffu, exchange.y, 1);
-  exchange.z = __shfl_xor_sync(0xffffffffu, exchange.z, 1);
-  exchange.w = __shfl_xor_sync(0xffffffffu, exchange.w, 1);
+  exchange.x = __shfl_xor_sync(mask, exchange.x, 1);
+  exchange.y = __shfl_xor_sync(mask, exchange.y, 1);
+  exchange.z = __shfl_xor_sync(mask, exchange.z, 1);
+  exchange.w = __shfl_xor_sync(mask, exchange.w, 1);
   return {odd ? exchange : v.lo, odd ? v.hi : exchange};
 }
 

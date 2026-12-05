@@ -462,6 +462,22 @@ bool test_mix(Rng& rng, int M, const MixCase& c) {
   return ok;
 }
 
+// The wide scalar and MMA kernels both normalize each input half with 256
+// threads before the BF16 conversion. A different FP32 sum can round an input
+// to the adjacent BF16 value and affect many channels of the two projections.
+float wide_gate_rinv(const float* x) {
+  float total = 0.f;
+  for (int warp = 0; warp < 8; ++warp) {
+    float lane[32]{};
+    for (int l = 0; l < 32; ++l)
+      for (int k = 32 * warp + l; k < H; k += 256) lane[l] = std::fma(x[k], x[k], lane[l]);
+    for (int stride = 16; stride; stride /= 2)
+      for (int l = 0; l < stride; ++l) lane[l] += lane[l + stride];
+    total += lane[0];
+  }
+  return float(1.0 / std::sqrt(double(total / H + 1e-6f)));
+}
+
 bool test_gates(Rng& rng, int G, int M, bool fg32, bool h_shared = false) {
   const size_t n = size_t(G) * M * H;
   const std::vector<float> h = randn(rng, h_shared ? size_t(M) * H : n, 1.0), msg = randn(rng, n, 1.0);
@@ -483,7 +499,8 @@ bool test_gates(Rng& rng, int G, int M, bool fg32, bool h_shared = false) {
       const float* mv = &msg[(size_t(g) * M + m) * H];
       double sh = 0, sm = 0;
       for (int k = 0; k < H; ++k) sh += double(hv[k]) * hv[k], sm += double(mv[k]) * mv[k];
-      const double rh = 1.0 / std::sqrt(sh / H + 1e-6), rm = 1.0 / std::sqrt(sm / H + 1e-6);
+      const double rh = M > 8 ? wide_gate_rinv(hv) : 1.0 / std::sqrt(sh / H + 1e-6);
+      const double rm = M > 8 ? wide_gate_rinv(mv) : 1.0 / std::sqrt(sm / H + 1e-6);
       std::vector<double> xs(2 * H), gd(64);
       for (int k = 0; k < H; ++k) xs[k] = rbf(hv[k] * rh), xs[H + k] = rbf(mv[k] * rm);
       for (int d = 0; d < 64; ++d) {
@@ -1042,14 +1059,19 @@ constexpr uint64_t kLock[8][3] = {
 bool test_bit_lock() {
   const ScopedEnv gates("INGINE_GATES_MMA", "0");
   const ScopedEnv router("INGINE_ROUTER_MMA", "0");
-  // Pre-M2 sm_121a build on GB10 with its existing gate-kernel fallback.
-  const bool gb10 = is_gb10();
+  int dev, major, minor;
+  INGINE_TEST_CUDA(cudaGetDevice(&dev));
+  INGINE_TEST_CUDA(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
+  INGINE_TEST_CUDA(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
+  // The B200 scalar one-token gate produced the existing GB10 signature.
+  const bool gb10 = major == 12 && minor == 1;
+  const bool scalar_one = gb10 || (major == 10 && minor == 0);
   bool ok = true;
   for (int M = 1; M <= 8; ++M) {
     LockGen gm{0x5eed0000ull + uint64_t(M)}, gg{0x5eed1000ull + uint64_t(M)}, gr{0x5eed2000ull + uint64_t(M)};
     bool pair_ok = true;
     const uint64_t got[3] = {lock_mix(gm, M, pair_ok), lock_gates(gg, M), lock_router(gr, M)};
-    const uint64_t gates = gb10 && M == 1 ? 0x5cf894dc6987c9aaull
+    const uint64_t gates = scalar_one && M == 1 ? 0x5cf894dc6987c9aaull
                          : gb10 && M == 8 ? 0xb9143bf27a2d89c9ull
                                           : kLock[M - 1][1];
     const bool same = got[0] == kLock[M - 1][0] && got[1] == gates && got[2] == kLock[M - 1][2];

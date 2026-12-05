@@ -19,107 +19,208 @@ __device__ constexpr float RopeInvFreq[D / 2] = {
   0.000316227757f, 0.000273841957f, 0.000237137370f, 0.000205352510f, 0.000177827940f, 0.000153992660f, 0.000133352150f, 0.000115478200f,
 };
 
-// Each CTA stages the same input tile for four output rows. Each warp copies
-// one contiguous weight row tile and keeps all token accumulators in registers.
-// Columns enter each lane in the same order as the scalar warp dot.
-constexpr int Tile = 256, Warps = threads / 32;
+constexpr int DraftThreads = 256, Warps = DraftThreads / 32;
 
-__device__ __forceinline__ void stage_weights(uint4* dst, const uint8_t* src, int bytes) {
-  const int lane = threadIdx.x % 32;
+// One CTA owns 16 output rows. Its eight warps split the reduction over K.
+// Each lane streams two adjacent 16-byte chunks, then exchanges one with
+// its neighbor to get corresponding fragments for rows r and r+8.
+__device__ __forceinline__ dense::WeightPair weight_fragments(const uint8_t* data, int pitch_bytes, int row,
+                                                              int col_bytes, int end_bytes) {
+  const uint8_t* a = data + size_t(row) * pitch_bytes;
+  const uint8_t* b = a + 8 * pitch_bytes;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1200
-  if (reinterpret_cast<uintptr_t>(src) % 32 == 0) {
-    const int pairs = bytes / 32;
-    if (lane < pairs) {
-      uint4 lo, hi;
-      asm volatile("ld.global.nc.L1::no_allocate.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
-                   : "=r"(lo.x), "=r"(lo.y), "=r"(lo.z), "=r"(lo.w),
-                     "=r"(hi.x), "=r"(hi.y), "=r"(hi.z), "=r"(hi.w)
-                   : "l"(src + lane * 32));
-      dst[2 * lane] = lo;
-      dst[2 * lane + 1] = hi;
-    } else if (lane == pairs && bytes % 32) {
-      dst[2 * lane] = reinterpret_cast<const uint4*>(src)[2 * lane];
-    }
-    return;
+  // The condition is warp-uniform, including the TP=8 partial K stripe.
+  if (!((reinterpret_cast<uintptr_t>(data) | pitch_bytes) & 31) && (col_bytes & ~63) + 64 <= end_bytes) {
+    return dense::unpack_mma_rows(dense::load_mma_rows<l2::Evict::none>(a, b, col_bytes, true, true, 0));
   }
 #endif
-  // All supported draft widths and physical row pitches cover whole vectors.
-  if (lane * 16 < bytes) dst[lane] = reinterpret_cast<const uint4*>(src)[lane];
+  if (col_bytes < end_bytes)
+    return {l2::ld_stream<l2::Evict::none>(a + col_bytes, 0), l2::ld_stream<l2::Evict::none>(b + col_bytes, 0)};
+  return {};
+}
+
+__device__ __forceinline__ uint32_t fp8_pair(unsigned x) {
+  const uint32_t bits = nvfp4::f16x2_from_e4m3x2(uint16_t(x));
+  const float2 pair = __half22float2(*reinterpret_cast<const __half2*>(&bits));
+  return nvfp4::pack_bf16(pair.x, pair.y);
+}
+
+template <int Bits>
+__device__ __forceinline__ void decode_chunk(uint4 raw, const Matrix& w, size_t index, bool live,
+                                             uint32_t (&result)[64 / Bits]) {
+  if constexpr (Bits == 16) {
+    result[0] = raw.x;
+    result[1] = raw.y;
+    result[2] = raw.z;
+    result[3] = raw.w;
+  } else if constexpr (Bits == 8) {
+    const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      result[2 * i] = fp8_pair(words[i]);
+      result[2 * i + 1] = fp8_pair(words[i] >> 16);
+    }
+  } else {
+#if defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FAMILY_SPECIFIC__)
+    const uint16_t scale = live ? *reinterpret_cast<const uint16_t*>(w.packed.scales + index / 16) : 0;
+    nvfp4::decode(raw, scale, w.packed.outer_scale, result);
+#else
+#pragma unroll
+    for (int i = 0; i < 16; ++i)
+      result[i] = live ? nvfp4::pack_bf16(fp4(w.packed.codes, w.packed.scales, index + 2 * i, w.packed.outer_scale),
+                                          fp4(w.packed.codes, w.packed.scales, index + 2 * i + 1, w.packed.outer_scale))
+                       : 0;
+#endif
+  }
 }
 
 template <int Tokens>
-__device__ __forceinline__ void row_dots(int m, const Matrix& w, const Bf* x, Bf* out,
-                                         float* partial, bool fp32_wire) {
-  __shared__ uint4 inputs[Tokens][Tile / 8];
-  __shared__ uint4 weights[Warps][Tile * sizeof(Bf) / sizeof(uint4)];
+struct ProjectionTile {
+  union WarpTile {
+    uint4 inputs[Tokens * 128 / 8];
+    float sums[Tokens * 16];
+  } warp[Warps];
+};
+
+template <int Tokens, int Bits>
+__device__ __forceinline__ void accumulate(const Draft& a, const Matrix& w, const Bf* x, int first,
+                                           ProjectionTile<Tokens>& tile, float (&acc)[Tokens / 8][4]) {
+  constexpr int Columns = 128 / Bits, Span = 4 * Columns;
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-  const int pitch = w.pitch ? w.pitch : w.cols;
-  const bool packed = w.packed.codes != nullptr;
-  const auto* data = packed ? w.packed.codes : static_cast<const uint8_t*>(w.weights);
-  const int bits = packed ? 4 : w.scale ? 8 : 16;
-  for (int first = blockIdx.x * Warps; first < w.rows; first += gridDim.x * Warps) {
-    const int row = first + warp;
-    const size_t offset = size_t(row) * pitch;
-    float acc[Tokens]{};
-    for (int base = 0; base < w.cols; base += Tile) {
-      const int cols = min(Tile, w.cols - base);
-      for (int i = threadIdx.x; i < Tokens * (Tile / 8); i += threads) {
-        const int t = i / (Tile / 8), v = i % (Tile / 8);
-        if (8 * v < cols)
-          inputs[t][v] = t < m ? reinterpret_cast<const uint4*>(x + t * w.cols + base)[v] : uint4{};
-      }
-      if (row < w.rows)
-        stage_weights(weights[warp], data + (offset + base) * bits / 8, cols * bits / 8);
-      __syncthreads();
-      if (row < w.rows) {
-        for (int c = lane; c < cols; c += 32) {
-          float weight;
-          if (packed)
-            weight = fp4(reinterpret_cast<const uint8_t*>(weights[warp]),
-                         w.packed.scales + (offset + base) / 16, c, w.packed.outer_scale);
-          else if (w.scale)
-            weight = float(reinterpret_cast<const __nv_fp8_e4m3*>(weights[warp])[c]);
-          else
-            weight = float(reinterpret_cast<const Bf*>(weights[warp])[c]);
-#pragma unroll
-          for (int t = 0; t < Tokens; ++t)
-            acc[t] = fmaf(weight, float(reinterpret_cast<const Bf*>(inputs[t])[c]), acc[t]);
-        }
-      }
-      __syncthreads();
+  const int row = first + lane / 4, pitch = w.pitch ? w.pitch : w.cols;
+  const auto* data = Bits == 4 ? w.packed.codes : static_cast<const uint8_t*>(w.weights);
+  for (int base = warp * Span; base < w.cols; base += Warps * Span) {
+    uint4* input = tile.warp[warp].inputs;
+    for (int i = lane; i < Tokens * Span / 8; i += 32) {
+      const int token = i / (Span / 8), col = base + (i % (Span / 8)) * 8;
+      input[i] = token < a.rows && col < w.cols ? dense::ld_act(x + token * w.cols + col) : uint4{};
     }
-    if (row < w.rows) {
-      const float scale = w.scale ? w.scale[row] : 1.f;
+    const int col = base + (lane % 4) * Columns;
+    auto weights = weight_fragments(data, pitch * Bits / 8, row, col * Bits / 8, w.cols * Bits / 8);
+    uint32_t lo[Columns / 2], hi[Columns / 2];
+    decode_chunk<Bits>(weights.lo, w, size_t(row) * pitch + col, col < w.cols, lo);
+    decode_chunk<Bits>(weights.hi, w, size_t(row + 8) * pitch + col, col < w.cols, hi);
+    __syncwarp();
 #pragma unroll
-      for (int t = 0; t < Tokens; ++t) {
-        if (t >= m) break;
-        const float value = warp_sum(acc[t]) * scale;
-        if (lane == 0) {
-          const int i = t * w.rows + row;
-          if (partial) partial[i] = fp32_wire && w.scale ? value : bf(value);
-          else out[i] = __float2bfloat16_rn(value);
-        }
+    for (int chunk = 0; chunk < Columns / 8; ++chunk) {
+#pragma unroll
+      for (int h = 0; h < Tokens / 8; ++h) {
+        const uint4 v = input[(8 * h + lane / 4) * (Span / 8) + (lane % 4) * (Columns / 8) + chunk];
+        nvfp4::mma_bf16(acc[h], lo[4 * chunk], hi[4 * chunk], lo[4 * chunk + 1], hi[4 * chunk + 1], v.x, v.y);
+        nvfp4::mma_bf16(acc[h], lo[4 * chunk + 2], hi[4 * chunk + 2], lo[4 * chunk + 3], hi[4 * chunk + 3], v.z, v.w);
       }
     }
+    __syncwarp();
+  }
+}
+
+// All DFlash2 row counts, including the TP slices, are multiples of 16.
+// The thread that owns a result also owns its epilogue for both gate and up.
+template <int Tokens>
+__device__ __forceinline__ float project_tile(const Draft& a, const Matrix& w, const Bf* x, int first,
+                                              ProjectionTile<Tokens>& tile) {
+  float acc[Tokens / 8][4]{};
+  if (w.packed.codes)
+    accumulate<Tokens, 4>(a, w, x, first, tile, acc);
+  else if (w.scale)
+    accumulate<Tokens, 8>(a, w, x, first, tile, acc);
+  else
+    accumulate<Tokens, 16>(a, w, x, first, tile, acc);
+  const int lane = threadIdx.x % 32;
+#pragma unroll
+  for (int h = 0; h < Tokens / 8; ++h)
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int token = 8 * h + 2 * (lane % 4) + i % 2, row = lane / 4 + 8 * (i / 2);
+      tile.warp[threadIdx.x / 32].sums[token * 16 + row] = acc[h][i];
+    }
+  __syncthreads();
+  float value = 0;
+  if (threadIdx.x < a.rows * 16) {
+#pragma unroll
+    for (int i = 0; i < Warps; ++i) value += tile.warp[i].sums[threadIdx.x];
+    if (w.scale) value *= w.scale[first + threadIdx.x % 16];
+  }
+  __syncthreads();
+  return value;
+}
+
+template <int Tokens>
+__device__ __forceinline__ void write_tile(const Draft& a, const Matrix& w, const Bf* x, Bf* out, int first,
+                                           ProjectionTile<Tokens>& tile) {
+  float value = project_tile<Tokens>(a, w, x, first, tile);
+  const int token = threadIdx.x / 16;
+  if (token < a.rows) {
+    const int i = token * w.rows + first + threadIdx.x % 16;
+    if (out)
+      out[i] = __float2bfloat16_rn(value);
+    else
+      a.partial[i] = a.fp32_wire && w.scale ? value : bf(value);
   }
 }
 
 template <int Tokens>
-__device__ void linear(int m, const Matrix& w, const Bf* x, Bf* out) {
-  row_dots<Tokens>(m, w, x, out, nullptr, false);
+__device__ __forceinline__ void linear(const Draft& a, const Matrix& w, const Bf* x, Bf* out,
+                                       ProjectionTile<Tokens>& tile) {
+  for (int r = blockIdx.x * 16; r < w.rows; r += gridDim.x * 16) write_tile<Tokens>(a, w, x, out, r, tile);
   barrier();
 }
 
-void __device__ normalize(const Draft& a, const Bf* w) {
-  for (int r = blockIdx.x; r < a.rows; r += gridDim.x) {
-    const float s = inverse_rms(a.x + r * H, H);
-    for (int c = threadIdx.x; c < H; c += threads)
-      a.norm[r * H + c] = __float2bfloat16_rn(float(a.x[r * H + c]) * s * float(w[c]));
+template <int Tokens>
+__device__ __forceinline__ void qkv(const Draft& a, const DraftLayer& l, ProjectionTile<Tokens>& tile) {
+  for (int r = blockIdx.x * 16; r < l.q.rows + l.k.rows + l.v.rows; r += gridDim.x * 16) {
+    const Matrix* matrix = &l.q;
+    Bf* out = a.q;
+    int row = r;
+    if (r >= l.q.rows + l.k.rows) {
+      matrix = &l.v;
+      out = a.v;
+      row -= l.q.rows + l.k.rows;
+    } else if (r >= l.q.rows) {
+      matrix = &l.k;
+      out = a.k;
+      row -= l.q.rows;
+    }
+    write_tile<Tokens>(a, *matrix, a.conv, out, row, tile);
   }
   barrier();
 }
 
-void __device__ convolve(const Draft& a, const DraftConv& conv, bool residual) {
+template <int Tokens>
+__device__ __forceinline__ void gated_mlp(const Draft& a, const DraftLayer& l, ProjectionTile<Tokens>& tile) {
+  for (int r = blockIdx.x * 16; r < l.gate.rows; r += gridDim.x * 16) {
+    const float g = bf(project_tile<Tokens>(a, l.gate, a.conv, r, tile));
+    const Bf up = __float2bfloat16_rn(project_tile<Tokens>(a, l.up, a.conv, r, tile));
+    if (threadIdx.x / 16 < a.rows)
+      a.gate[(threadIdx.x / 16) * l.gate.rows + r + threadIdx.x % 16] =
+          __hmul(__float2bfloat16_rn(g / (1.f + expf(-g))), up);
+  }
+  barrier();
+}
+
+__device__ __forceinline__ void normalize(const Draft& a, const Bf* w) {
+  // Retain the original 128-lane RMS accumulation and reduction order.
+  for (int r = blockIdx.x; r < a.rows; r += gridDim.x) {
+    __shared__ float sums[4];
+    float sum = 0;
+    if (threadIdx.x < 128) {
+      for (int c = threadIdx.x; c < H; c += 128) {
+        float v = float(a.x[r * H + c]);
+        sum = fmaf(v, v, sum);
+      }
+      sum = warp_sum(sum);
+      if (threadIdx.x % 32 == 0) sums[threadIdx.x / 32] = sum;
+    }
+    __syncthreads();
+    const float s = rsqrtf(warp_sum(threadIdx.x % 32 < 4 ? sums[threadIdx.x % 32] : 0.f) / H + 1.e-6f);
+    for (int c = threadIdx.x; c < H; c += DraftThreads)
+      a.norm[r * H + c] = __float2bfloat16_rn(float(a.x[r * H + c]) * s * float(w[c]));
+    __syncthreads();
+  }
+  barrier();
+}
+
+__device__ __forceinline__ void convolve(const Draft& a, const DraftConv& conv, bool residual) {
   const Bf* x = residual ? a.projection : a.norm;
   Bf* out = residual ? a.x : a.conv;
   const int part = int(residual);
@@ -171,10 +272,10 @@ __device__ __forceinline__ float2 rotary_sincos(float angle) {
   return {quadrant & 2 ? -sine : sine, (quadrant + 1) & 2 ? -cosine : cosine};
 }
 
-void __device__ rope(const Draft& a, Bf* values, const Bf* weights, int heads, int pos) {
+__device__ __forceinline__ void rope(const Draft& a, Bf* values, const Bf* weights, int heads, int pos) {
   const int c = 2 * (threadIdx.x % 32);
   constexpr int half = D / 2;
-  for (int j = tid() / 32; j < a.rows * heads; j += stride() / 32) {
+  for (int j = blockIdx.x * Warps + threadIdx.x / 32; j < a.rows * heads; j += gridDim.x * Warps) {
     Bf* x = values + j * D;
     const float x0 = float(x[c]), x1 = float(x[c + 1]);
     const float y0 = float(x[c + half]), y1 = float(x[c + half + 1]);
@@ -191,104 +292,177 @@ void __device__ rope(const Draft& a, Bf* values, const Bf* weights, int heads, i
       x[i + half] = __float2bfloat16_rn(v * cosine + u * sine);
     }
   }
-  barrier();
 }
 
-void __device__ attend(const Draft& a, const DraftLayer& l, int pos) {
-  const int qdim = l.q.rows, kvdim = l.k.rows;
-  __shared__ float scores[W + 16];
-  for (int j = blockIdx.x; j < a.rows * (qdim / D); j += gridDim.x) {
-    const int row = j / (qdim / D), group = (j % (qdim / D)) / 4;
+// A half warp covers all 128 dimensions with aligned 16-byte K and V
+// loads. The two half warps accumulate disjoint softmax states. Long
+// contexts use all eight warps per query and combine their partial states.
+template <bool Split>
+__device__ __forceinline__ void attend(const Draft& a, const DraftLayer& l, int pos) {
+  const int heads = l.q.rows / D, kvdim = l.k.rows;
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, vec = lane % 16;
+  __shared__ float partial[Warps][D], peaks[Warps], totals[Warps];
+  const int first = Split ? int(blockIdx.x) : int(blockIdx.x + warp * gridDim.x);
+  for (int j = first; j < a.rows * heads; j += gridDim.x * (Split ? 1 : Warps)) {
+    const int row = j / heads, group = (j % heads) / 4;
     const int start = max(0, pos + row - W + 1), count = pos + a.rows - start;
-    const int lane = threadIdx.x % 32;
-    for (int z = threadIdx.x / 32; z < count; z += threads / 32) {
-      int p = start + z;
-      const Bf* k = p < pos ? l.keys + (p % W) * kvdim : a.k + (p - pos) * kvdim;
-      float v = 0;
-      for (int c = lane; c < D; c += 32)
-        v = fmaf(float(k[group * D + c]), float(a.q[j * D + c]), v);
-      v = warp_sum(v);
-      if (!lane) scores[z] = v * rsqrtf(float(D));
+    const uint4 q = dense::ld_act(a.q + j * D + 8 * vec);
+    float acc[8]{}, peak = -CUDART_INF_F, total = 0;
+    for (int z = (Split ? 2 * warp : 0) + lane / 16; z < count; z += Split ? 2 * Warps : 2) {
+      const int p = start + z;
+      const int off = (p < pos ? p % W : p - pos) * kvdim + group * D + 8 * vec;
+      const uint4 k = dense::ld_act((p < pos ? l.keys : a.k) + off);
+      const uint4 v = dense::ld_act((p < pos ? l.values : a.v) + off);
+      float score = 0;
+#pragma unroll
+      for (int i = 0; i < 8; ++i)
+        score = fmaf(float(reinterpret_cast<const Bf*>(&k)[i]), float(reinterpret_cast<const Bf*>(&q)[i]), score);
+      const unsigned mask = 0xffffu << (lane & 16);
+      for (int d = 8; d; d >>= 1) score += __shfl_xor_sync(mask, score, d, 16);
+      score *= rsqrtf(float(D));
+      const float next = fmaxf(peak, score), old = expf(peak - next), weight = expf(score - next);
+      total = fmaf(total, old, weight);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) acc[i] = fmaf(weight, float(reinterpret_cast<const Bf*>(&v)[i]), old * acc[i]);
+      peak = next;
     }
-    __syncthreads();
-    float local_max = -CUDART_INF_F;
-    for (int z = threadIdx.x; z < count; z += threads)
-      local_max = fmaxf(local_max, scores[z]);
-    __shared__ float maxima[threads];
-    maxima[threadIdx.x] = local_max;
-    __syncthreads();
-    for (int d = threads / 2; d; d >>= 1) {
-      if (threadIdx.x < d)
-        maxima[threadIdx.x] = fmaxf(maxima[threadIdx.x], maxima[threadIdx.x + d]);
+    const float other = __shfl_xor_sync(0xffffffffu, peak, 16);
+    const float high = fmaxf(peak, other);
+    const float factor = total ? expf(peak - high) : 0.f;
+    total *= factor;
+    total += __shfl_xor_sync(0xffffffffu, total, 16);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      float val = factor * acc[i];
+      val += __shfl_xor_sync(0xffffffffu, val, 16);
+      if (lane < 16) {
+        if constexpr (Split)
+          partial[warp][8 * vec + i] = val;
+        else
+          a.attention[j * D + 8 * vec + i] = __float2bfloat16_rn(val / total);
+      }
+    }
+    if constexpr (Split) {
+      if (!lane) {
+        peaks[warp] = high;
+        totals[warp] = total;
+      }
+      __syncthreads();
+      if (threadIdx.x < D) {
+        float max_peak = peaks[0];
+        for (int w = 1; w < Warps; ++w) max_peak = fmaxf(max_peak, peaks[w]);
+        float val = 0, den = 0;
+        for (int w = 0; w < Warps; ++w) {
+          const float mult = expf(peaks[w] - max_peak);
+          val = fmaf(partial[w][threadIdx.x], mult, val);
+          den = fmaf(totals[w], mult, den);
+        }
+        a.attention[j * D + threadIdx.x] = __float2bfloat16_rn(val / den);
+      }
       __syncthreads();
     }
-    const float peak = maxima[0];
-    float local = 0;
-    for (int z = threadIdx.x; z < count; z += threads)
-      local += (scores[z] = expf(scores[z] - peak));
-    const float den = sum(local);
-    float v = 0;
-    for (int z = 0; z < count; ++z) {
-      int p = start + z;
-      const Bf* value = p < pos ? l.values + (p % W) * kvdim : a.v + (p - pos) * kvdim;
-      v = fmaf(scores[z], float(value[group * D + threadIdx.x]), v);
-    }
-    a.attention[j * D + threadIdx.x] = __float2bfloat16_rn(v / den);
-    __syncthreads();
   }
   barrier();
 }
 
-void __device__ project_head(const Draft& a) {
-  const int n = a.head.rows;
-  project_logits(a.head, a.norm + H, a.rows - 1, a.logits, false, a.raw_head);
-  barrier();
-  __shared__ head::Candidate candidates[threads];
-  for (int r = blockIdx.x; r < a.rows - 1; r += gridDim.x) {
-    head::Candidate prev{CUDART_INF_F, -1};
-    for (int k = 0; k < 16; ++k) {
-      head::Candidate best{-CUDART_INF_F, INT_MAX};
-      for (int i = threadIdx.x; i < n; i += threads) {
-        const float v = a.logits[r * n + i];
-        const int id = a.token_ids ? a.token_ids[i] : a.head.v_begin + i;
-        if ((v < prev.val || (v == prev.val && id > prev.global_id)) &&
-            (v > best.val || (v == best.val && id < best.global_id)))
-          best = {v, id};
-      }
-      candidates[threadIdx.x] = best;
-      __syncthreads();
-      for (int d = threads / 2; d; d >>= 1) {
-        if (threadIdx.x < d) {
-          auto& x = candidates[threadIdx.x];
-          const auto y = candidates[threadIdx.x + d];
-          if (y.val > x.val || (y.val == x.val && y.global_id < x.global_id)) x = y;
-        }
-        __syncthreads();
-      }
-      prev = candidates[0];
-      if (!threadIdx.x) {
-        a.values[r * 16 + k] = prev.val;
-        a.ids[r * 16 + k] = prev.global_id;
-      }
-      __syncthreads();
+__device__ __forceinline__ bool better(head::Candidate a, head::Candidate b) {
+  return a.val > b.val || (a.val == b.val && a.global_id < b.global_id);
+}
+
+__device__ __forceinline__ head::Candidate warp_best(head::Candidate v) {
+#pragma unroll
+  for (int d = 16; d; d >>= 1) {
+    head::Candidate other{__shfl_down_sync(0xffffffffu, v.val, d), __shfl_down_sync(0xffffffffu, v.global_id, d)};
+    if (better(other, v)) v = other;
+  }
+  return v;
+}
+
+template <bool Merge>
+__device__ __forceinline__ void select16(const Draft& a, head::Candidate* lists, int row, int stripe, int stripes) {
+  __shared__ head::Candidate winners[Warps], previous;
+  head::Candidate prev{CUDART_INF_F, -1};
+  const int width = Merge ? stripes * 16 : a.head.rows;
+  const int step = DraftThreads * (Merge ? 1 : stripes);
+  for (int k = 0; k < 16; ++k) {
+    head::Candidate best{-CUDART_INF_F, INT_MAX};
+    for (int i = stripe * DraftThreads + threadIdx.x; i < width; i += step) {
+      head::Candidate v;
+      if constexpr (Merge)
+        v = lists[i];
+      else
+        v = {a.logits[row * width + i], a.token_ids ? a.token_ids[i] : a.head.v_begin + i};
+      if (better(prev, v) && better(v, best)) best = v;
     }
+    best = warp_best(best);
+    if (!(threadIdx.x % 32)) winners[threadIdx.x / 32] = best;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+      best = warp_best(threadIdx.x < Warps ? winners[threadIdx.x] : head::Candidate{-CUDART_INF_F, INT_MAX});
+      if (!threadIdx.x) {
+        previous = best;
+        if (Merge || stripes == 1) {
+          a.values[row * 16 + k] = best.val;
+          a.ids[row * 16 + k] = best.global_id;
+        } else
+          lists[stripe * 16 + k] = best;
+      }
+    }
+    __syncthreads();
+    prev = previous;
   }
 }
 
 template <int Tokens>
-__device__ void projection(const Draft& a, const Matrix& w, const Bf* x, int op) {
-  if (a.comm.ranks == 1) {
-    linear<Tokens>(a.rows, w, x, a.projection);
+__device__ __noinline__ void project_head(const Draft& a) {
+  head_logits<(Tokens > 8)>(a.head, a.norm + H, a.rows - 1, a.logits, false, a.raw_head);
+  barrier();
+  // The final projection is dead after final_norm. Its H BF16 values per
+  // token hold up to 36 stripe lists while preserving all vocabulary logits.
+  constexpr int MaxStripes = H * sizeof(Bf) / (16 * sizeof(head::Candidate));
+  const int stripes = min(MaxStripes, (a.head.rows + DraftThreads - 1) / DraftThreads);
+  auto* scratch = reinterpret_cast<head::Candidate*>(a.projection);
+  for (int j = blockIdx.x; j < (a.rows - 1) * stripes; j += gridDim.x) {
+    const int row = j / stripes;
+    select16<false>(a, scratch + row * stripes * 16, row, j % stripes, stripes);
+  }
+  if (stripes > 1) {
+    barrier();
+    for (int row = blockIdx.x; row < a.rows - 1; row += gridDim.x)
+      select16<true>(a, scratch + row * stripes * 16, row, 0, stripes);
+  }
+}
+
+// The exact block shape and an out-of-line collective keep the CUDA 13.5
+// allocator from carrying rendezvous state through the projection loop.
+// Earlier ptxas releases allocate fewer registers with the collective inlined.
+#if __CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 5)
+#define DRAFT_BLOCK_SHAPE __block_size__((DraftThreads, 1, 1))
+#define DRAFT_COLLECTIVE __noinline__
+#else
+#define DRAFT_BLOCK_SHAPE
+#define DRAFT_COLLECTIVE __forceinline__
+#endif
+__device__ DRAFT_COLLECTIVE void reduce_projection(const Draft& a, int op) {
+  allreduce(a.comm, a.partial, a.rows * H, (a.rows << 8) | op);
+}
+
+template <int Tokens>
+__device__ __forceinline__ void projection(const Draft& a, const Matrix& w, const Bf* x, int op,
+                                           ProjectionTile<Tokens>& tile) {
+  const bool local = a.comm.ranks == 1;
+  for (int r = blockIdx.x * 16; r < w.rows; r += gridDim.x * 16)
+    write_tile<Tokens>(a, w, x, local ? a.projection : nullptr, r, tile);
+  if (local) {
+    barrier();
     return;
   }
-  row_dots<Tokens>(a.rows, w, x, nullptr, a.partial, a.fp32_wire);
-  allreduce(a.comm, a.partial, a.rows * H, (a.rows << 8) | op);
-  for (int i = tid(); i < a.rows * H; i += stride())
-    a.projection[i] = __float2bfloat16_rn(a.partial[i]);
+  reduce_projection(a, op);
+  for (int i = tid(); i < a.rows * H; i += stride()) a.projection[i] = __float2bfloat16_rn(a.partial[i]);
   barrier();
 }
 
-__device__ void merge_head(const Draft& a) {
+__device__ __forceinline__ void merge_head(const Draft& a) {
   const auto& d = a.comm;
   auto* local = reinterpret_cast<head::Candidate*>(d.shards[d.rank]);
   barrier();
@@ -317,45 +491,50 @@ __device__ void merge_head(const Draft& a) {
   rendezvous(d, 0, false);
 }
 
+// A 96-register cap leaves room for two 256-thread CTAs per SM. A
+// two-block launch bound alone permits 128 registers on SM100.
 template <int Tokens>
-__global__ void draft_kernel(const __grid_constant__ Draft a) {
+__global__ void DRAFT_BLOCK_SHAPE __maxnreg__(96) draft_kernel(const __grid_constant__ Draft a) {
+  __shared__ ProjectionTile<Tokens> tile;
   const int pos = a.position ? *a.position : a.start;
   if (pos < 0 || pos > INT_MAX - a.rows) asm volatile("trap;");
-  for (int i = 0; i < 5; ++i) {
-    const auto& l = a.layers[i];
-    normalize(a, l.pre);
-    linear<Tokens>(a.rows, l.attention.weights, a.norm, a.coeff);
-    convolve(a, l.attention, false);
-    linear<Tokens>(a.rows, l.q, a.conv, a.q);
-    linear<Tokens>(a.rows, l.k, a.conv, a.k);
-    linear<Tokens>(a.rows, l.v, a.conv, a.v);
-    rope(a, a.q, l.qnorm, l.q.rows / D, pos);
-    rope(a, a.k, l.knorm, l.k.rows / D, pos);
-    attend(a, l, pos);
-    projection<Tokens>(a, l.o, a.attention, 2 * i);
-    convolve(a, l.attention, true);
-    normalize(a, l.post);
-    linear<Tokens>(a.rows, l.mlp.weights, a.norm, a.coeff);
-    convolve(a, l.mlp, false);
-    linear<Tokens>(a.rows, l.gate, a.conv, a.gate);
-    linear<Tokens>(a.rows, l.up, a.conv, a.up);
-    for (int j = tid(); j < a.rows * l.gate.rows; j += stride()) {
-      float g = float(a.gate[j]);
-      a.gate[j] = __hmul(__float2bfloat16_rn(g / (1.f + expf(-g))), a.up[j]);
+  for (int op = 0; op < 10; ++op) {
+    const bool mlp = op & 1;
+    const auto& l = a.layers[op / 2];
+    const DraftConv& conv = mlp ? l.mlp : l.attention;
+    normalize(a, mlp ? l.post : l.pre);
+    linear<Tokens>(a, conv.weights, a.norm, a.coeff, tile);
+    convolve(a, conv, false);
+    if (mlp) {
+      gated_mlp<Tokens>(a, l, tile);
+    } else {
+      qkv<Tokens>(a, l, tile);
+      rope(a, a.q, l.qnorm, l.q.rows / D, pos);
+      rope(a, a.k, l.knorm, l.k.rows / D, pos);
+      barrier();
+      if (pos > 64) attend<true>(a, l, pos);
+      else attend<false>(a, l, pos);
     }
-    barrier();
-    projection<Tokens>(a, l.down, a.gate, 2 * i + 1);
-    convolve(a, l.mlp, true);
+    projection<Tokens>(a, mlp ? l.down : l.o, mlp ? a.gate : a.attention, op, tile);
+    convolve(a, conv, true);
   }
   normalize(a, a.final_norm);
-  if (a.head.codes) project_head(a);
+  if (a.head.codes) project_head<Tokens>(a);
   if (a.sharded_head) merge_head(a);
 }
+#undef DRAFT_BLOCK_SHAPE
+#undef DRAFT_COLLECTIVE
 }  // namespace
 
 void draft(const Draft& args, cudaStream_t stream) {
   if (args.rows < 1 || args.rows > 16) throw std::invalid_argument("invalid draft width");
-  if (args.rows <= 8) device::launch(draft_kernel<8>, args, stream);
-  else device::launch(draft_kernel<16>, args, stream);
+  auto kernel = args.rows <= 8 ? draft_kernel<8> : draft_kernel<16>;
+  int device, sms, resident;
+  CUDA_CHECK(cudaGetDevice(&device));
+  CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
+  CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&resident, kernel, DraftThreads, 0));
+  void* argv[] = {const_cast<Draft*>(&args)};
+  CUDA_CHECK(cudaLaunchCooperativeKernel(reinterpret_cast<const void*>(kernel), dim3(sms * resident),
+                                         dim3(DraftThreads), argv, 0, stream));
 }
 }  // namespace ingine::kernels::mega

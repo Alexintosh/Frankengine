@@ -55,9 +55,12 @@ struct Args {
     const float* weights;
     float* out;
 };
+// Native block-scaled decode quantizes BF16 activations. It requires explicit opt-in.
 bool enabled();
 // Tests change the decode switch between identical launches on the current device.
 void reload_policy();
+// Refresh the lossless INGINE_SM100_MOE_LD256 load switch for A/B tests.
+void reload_load_policy();
 void run(Mode mode, Format format, const Args& args, bool pdl, cudaStream_t stream);
 }  // namespace sm100
 #endif
