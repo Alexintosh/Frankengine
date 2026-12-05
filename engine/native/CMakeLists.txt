@@ -85,6 +85,11 @@ if(EXISTS "${INKLING_COMM_SOURCE_DIR}/CMakeLists.txt" AND NOT TARGET inkling_com
   add_subdirectory("${INKLING_COMM_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/tp_comm")
 endif()
 
+ingine_add_component(src/kernels/megakernel)
+if(TARGET ingine_kernels_megakernel)
+  target_link_libraries(ingine_kernels INTERFACE ingine_kernels_megakernel)
+endif()
+
 ingine_add_component(src/model)
 ingine_add_component(src/engine)
 ingine_add_component(src/serve)

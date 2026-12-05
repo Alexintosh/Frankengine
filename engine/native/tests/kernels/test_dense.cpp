@@ -6,6 +6,7 @@
 #include "kernels/oracle.h"
 
 #include "kernels/dense/dense.h"
+#include "model/tp_layout.h"
 
 #include <cuda_runtime.h>
 
@@ -22,6 +23,34 @@ constexpr int H = 2304;
 cudaStream_t g_stream = nullptr;
 
 void sync() { INGINE_TEST_CUDA(cudaStreamSynchronize(g_stream)); }
+
+// A numerical comparison alone would also pass for the old two-launch implementation.
+template <class Launch>
+void run_projection_or_gate(int M, Launch launch) {
+  if (M <= 8) {
+    launch();
+    sync();
+    return;
+  }
+  INGINE_TEST_CUDA(cudaStreamBeginCapture(g_stream, cudaStreamCaptureModeThreadLocal));
+  launch();
+  cudaGraph_t graph;
+  INGINE_TEST_CUDA(cudaStreamEndCapture(g_stream, &graph));
+  size_t count = 0;
+  INGINE_TEST_CUDA(cudaGraphGetNodes(graph, nullptr, &count));
+  INGINE_CHECK(count == 1);
+  cudaGraphNode_t node;
+  INGINE_TEST_CUDA(cudaGraphGetNodes(graph, &node, &count));
+  cudaGraphNodeType type;
+  INGINE_TEST_CUDA(cudaGraphNodeGetType(node, &type));
+  INGINE_CHECK(type == cudaGraphNodeTypeKernel);
+  cudaGraphExec_t exec;
+  INGINE_TEST_CUDA(cudaGraphInstantiate(&exec, graph, 0));
+  INGINE_TEST_CUDA(cudaGraphLaunch(exec, g_stream));
+  sync();
+  INGINE_TEST_CUDA(cudaGraphExecDestroy(exec));
+  INGINE_TEST_CUDA(cudaGraphDestroy(graph));
+}
 
 class ScopedEnv {
  public:
@@ -144,8 +173,9 @@ bool test_proj_conv(Rng& rng, int M, bool fp8) {
   const std::vector<float> st0 = randn_bf16(rng, size_t(3) * H, 1.0);
   DeviceArray<__nv_bfloat16> dx(to_bf16(x));
   DeviceArray<float> dcw(cw), dst(st0), out(size_t(M) * H), hist(size_t(M) * H);
-  dense::proj_conv(dx.get(), M, w.matrix(), dcw.get(), dst.get(), out.get(), hist.get(), true, g_stream);
-  sync();
+  run_projection_or_gate(M, [&] {
+    dense::proj_conv(dx.get(), M, w.matrix(), dcw.get(), dst.get(), out.get(), hist.get(), true, g_stream);
+  });
   const auto y = hist.download(), o = out.download(), st = dst.download();
   // the conv inputs: BF16-rounded projections
   std::vector<double> ry(y.size()), rr(y.size());
@@ -509,12 +539,37 @@ bool test_gates_mma(Rng& rng, int G, int M, bool h_shared) {
   DeviceArray<float> scalar_f32(n), mma_f32(n);
   auto run = [&](const char* path, __nv_bfloat16* out_bf16, float* out_f32) {
     const ScopedEnv flag("INGINE_GATES_MMA", path);
-    dense::message_gates(dh.get(), h_shared, dm.get(), G, M, wd.get(), wf.get(), wg.get(), false, dn.get(),
-                         out_bf16, out_f32, true, g_stream);
-    sync();
+    run_projection_or_gate(M, [&] {
+      dense::message_gates(dh.get(), h_shared, dm.get(), G, M, wd.get(), wf.get(), wg.get(), false, dn.get(),
+                           out_bf16, out_f32, true, g_stream);
+    });
   };
   run("0", scalar_bf16.get(), scalar_f32.get());
   run("1", mma_bf16.get(), mma_f32.get());
+  if (M > 8) {
+    // Reference calls are single-gate views so compact token strides work for every G.
+    // The historical ninth token uses the scalar one-token epilogue.
+    DeviceArray<__nv_bfloat16> ref_bf16(n);
+    DeviceArray<float> ref_f32(n);
+    for (bool mma : {false, true}) {
+      const ScopedEnv flag("INGINE_GATES_MMA", mma ? "1" : "0");
+      for (int g = 0; g < G; ++g) {
+        for (int first = 0; first < M;) {
+          const int count = std::min(8, M - first);
+          const size_t offset = (g * M + first) * H;
+          dense::message_gates(dh.get() + (h_shared ? first * H : offset), false, dm.get() + offset, 1, count,
+                               wd.get() + g * 64 * 2 * H, wf.get() + g * H * 64, wg.get() + g * H * 64,
+                               false, dn.get() + g * H, ref_bf16.get() + offset, ref_f32.get() + offset, false, g_stream);
+          first += count;
+        }
+      }
+      sync();
+      const auto actual = (mma ? mma_bf16 : scalar_bf16).download(), reference = ref_bf16.download();
+      INGINE_CHECK(std::memcmp(actual.data(), reference.data(), n * sizeof(actual[0])) == 0);
+      const auto mix = (mma ? mma_f32 : scalar_f32).download(), ref_mix = ref_f32.download();
+      INGINE_CHECK(std::memcmp(mix.data(), ref_mix.data(), n * sizeof(float)) == 0);
+    }
+  }
   const auto want = scalar_bf16.download(), got = mma_bf16.download();
   int max_ulp = 0;
   float max_bf = 0.f;
@@ -604,16 +659,97 @@ bool test_wide_proj(Rng& rng, int M, bool fp8) {
   DeviceArray<int> seg(std::vector<int>{0, 11, 2, 11, 31, 0, 31, Rows, 1});
   DeviceArray<float> wide(M * Rows), ref(M * Rows);
   dense::proj(x.get(), M, weights.matrix(), seg.get(), 3, wide.get(), true, g_stream);
-  for (int first = 0; first < M; first += 8) {
-    const int n = std::min(8, M - first);
+  for (int first = 0; first < M;) {
+    const int n = M == 9 && first == 0 ? 7 : std::min(8, M - first);
     std::vector<__nv_bfloat16> tile(3 * n * H);
     for (int i = 0; i < 3; ++i)
       std::copy_n(inputs.data() + (i * M + first) * H, n * H, tile.data() + i * n * H);
     DeviceArray<__nv_bfloat16> compact(tile);
     dense::proj(compact.get(), n, weights.matrix(), seg.get(), 3, ref.get() + first * Rows, false, g_stream);
     sync();
+    first += n;
   }
   return same_bits(ref, wide);
+}
+
+// Two nonzero weights per row give an exact host oracle at production TP shapes.
+// Vary their lanes, K partitions and row scales. Offset some bases by 16 to exercise v4 fallback.
+bool test_tp_projection(int tp, bool wo, bool full, bool fp8) {
+  namespace model = ingine::model;
+  const model::TpLayout layout(tp);
+  const int K = wo ? layout.q_dim_local : H;
+  const int rows = wo ? H : layout.projection_rows(full);
+  const int stride = wo ? H : layout.projection_stride(full);
+  const int prefix = (wo ? tp == 4 : !full) ? 16 : 0;
+  auto column = [K](int r) { return (r * 97 + r / 16) % K; };
+  const size_t row_bytes = size_t(K) * (fp8 ? 1 : sizeof(__nv_bfloat16));
+  std::vector<uint8_t> codes(prefix + rows * row_bytes, 0);
+  std::vector<float> scales(rows);
+  for (int r = 0; r < rows; ++r) {
+    auto* w = codes.data() + prefix + r * row_bytes;
+    auto put = [&](int col, float value) {
+      if (fp8) w[col] = float_to_e4m3(value);
+      else {
+        const auto bf = float_to_bf16(value);
+        std::memcpy(w + col * sizeof(bf), &bf, sizeof(bf));
+      }
+    };
+    put(column(r), 1.f);
+    put((column(r) + K / 2 + 1) % K, -2.f);
+    scales[r] = fp8 ? (1 + r % 7) * 0.125f : 1.f;
+  }
+  DeviceArray<uint8_t> weights(codes);
+  DeviceArray<float> scale(scales);
+  const dense::Matrix matrix{weights.get() + prefix, fp8 ? scale.get() : nullptr, rows, K};
+  const int nseg = model::num_segs(full);
+  std::vector<int> segments;
+  for (int s = 0; s < nseg; ++s)
+    segments.insert(segments.end(), {layout.weight_offset(s), layout.weight_offset(s + 1), model::SEG_INPUT[s]});
+  DeviceArray<int> ds(segments);
+  constexpr float sentinel = -10000.f;
+  for (int M : {1, 7, 8, 9, 12, 15, 16}) {
+    Rng rng(101 + M);
+    const auto x = randn_bf16(rng, size_t(wo ? 1 : 3) * M * K, 1.0);
+    DeviceArray<__nv_bfloat16> input(to_bf16(x));
+    std::vector<float> want(size_t(M) * stride + 4, sentinel);
+    DeviceArray<float> out(want);
+    DeviceArray<__nv_bfloat16> rounded(wo ? M * H : 1);
+    run_projection_or_gate(M, [&] {
+      if (wo) dense::proj_raw(input.get(), M, matrix, out.get(), rounded.get(), true, g_stream);
+      else dense::proj(input.get(), M, matrix, ds.get(), nseg, out.get(), true, g_stream, stride);
+    });
+    const auto got = out.download();
+    const auto bf = bf16_download(rounded);
+    for (int r = 0, s = 0; r < rows; ++r) {
+      if (!wo && r == segments[3 * s + 1]) ++s;
+      const int plane = wo ? 0 : model::SEG_INPUT[s];
+      const int c = wo ? r : layout.activation_offset(s) + r - layout.weight_offset(s);
+      for (int m = 0; m < M; ++m) {
+        const float* xm = x.data() + (plane * M + m) * K;
+        const float v = (xm[column(r)] - 2.f * xm[(column(r) + K / 2 + 1) % K]) * scales[r];
+        want[m * stride + c] = wo ? v : round_bf16(v);
+        if (wo && bf[m * H + r] != round_bf16(v)) return false;
+      }
+    }
+    if (wo && M == 9) {
+      DeviceArray<__nv_bfloat16> only(M * H);
+      dense::proj_raw(input.get(), M, matrix, nullptr, only.get(), false, g_stream);
+      sync();
+      if (!same_bits(rounded, only)) return false;
+    }
+    if (wo && M == 16) {
+      DeviceArray<float> only(std::vector<float>(got.size(), sentinel));
+      dense::proj_raw(input.get(), M, matrix, only.get(), nullptr, false, g_stream);
+      sync();
+      if (!same_bits(out, only)) return false;
+    }
+    if (got != want) {
+      std::printf("FAIL %s %s TP=%d M=%d rows=%d stride=%d\n", wo ? "Wo" : "Wproj",
+                  fp8 ? "fp8" : "bf16", tp, M, rows, stride);
+      return false;
+    }
+  }
+  return true;
 }
 
 bool test_wide_conv(Rng& rng, int M) {
@@ -986,9 +1122,18 @@ int main() {
     for (int M : {2, 4, 8})
       for (bool shared : {false, true}) ok &= test_gates_mma(rng, G, M, shared);
   ok &= test_gates_mma(rng, 3, 3, true);  // partial final input staging group
-  for (int m : {12, 16}) {
+  for (int tp : {1, 2, 4, 8}) {
+    for (bool fp8 : {false, true}) {
+      ok &= test_tp_projection(tp, true, false, fp8);
+      for (bool full : {false, true}) ok &= test_tp_projection(tp, false, full, fp8);
+    }
+  }
+  for (int m : {7, 9, 10, 11, 12, 13, 14, 15, 16}) ok &= test_gates_mma(rng, 3, m, m % 2 == 0);
+  for (int m : {9, 12, 15, 16}) {
     ok &= test_wide_proj(rng, m, false);
     ok &= test_wide_proj(rng, m, true);
+  }
+  for (int m : {12, 16}) {
     ok &= test_wide_conv(rng, m);
     ok &= test_proj_conv(rng, m, m == 16);
     ok &= test_router(rng, m, false, true);

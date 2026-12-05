@@ -38,6 +38,7 @@ class DFlash2 {
   void bind_sharded_head(DFlash2Head& head, const __nv_bfloat16* embed, const float* embed_norm);
   void bind_backbone_only(const __nv_bfloat16* embed, const float* embed_norm);
   bool is_sharded() const;
+  bool persistent_draft_enabled() const;
   int block_size() const;
   int tp_size() const;
   int tp_rank() const;
@@ -100,6 +101,7 @@ class DFlash2Head {
   const float* values() const;
 
  private:
+  friend class DFlash2;
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

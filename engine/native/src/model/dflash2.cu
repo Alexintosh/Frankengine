@@ -1,4 +1,7 @@
 #include "model/dflash2.h"
+#ifdef INGINE_HAS_MEGAKERNEL
+#include "kernels/megakernel/megakernel.h"
+#endif
 #include "model/dflash2_env.h"
 #include "model/tp_runtime.h"
 
@@ -1176,6 +1179,64 @@ struct DFlash2::Impl {
   bool direct_nvfp4 = false;
   bool fused_embed = false;
   bool fused_head = false, small_head = false;
+#ifdef INGINE_HAS_MEGAKERNEL
+  bool persistent = false;
+  kernels::mega::DomainView domain;
+  head::Nvfp4Matrix local_head;
+  const int* local_head_ids = nullptr;
+  bool local_raw_head = false;
+  void persistent_forward(const int* position, bool include_head) {
+    namespace mega = kernels::mega;
+    auto matrix = [](const Linear& w) -> mega::Matrix {
+      return {w.fp8.w ? w.fp8.w : w.bf16, w.fp8.scale, w.rows, w.cols, w.packed,
+              w.padded ? PaddedProjectionK : w.cols};
+    };
+    mega::Draft a{};
+    a.rows = Block;
+    a.comm = domain;
+    a.fp32_wire = shard_fp32;
+    a.partial = partial_f32;
+    a.start = length;
+    a.position = position;
+    for (int i = 0; i < LayerCount; ++i) {
+      const auto& l = layers[i];
+      a.layers[i] = {l.pre, l.post, l.qnorm, l.knorm, l.keys, l.values,
+                     {matrix(l.attention.projection), l.attention.base},
+                     {matrix(l.mlp.projection), l.mlp.base},
+                     matrix(l.q), matrix(l.k), matrix(l.v), matrix(l.o),
+                     matrix(l.gate), matrix(l.up), matrix(l.down)};
+    }
+    a.final_norm = final_norm;
+    a.x = x;
+    a.norm = normed;
+    a.conv = convolved;
+    a.coeff = coeff;
+    a.q = q;
+    a.k = block_key;
+    a.v = value;
+    a.attention = attention;
+    a.projection = projection;
+    a.gate = gate;
+    a.up = up;
+    if (include_head && local_head.codes) {
+      a.head = local_head;
+      a.token_ids = local_head_ids;
+      a.raw_head = local_raw_head;
+      a.sharded_head = true;
+      a.logits = domain.shards[tp_rank];
+      a.values = top_values;
+      a.ids = top_ids;
+    } else if (include_head && target_head.codes) {
+      a.head = draft_head.matrix();
+      a.token_ids = draft_head.token_ids();
+      a.logits = unary;
+      a.values = top_values;
+      a.ids = top_ids;
+      a.raw_head = fused_head && !small_head;
+    }
+    mega::draft(a, s);
+  }
+#endif
   bool dump_written = false;
   int dump_round = 0, proposal_round = 0;
   float *unary = nullptr, *pool_values = nullptr, *top_values = nullptr;
@@ -1549,6 +1610,11 @@ struct DFlash2::Impl {
     // projection holds q_proj ([Block, q_dim]) as well as o_proj/down_proj ([Block, H]).
     projection = allocate(Block * std::max(q_dim, H));
     gate = allocate(Block * i_dim);
+#ifdef INGINE_HAS_MEGAKERNEL
+    persistent = (tp_size == 1 || tp) && !std::getenv("INKLING_DFLASH2_PROFILE") && dump_dir.empty() &&
+                 kernels::mega::enabled("INGINE_SM100_DRAFT_MEGAKERNEL");
+    separate_gate_up |= persistent;
+#endif
     if (separate_gate_up) up = allocate(Block * i_dim);
     if (tp_size > 1) partial_f32 = allocate<float>(Block * H);
     if (tp_size > 2 && (nvfp4 || !precision.empty()))
@@ -1997,12 +2063,18 @@ struct DFlash2::Impl {
   }
 
   const Bf* forward(const Bf* embeds, const int* position = nullptr, int splits = -1,
-                    bool may_be_short = false, bool first_pre_normalized = false) {
+                    bool may_be_short = false, bool first_pre_normalized = false, bool proposal = false) {
     if (splits < 0) splits = attention_splits(length);
     const bool to_f32 = shard_fp32;
     const bool fuse_norm = fuse_residual_norm();
     if (embeds != x)
       CUDA_CHECK(cudaMemcpyAsync(x, embeds, Block * H * sizeof(Bf), cudaMemcpyDeviceToDevice, s));
+#ifdef INGINE_HAS_MEGAKERNEL
+    if (persistent) {
+      persistent_forward(position, proposal);
+      return normed + H;
+    }
+#endif
     for (int i = 0; i < int(layers.size()); ++i) {
       layer_attn_partial(i, splits, position, to_f32, may_be_short, i == 0 ? first_pre_normalized : fuse_norm);
       if (tp_size > 1) reduce_partial(1u + 2u * i, to_f32);
@@ -2114,8 +2186,32 @@ const float* DFlash2Head::values() const { return static_cast<const float*>(impl
 
 DFlash2::DFlash2(const std::filesystem::path& path, cudaStream_t stream, bool nvfp4,
                  TpRuntime* tp, int tp_size, int tp_rank)
-    : impl_(std::make_unique<Impl>(path, stream, nvfp4, tp, tp_size, tp_rank)) {}
-DFlash2::~DFlash2() = default;
+    : impl_(std::make_unique<Impl>(path, stream, nvfp4, tp, tp_size, tp_rank)) {
+#ifdef INGINE_HAS_MEGAKERNEL
+  if (tp && !tp->agree(impl_->persistent, stream))
+    throw std::invalid_argument("TP ranks disagree on persistent draft selection");
+  if (tp && impl_->persistent) {
+    kernels::mega::create_domain(this, tp->layout, true);
+    impl_->domain = kernels::mega::domain_view(this);
+  }
+#endif
+}
+DFlash2::~DFlash2() {
+#ifdef INGINE_HAS_MEGAKERNEL
+  if (impl_->tp && impl_->persistent) {
+    cudaStreamSynchronize(impl_->s);
+    kernels::mega::destroy_domain(this);
+  }
+#endif
+}
+
+bool DFlash2::persistent_draft_enabled() const {
+#ifdef INGINE_HAS_MEGAKERNEL
+  return impl_->persistent;
+#else
+  return false;
+#endif
+}
 
 bool DFlash2::is_sharded() const { return impl_->tp != nullptr; }
 int DFlash2::block_size() const { return impl_->Block; }
@@ -2137,6 +2233,12 @@ void DFlash2::bind_head(head::Nvfp4Matrix matrix, const Bf* embed, const float* 
   d.small_head = small_head_enabled();
   d.top_values = d.allocate<float>(d.Proposals * 16);
   d.top_ids = d.allocate<int>(d.Proposals * 16);
+#ifdef INGINE_HAS_MEGAKERNEL
+  if (d.persistent) {
+    d.unary = d.allocate<float>(d.Proposals * rows);
+    return;
+  }
+#endif
   if (d.fused_head) {
     d.top_workspace = d.allocate<std::byte>(batch::head_topk16_nvfp4_workspace_bytes(d.Proposals, rows));
   } else if (d.small_head) {
@@ -2156,6 +2258,16 @@ void DFlash2::bind_sharded_head(DFlash2Head& head, const Bf* embed, const float*
   if (!d.dump_dir.empty())
     throw std::invalid_argument("DFlash2 oracle dump requires the full head");
   if (head.block_size() != d.Block) throw std::invalid_argument("DFlash2 head and checkpoint block sizes differ");
+#ifdef INGINE_HAS_MEGAKERNEL
+  if (d.persistent && d.tp) {
+    const auto& shard = *head.impl_;
+    d.local_head = shard.draft_head.matrix();
+    d.local_head_ids = shard.draft_head.token_ids();
+    d.local_raw_head = shard.fused;
+    d.top_values = static_cast<float*>(shard.top_values.p);
+    d.top_ids = static_cast<int*>(shard.top_ids.p);
+  }
+#endif
   d.sharded_head = &head;
   d.bind_embeddings(embed, embed_norm);
 }
@@ -2175,8 +2287,9 @@ void DFlash2::warmup() {
   d.profile.used = 0;
   propose(0, 0.f, 0, true);
 
-  // Capture one graph for each split count. GQA has a single split graph.
-  for (int length = AttentionTile - d.Block + 1; length < W; length += AttentionTile) {
+  // The persistent kernel reads the position on device for every attention shape.
+  const int warmup_limit = persistent_draft_enabled() ? 0 : W;
+  for (int length = AttentionTile - d.Block + 1; length < warmup_limit; length += AttentionTile) {
     d.commit(static_cast<const Bf*>(taps.p), length - d.length, d.length, false);
     propose(0, 0.f, 0, true);
     if (length == AttentionTile - d.Block + 1 && supports_device_loop() &&
@@ -2265,23 +2378,30 @@ void DFlash2::launch_proposal(int max_position, bool may_be_short) {
       convert<<<d.Block * H / Threads, Threads, 0, d.s>>>(d.embed_output, d.embeddings, d.Block * H);
     }
     d.profile.end();
-    const auto* hidden = d.forward(d.fused_embed ? d.x : d.embeddings, position, splits, may_be_short, d.fused_embed);
+    const auto* hidden = d.forward(d.fused_embed ? d.x : d.embeddings, position, splits, may_be_short, d.fused_embed, true);
     if (in_graph_sharded_head) {
       // Replicated hidden state across ranks: skip hidden broadcast and capture the sharded
       // head + candidate allgather (+ rank-0 selector) right inside the CUDA graph.
+#ifdef INGINE_HAS_MEGAKERNEL
+      if (d.persistent) {
+        if (d.tp_rank == 0) d.select(d.top_ids, d.top_values, d.anchor_dev, true);
+        return;
+      }
+#endif
       propose_sharded_head(hidden, true);
       return;
     }
     if (d.sharded_head || !d.target_head.codes) return;
     d.profile.begin(DraftProfile::Head);
-    d.project_head(hidden);
+    if (!persistent_draft_enabled()) d.project_head(hidden);
     d.profile.end();
     d.profile.begin(DraftProfile::Selector);
     d.select(d.top_ids, d.top_values, d.anchor_dev, true);
     d.profile.end();
   };
   if (d.device_position && d.warmed) {
-    const int graph_index = may_be_short ? MaxSplits + 1 : (d.gqa && splits ? 1 : splits);
+    const int graph_index = persistent_draft_enabled() ? 0 :
+        (may_be_short ? MaxSplits + 1 : (d.gqa && splits ? 1 : splits));
     auto& graph = d.graphs[graph_index];
     if (!graph) {
       d.profile.capturing = true;

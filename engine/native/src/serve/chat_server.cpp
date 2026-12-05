@@ -2,6 +2,7 @@
 
 #include "engine/log.h"
 #include "serve/http_transport.h"
+#include "serve/sse_coalescer.h"
 
 #include <spdlog/spdlog.h>
 
@@ -375,12 +376,15 @@ void ChatServer::complete(const httplib::Request& req, httplib::Response& res, C
         Exchange& x = *state->x;
         SseTransport transport(sink, state->cancelled);
         try {
+          SseCoalescer coalescer(256);
+          auto emit = [&](const text::Delta& d) {
+            transport.write(sse(dump(chunk(x, model_id_, delta_json(d), std::nullopt))));
+          };
           transport.write(sse(dump(chunk(x, model_id_, Json{{"role", "assistant"}, {"content", ""}}, std::nullopt))));
           pump(x, [&] { return transport.poll(); },
                [&](std::vector<text::Delta>& deltas) {
-                 for (const text::Delta& d : text::merge_deltas(deltas)) {
-                   transport.write(sse(dump(chunk(x, model_id_, delta_json(d), std::nullopt))));
-                 }
+                 for (const text::Delta& d : deltas) coalescer.push(d, emit);
+                 coalescer.flush(emit);
                });
         } catch (const ClientDisconnected&) {
           scheduler_.withdraw(x.job);

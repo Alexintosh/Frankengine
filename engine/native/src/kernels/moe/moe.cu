@@ -753,6 +753,59 @@ moe_down_wide(const __nv_bfloat16* act, const int* idx, const float* wts,
     }
 }
 
+#if defined(INGINE_BUILD_SM100_DECODE_MOE)
+// Each warp reduces one token across 32 adjacent channels. Keep the rounded
+// inputs in shared memory so every token sees the original three state rows.
+template <bool Wide>
+__global__ void moe_down_combine_conv(const float* dots, const int* idx, const float* wts, int M,
+                                      const float* conv_w, float* state, float* out, float* hist) {
+    constexpr int lanes = 32;
+    const int tid = threadIdx.x, lane = tid % lanes, warp = tid / lanes;
+    const int ch = blockIdx.x * lanes + lane;
+    __shared__ float window[WideM + 3][lanes];
+    __shared__ int order[WideM * TOPK];
+    pdl_wait();
+    pdl_trigger();
+    if constexpr (Wide) {
+        // moe_down_wide visits experts in order of first appearance across the batch.
+        __shared__ int experts[WideM * TOPK];
+        const int slots = M * TOPK;
+        const int expert = tid < slots ? ld_dep(idx + tid) : -1;
+        experts[tid] = expert;
+        __syncthreads();
+        int first = 0;
+        while (first < tid && experts[first] != expert) ++first;
+        int rank = 0;
+#pragma unroll
+        for (int k = 0; k < TOPK; ++k) {
+            const int other = __shfl_sync(0xffffffffu, first, k, TOPK);
+            rank += other < first || (other == first && k < tid % TOPK);
+        }
+        order[tid / TOPK * TOPK + rank] = tid;
+        __syncthreads();
+    }
+    if (warp < 3) window[warp][lane] = ld_dep(state + warp * H + ch);
+    for (int t = warp; t < M; t += 4) {
+        float sum = 0.f;
+#pragma unroll
+        for (int k = 0; k < TOPK; ++k) {
+            const int sl = Wide ? order[t * TOPK + k] : t * TOPK + k;
+            const float dot = bf16_round(ld_dep(dots + sl * H + ch));
+            sum = __fadd_rn(sum, __fmul_rn(ld_dep(wts + sl), dot));
+        }
+        window[t + 3][lane] = bf16_round(sum);
+    }
+    __syncthreads();
+    const float4 cw = reinterpret_cast<const float4*>(conv_w)[ch];
+    for (int t = warp; t < M; t += 4) {
+        const float ext[4] = {window[t][lane], window[t + 1][lane], window[t + 2][lane], window[t + 3][lane]};
+        out[t * H + ch] = residual_conv<true>(cw, ext);
+        if (hist) hist[t * H + ch] = ext[3];
+    }
+    if (warp < 3) state[warp * H + ch] = window[M + warp][lane];
+}
+#endif
+
 __global__ void moe_down_combine(const float4* dots, const float* wts, float4* fp32, __nv_bfloat16* bf16) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= H / 4) return;
@@ -805,6 +858,14 @@ void moe_up(const __nv_bfloat16* x, int M, const int* idx, const void* w13, cons
     require(fmt == Format::MXFP8 || w13_factor, "NVFP4 experts need a factor tensor");
     const bool nv = fmt == Format::NVFP4;
     require(intermediate > 0 && intermediate <= I && intermediate % 8 == 0, "moe_up: invalid width");
+#if defined(INGINE_BUILD_SM100_DECODE_MOE)
+    if (sm100::enabled()) {
+        sm100::run(sm100::Mode::Up, fmt,
+                   {x, idx, static_cast<const uint8_t*>(w13), static_cast<const uint8_t*>(w13_scale),
+                    w13_factor, M, intermediate, out}, pdl, stream);
+        return;
+    }
+#endif
     const dim3 grid(2 * intermediate / TILE, M * TOPK);
     if (M > MAXM) {
         launch(nv ? moe_wide_experts<0, H, true> : moe_wide_experts<1, H, true>, grid, UP_WARPS * 32,
@@ -819,11 +880,21 @@ void moe_up(const __nv_bfloat16* x, int M, const int* idx, const void* w13, cons
 
 void moe_down(const __nv_bfloat16* act, int M, const int* idx, const float* wts, const void* w2,
               const void* w2_scale, const float* w2_factor, Format fmt, const float* conv_w, float* conv_state,
-              float* out, float* conv_hist, bool pdl, cudaStream_t stream) {
+              float* out, float* conv_hist, bool pdl, cudaStream_t stream, float* workspace) {
     require(M >= 1 && M <= WideM, "M must be in 1..16");
     require(act && idx && wts && w2 && w2_scale && conv_w && conv_state && out, "moe_down: null argument");
     require(fmt == Format::MXFP8 || w2_factor, "NVFP4 experts need a factor tensor");
     const bool nv = fmt == Format::NVFP4;
+#if defined(INGINE_BUILD_SM100_DECODE_MOE)
+    if (workspace && sm100::enabled()) {
+        sm100::run(sm100::Mode::Dots, fmt,
+                   {act, idx, static_cast<const uint8_t*>(w2), static_cast<const uint8_t*>(w2_scale),
+                    w2_factor, M, I, nullptr, workspace}, pdl, stream);
+        launch(M > MAXM ? moe_down_combine_conv<true> : moe_down_combine_conv<false>, dim3(H / 32),
+               128, pdl, stream, workspace, idx, wts, M, conv_w, conv_state, out, conv_hist);
+        return;
+    }
+#endif
     if (M > MAXM) {
         launch(nv ? moe_down_wide<0, I, false> : moe_down_wide<1, I, false>, dim3(H / TILE),
                down_groups<I> * 32, pdl, stream, act, idx, wts, static_cast<const uint8_t*>(w2),
@@ -844,9 +915,21 @@ void moe_down_partial(const __nv_bfloat16* act, int M, const int* idx, const flo
     require(act && idx && wts && w2 && w2_scale && (out_bf16 || out_f32 || expert_dots), "moe_down_partial: null argument");
     require(fmt == Format::MXFP8 || w2_factor, "NVFP4 experts need a factor tensor");
     const bool nv = fmt == Format::NVFP4;
+#if defined(INGINE_BUILD_SM100_DECODE_MOE)
+    const bool native = sm100::enabled();
+#else
+    constexpr bool native = false;
+#endif
     auto go = [&]<int K>() {
-        if (K != I && M >= 2 && workspace) {
+        if (workspace && (native || (K != I && M >= 2))) {
             auto* dots = expert_dots ? expert_dots : workspace;
+#if defined(INGINE_BUILD_SM100_DECODE_MOE)
+            if (native) {
+                sm100::run(sm100::Mode::Dots, fmt,
+                           {act, idx, static_cast<const uint8_t*>(w2), static_cast<const uint8_t*>(w2_scale),
+                            w2_factor, M, K, nullptr, dots}, pdl, stream);
+            } else
+#endif
             if (M > MAXM) {
                 launch(nv ? moe_wide_experts<0, K, false> : moe_wide_experts<1, K, false>,
                        dim3(H / TILE, M * TOPK), down_groups<K> * 32, pdl, stream, act, idx,
@@ -865,6 +948,14 @@ void moe_down_partial(const __nv_bfloat16* act, int M, const int* idx, const flo
             }
             return;
         }
+#if defined(INGINE_BUILD_SM100_DECODE_MOE)
+        if (native) {
+            sm100::run(sm100::Mode::Partial, fmt,
+                       {act, idx, static_cast<const uint8_t*>(w2), static_cast<const uint8_t*>(w2_scale),
+                        w2_factor, M, K, out_bf16, expert_dots, wts, out_f32}, pdl, stream);
+            return;
+        }
+#endif
         if (M > MAXM) {
             launch(nv ? moe_down_wide<0, K, true> : moe_down_wide<1, K, true>, dim3(H / TILE),
                    down_groups<K> * 32, pdl, stream, act, idx, wts, static_cast<const uint8_t*>(w2),

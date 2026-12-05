@@ -19,3 +19,11 @@ ingine_add_test(NAME kernels_batch_reject_tp2 SOURCES test_batch_reject_tp2.cpp
 
 ingine_add_test(NAME kernels_tcgen05_desc SOURCES test_tcgen05_desc.cpp
   LIBS ingine_kernels_common TIMEOUT 30)
+
+ingine_add_test(NAME bench_sm100_persistent SOURCES bench_sm100_persistent.cu
+  LIBS ingine_kernels_common CUDA::cudart ARGS --mode all --iters 4 --verify GPU TIMEOUT 300)
+
+ingine_add_test(NAME kernels_megakernel SOURCES test_megakernel.cpp
+  LIBS ingine_model ingine_serve GPU MODEL TIMEOUT 900)
+add_test(NAME kernels_megakernel_host COMMAND kernels_megakernel --host-only)
+set_tests_properties(kernels_megakernel_host PROPERTIES TIMEOUT 30)

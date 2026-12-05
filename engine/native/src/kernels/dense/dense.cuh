@@ -2,15 +2,89 @@
 // Ported from engine/csrc/dense/dense.cuh.
 #pragma once
 
+#include "kernels/common/l2.cuh"
+
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <stdint.h>
 
+#include <cstdlib>
+#include <stdexcept>
+#include <string_view>
+
 namespace ingine::kernels::dense {
 
 constexpr int H = 2304;
 constexpr float EPS = 1e-6f;
+
+// The device compilation target resolves Auto, including in a multi-architecture binary.
+enum class WeightLoad { Auto, Narrow, Wide };
+
+inline WeightLoad wide_weight_load(const void* weights, size_t row_bytes) {
+  static const WeightLoad mode = [] {
+    const char* env = std::getenv("INGINE_SM100_LD256");
+    const std::string_view value = env ? env : "";
+    if (value.empty() || value == "auto") return WeightLoad::Auto;
+    if (value == "1") return WeightLoad::Wide;
+    if (value == "0") return WeightLoad::Narrow;
+    throw std::invalid_argument("INGINE_SM100_LD256 must be auto, 1 or 0");
+  }();
+  return ((reinterpret_cast<uintptr_t>(weights) | row_bytes) & 31) ? WeightLoad::Narrow : mode;
+}
+
+__device__ __forceinline__ bool use_ld256(WeightLoad mode) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1200
+  return mode != WeightLoad::Narrow;
+#else
+  return false;
+#endif
+}
+
+struct WeightPair { uint4 lo, hi; };
+
+// p has at least 16-byte alignment. The fallback covers offsets into aligned allocations.
+template <l2::Evict E, bool Aligned = false>
+__device__ __forceinline__ WeightPair ld_global_256_nc_na(const uint8_t* p, uint64_t policy) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1200
+  if (Aligned || !(reinterpret_cast<uintptr_t>(p) & 31)) {
+    WeightPair v;
+    if constexpr (l2::hinted<E>) {
+      asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8], %9;"
+                   : "=r"(v.lo.x), "=r"(v.lo.y), "=r"(v.lo.z), "=r"(v.lo.w),
+                     "=r"(v.hi.x), "=r"(v.hi.y), "=r"(v.hi.z), "=r"(v.hi.w) : "l"(p), "l"(policy));
+    } else {
+      asm volatile("ld.global.nc.L1::no_allocate.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+                   : "=r"(v.lo.x), "=r"(v.lo.y), "=r"(v.lo.z), "=r"(v.lo.w),
+                     "=r"(v.hi.x), "=r"(v.hi.y), "=r"(v.hi.z), "=r"(v.hi.w) : "l"(p));
+    }
+    return v;
+  }
+#endif
+  return {l2::ld_stream<E>(p, policy), l2::ld_stream<E>(p + 16, policy)};
+}
+
+// The launch checked both the base and stride. All K slices start on 32-byte boundaries.
+template <l2::Evict E>
+__device__ __forceinline__ WeightPair load_mma_rows(const uint8_t* a, const uint8_t* b, int offset,
+                                                    bool live_a, bool live_b, uint64_t policy) {
+  const bool odd = threadIdx.x & 1;
+  if (odd ? live_b : live_a)
+    return ld_global_256_nc_na<E, true>((odd ? b : a) + (offset & ~31), policy);
+  return {};
+}
+
+// Even lanes fetched two fragments from row A, odd lanes from row B. Exchange the
+// inner fragments after the PDL wait to recover the original MMA lane and K order.
+__device__ __forceinline__ WeightPair unpack_mma_rows(WeightPair v) {
+  const bool odd = threadIdx.x & 1;
+  uint4 exchange = odd ? v.lo : v.hi;
+  exchange.x = __shfl_xor_sync(0xffffffffu, exchange.x, 1);
+  exchange.y = __shfl_xor_sync(0xffffffffu, exchange.y, 1);
+  exchange.z = __shfl_xor_sync(0xffffffffu, exchange.z, 1);
+  exchange.w = __shfl_xor_sync(0xffffffffu, exchange.w, 1);
+  return {odd ? exchange : v.lo, odd ? v.hi : exchange};
+}
 
 // 16-byte load of activations (L1 cached: every row of a block re-reads the same vector). A coherent,
 // volatile load, not ld.global.nc: activations are written by the preceding kernel, and with programmatic

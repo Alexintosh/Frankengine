@@ -1,0 +1,12 @@
+add_library(ingine_kernels_megakernel STATIC megakernel_verify.cu megakernel_draft.cu)
+ingine_cuda_target(ingine_kernels_megakernel)
+ingine_internal_includes(ingine_kernels_megakernel)
+target_include_directories(ingine_kernels_megakernel PUBLIC ${PROJECT_SOURCE_DIR}/src)
+target_compile_definitions(ingine_kernels_megakernel INTERFACE INGINE_HAS_MEGAKERNEL=1)
+target_link_libraries(ingine_kernels_megakernel PUBLIC ingine_core CUDA::cudart)
+if(TARGET inkling_comm::inkling_comm AND EXISTS "${INKLING_COMM_SOURCE_DIR}/src/intra_node_backend.h")
+  target_include_directories(ingine_kernels_megakernel PRIVATE "${INKLING_COMM_SOURCE_DIR}/src")
+  target_compile_definitions(ingine_kernels_megakernel PRIVATE INGINE_MEGAKERNEL_NVLS=1)
+  target_link_libraries(ingine_kernels_megakernel PRIVATE inkling_comm::inkling_comm CUDA::cuda_driver)
+endif()
+

@@ -22,7 +22,7 @@
 // M activations, which made M = 8 instruction-bound (FP8 proj lost 20-40%; staging the activations in
 // shared memory or giving each lane two rows was measured and did not help: both raise register or
 // shared-memory pressure and cut occupancy). Instead each warp runs mma.m16n8k16 (BF16 x BF16 -> FP32):
-// A = 16 weight rows, B = the activations of up to 8 tokens (N = 8 = max M),
+// A = 16 weight rows, B = eight token columns (two B fragments per A tile for wide Wproj/Wo),
 // so one instruction does 16 x 8 x 16 multiply-adds with FP32 accumulation, exact BF16 products as on the
 // CUDA-core path. The reduction order over k is free, so the fragments are fed straight from coalesced
 // loads: lane (g, t) loads columns [c + CPL t, +CPL) of rows g and g + 8 (CPL = 8 for BF16, 16 for FP8
@@ -105,7 +105,7 @@ struct WeightStream {
 
 template <int K, bool L2Only = false, int N>
 __device__ __forceinline__ void add_pico12_outliers(const uint32_t* entries, uint32_t begin, uint32_t end,
-                                                   const __nv_bfloat16* x, float (&acc)[N]) {
+                                                   const __nv_bfloat16* x, float (&acc)[N], int tokens = N) {
   static_assert(K <= pico12::kCompactCols);
   for (uint32_t i = begin; i < end; ++i) {
     const uint32_t entry = __ldg(entries + i);
@@ -113,6 +113,7 @@ __device__ __forceinline__ void add_pico12_outliers(const uint32_t* entries, uin
     const unsigned col = entry & 0xffffu;
 #pragma unroll
     for (int m = 0; m < N; ++m) {
+      if (m >= tokens) continue;
       unsigned short activation;
       const auto* xm = x + size_t(m) * K + col;
       // Use coherent loads after the PDL wait. Deferred rows bypass L1 across graph replays.
@@ -127,14 +128,14 @@ __device__ __forceinline__ void add_pico12_outliers(const uint32_t* entries, uin
 
 template <int K, int N>
 __device__ __forceinline__ void add_pico12_outliers(const pico12::DeviceView& pico, int row,
-                                                   const __nv_bfloat16* x, float (&acc)[N]) {
+                                                   const __nv_bfloat16* x, float (&acc)[N], int tokens = N) {
   const uint32_t begin = __ldg(pico.row_ptr + row), end = __ldg(pico.row_ptr + size_t(row) + 1);
-  add_pico12_outliers<K>(pico.entries, begin, end, x, acc);
+  add_pico12_outliers<K>(pico.entries, begin, end, x, acc, tokens);
 }
 
 template <int M>
 struct ProjEpi {
-  static constexpr int kInputs = 3;
+  enum : int { kInputs = 3 };
   static constexpr bool kScatter = true;
   const __nv_bfloat16* xin;  // [3, M, H]
   const int* segments;       // [S, 3]
@@ -155,21 +156,14 @@ struct ProjEpi {
   }
 };
 
-// A subrange of [3, tokens, H] still uses the original distance between inputs.
-template <int M>
-struct StridedProjEpi : ProjEpi<M> {
-  int tokens;
-  __device__ const __nv_bfloat16* x_of(int i) const { return this->xin + size_t(i) * tokens * H; }
-};
-
 __device__ __forceinline__ float head_score(float v) {
   return tanhf(round_bf16(v) / 30.f) * 30.f;
 }
 
 template <int M>
 struct HeadEpi {
-  static constexpr bool head_output = true;
-  static constexpr int kInputs = 1;
+  enum : bool { head_output = true };
+  enum : int { kInputs = 1 };
   static constexpr bool kScatter = true;
   const __nv_bfloat16* x;
   int V;
@@ -186,7 +180,7 @@ struct HeadEpi {
 // partial tile. Only tile scheduling and the reduction of finished scores are different.
 template <int M>
 struct SelectHeadEpi {
-  static constexpr int kInputs = 1;
+  enum : int { kInputs = 1 };
   static constexpr bool kScatter = true;
   const __nv_bfloat16* x;
   HeadTiles selection;
@@ -222,7 +216,7 @@ struct ShiftedSelectHeadEpi : SelectHeadEpi<M> {
 // plain GEMV (drafter): one input x [M, K] (row stride K), out [M, R] = bf16(w . x)
 template <int M>
 struct GemvEpi {
-  static constexpr int kInputs = 1;
+  enum : int { kInputs = 1 };
   static constexpr bool kScatter = true;
   const __nv_bfloat16* x;
   int R;
@@ -237,7 +231,7 @@ struct GemvEpi {
 
 template <int M>
 struct RawEpi {
-  static constexpr int kInputs = 1;
+  enum : int { kInputs = 1 };
   static constexpr bool kScatter = true;
   const __nv_bfloat16* x;
   float* out;
@@ -264,7 +258,7 @@ __device__ __forceinline__ void store_scatter(const Epi& epi, const pico12::Devi
 // The DFlash2 projection has a variable output width. Keep it separate from
 // the fixed-stride target convolution projection used in verify graphs.
 struct DFlash2Epi {
-  static constexpr int kInputs = 1;
+  enum : int { kInputs = 1 };
   static constexpr bool kScatter = true;
   const __nv_bfloat16* x;
   __nv_bfloat16* out;
@@ -277,7 +271,7 @@ struct DFlash2Epi {
 };
 
 struct DFlash2F32Epi {
-  static constexpr int kInputs = 1;
+  enum : int { kInputs = 1 };
   static constexpr bool kScatter = true;
   const __nv_bfloat16* x;
   float* out;
@@ -339,7 +333,7 @@ __global__ void conv_epilogue_batch_kernel(const float* x, const __nv_bfloat16* 
 
 template <int M>
 struct ConvEpi {
-  static constexpr int kInputs = 1;
+  enum : int { kInputs = 1 };
   static constexpr bool kScatter = false;  // the conv of token m needs y of tokens m-3 .. m
   const __nv_bfloat16* x;  // [M, 3072]
   const float* conv_w;     // [H, 4], tap 3 = current token
@@ -382,6 +376,37 @@ struct ConvEpi {
     for (int m = 0; m < M; ++m) token<Hoist>(c, m, ext, taps);
 #pragma unroll
     for (int j = 0; j < 3; ++j) state[j * H + c] = ext[M + j];
+  }
+};
+
+// A single two-fragment specialization handles all verify widths above eight.
+template <class Base>
+struct WideEpi : Base {
+  int tokens;
+  WeightLoad load;
+  __device__ const __nv_bfloat16* x_of(int i) const {
+    if constexpr (Base::kInputs == 3) return this->xin + size_t(i) * tokens * H;
+    else return Base::x_of(i);
+  }
+  template <bool Hoist>
+  __device__ void store_row(int c, const float (&acc)[16], const float4& taps) const {
+    const float4 cw = Hoist ? taps : __ldg(reinterpret_cast<const float4*>(this->conv_w) + c);
+    float a = this->state[c], b = this->state[H + c], d = this->state[2 * H + c];
+#pragma unroll
+    for (int m = 0; m < 16; ++m) {
+      if (m < tokens) {
+        const float cur = round_bf16(acc[m]);
+        const float ext[4] = {a, b, d, cur};
+        this->out[size_t(m) * H + c] = residual_conv<false>(cw, ext);
+        if (this->hist) this->hist[size_t(m) * H + c] = cur;
+        a = b;
+        b = d;
+        d = cur;
+      }
+    }
+    this->state[c] = a;
+    this->state[H + c] = b;
+    this->state[2 * H + c] = d;
   }
 };
 
@@ -484,7 +509,8 @@ __device__ __forceinline__ void mma_bf16(float (&c)[4], uint32_t a0, uint32_t a1
 // 2 E4M3 (low 16 bits of u) -> BF16x2, exact: one instruction (cvt.rn.bf16x2.e4m3x2; through FP16 and
 // FP32 it took four, 16 per mma)
 __device__ __forceinline__ uint32_t e4m3x2_to_bf16x2(uint32_t u) {
-#if defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 1))
+#if defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && (__CUDA_ARCH_FAMILY_SPECIFIC__ >= 1000) && \
+    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2))
   uint32_t r;
   asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(r) : "h"(static_cast<unsigned short>(u)));
   return r;
@@ -511,7 +537,7 @@ __device__ __forceinline__ uint32_t e4m3x2_to_bf16x2(uint32_t u) {
 template <bool FP8, int K, int M, int SPLITK, int U, class Epi, PicoMode PICO = PicoMode::none, bool Hoist = false>
 __device__ __forceinline__ void gemv_mma_tile(const uint8_t* w, const float* w_scale, int rows,
                                               uint32_t zero, const Epi& epi, const pico12::DeviceView& pico,
-                                              int tile, float (&cs)[SPLITK][16][8]) {
+                                              int tile, float (&cs)[SPLITK][16][M > 8 ? 16 : 8]) {
   constexpr bool PACKED = PICO != PicoMode::none;
   constexpr bool PACKED_MMA = packed_mma<PICO>;
   using Weights = WeightStream<K, FP8, PACKED, PACKED_MMA>;
@@ -521,6 +547,7 @@ __device__ __forceinline__ void gemv_mma_tile(const uint8_t* w, const float* w_s
   constexpr int KS = K / SPLITK;     // columns per warp
   static_assert(K % SPLITK == 0 && KS % (SPAN * U) == 0, "K slice must split into unrolled steps");
   constexpr int NJ = KS / SPAN;
+  static_assert(M <= 8 || PACKED || (KS * (FP8 ? 1 : 2)) % 32 == 0);
 
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   const int r0 = tile * 16;
@@ -546,7 +573,10 @@ __device__ __forceinline__ void gemv_mma_tile(const uint8_t* w, const float* w_s
     const int r = threadIdx.x;
     if (r < 16 && r0 + r < rows) taps = __ldg(reinterpret_cast<const float4*>(epi.conv_w) + r0 + r);
   }
-  float c[4] = {0.f, 0.f, 0.f, 0.f};
+  int tokens = M;
+  if constexpr (M > 8) tokens = epi.tokens;
+  float c[4] = {};
+  [[maybe_unused]] float c_hi[4] = {};
   bool waited = false;
   const std::uint64_t wpol = l2::policy<WEIGHT_L2>();
   auto pass = [&]<bool Uniform = false>(int cur) {
@@ -567,6 +597,14 @@ __device__ __forceinline__ void gemv_mma_tile(const uint8_t* w, const float* w_s
 #pragma unroll
       for (int u = 0; u < U; ++u) {
         const int col = c0 + (jb + u) * SPAN;
+        if constexpr (M > 8 && !PACKED) {
+          if (use_ld256(epi.load)) {
+            const auto v = load_mma_rows<WEIGHT_L2>(wa, wb, col * (FP8 ? 1 : 2), la, lb, wpol);
+            A[u] = v.lo;
+            B[u] = v.hi;
+            continue;
+          }
+        }
         if constexpr (Uniform || (PACKED_MMA && Epi::kInputs == 1 && !selected)) {
           // Single-input tails may read row zero. Their accumulators are discarded.
           A[u] = Weights::load(wa, col, wpol);
@@ -581,7 +619,7 @@ __device__ __forceinline__ void gemv_mma_tile(const uint8_t* w, const float* w_s
         if constexpr (!(Hoist && requires { Epi::head_output; })) pdl_trigger();
         waited = true;
       }
-      if constexpr (!PACKED_MMA) {
+      if constexpr (!PACKED_MMA && M <= 8) {
 #pragma unroll
         for (int u = 0; u < U; ++u) {
           const int col = c0 + (jb + u) * SPAN;
@@ -593,7 +631,7 @@ __device__ __forceinline__ void gemv_mma_tile(const uint8_t* w, const float* w_s
 #pragma unroll
       for (int u = 0; u < U; ++u) {
         dep ^= Weights::dependency(A[u]) ^ Weights::dependency(B[u]);
-        if constexpr (!PACKED_MMA) {
+        if constexpr (!PACKED_MMA && M <= 8) {
 #pragma unroll
           for (int h = 0; h < CPL / 8; ++h) dep ^= X[u][h].x;
         }
@@ -601,45 +639,90 @@ __device__ __forceinline__ void gemv_mma_tile(const uint8_t* w, const float* w_s
       dep &= zero;
 #pragma unroll
       for (int u = 0; u < U; ++u) {
-        if constexpr (FP8) {
-          // 16 columns = 4 k-steps of 4 columns (2 k-pairs) each
-          const uint32_t aw[4] = {A[u].x, A[u].y, A[u].z, A[u].w}, bw[4] = {B[u].x, B[u].y, B[u].z, B[u].w};
-          const uint32_t xw[8] = {X[u][0].x, X[u][0].y, X[u][0].z, X[u][0].w,
-                                  X[u][1].x, X[u][1].y, X[u][1].z, X[u][1].w};
+        if constexpr (M <= 8) {
+          if constexpr (FP8) {
+            // 16 columns = 4 k-steps of 4 columns (2 k-pairs) each
+            const uint32_t aw[4] = {A[u].x, A[u].y, A[u].z, A[u].w}, bw[4] = {B[u].x, B[u].y, B[u].z, B[u].w};
+            const uint32_t xw[8] = {X[u][0].x, X[u][0].y, X[u][0].z, X[u][0].w,
+                                    X[u][1].x, X[u][1].y, X[u][1].z, X[u][1].w};
 #pragma unroll
-          for (int s = 0; s < 4; ++s)
-            mma_bf16(c, e4m3x2_to_bf16x2(aw[s]), e4m3x2_to_bf16x2(bw[s]), e4m3x2_to_bf16x2(aw[s] >> 16),
-                     e4m3x2_to_bf16x2(bw[s] >> 16), xw[2 * s] ^ dep, xw[2 * s + 1]);
-        } else if constexpr (PACKED_MMA) {
-          const uint4 as = A[u].bf_low, bs = B[u].bf_low;
-          const uint32_t aw[4] = {as.x, as.y, as.z, as.w}, bw[4] = {bs.x, bs.y, bs.z, bs.w};
-          const uint32_t ae[2] = {A[u].codes.x, A[u].codes.y}, be[2] = {B[u].codes.x, B[u].codes.y};
-          const int col = c0 + (jb + u) * SPAN;
+            for (int s = 0; s < 4; ++s)
+              mma_bf16(c, e4m3x2_to_bf16x2(aw[s]), e4m3x2_to_bf16x2(bw[s]), e4m3x2_to_bf16x2(aw[s] >> 16),
+                       e4m3x2_to_bf16x2(bw[s] >> 16), xw[2 * s] ^ dep, xw[2 * s + 1]);
+          } else if constexpr (PACKED_MMA) {
+            const uint4 as = A[u].bf_low, bs = B[u].bf_low;
+            const uint32_t aw[4] = {as.x, as.y, as.z, as.w}, bw[4] = {bs.x, bs.y, bs.z, bs.w};
+            const uint32_t ae[2] = {A[u].codes.x, A[u].codes.y}, be[2] = {B[u].codes.x, B[u].codes.y};
+            const int col = c0 + (jb + u) * SPAN;
 #pragma unroll
-          for (int h = 0; h < 2; ++h) {
-            // Lanes for unused tokens can read token zero and discard those outputs.
-            const uint4 x = ld_act(xg + col + 8 * h);
-            const uint2 al = pico12::decode4(pico, aw[2 * h], ae[h], ma);
-            const uint2 bl = pico12::decode4(pico, bw[2 * h], be[h], mb);
-            mma_bf16(c, al.x, bl.x, al.y, bl.y, x.x ^ dep, x.y);
-            const uint2 ah = pico12::decode4(pico, aw[2 * h + 1], ae[h] >> 16, ma);
-            const uint2 bh = pico12::decode4(pico, bw[2 * h + 1], be[h] >> 16, mb);
-            mma_bf16(c, ah.x, bh.x, ah.y, bh.y, x.z ^ dep, x.w);
+            for (int h = 0; h < 2; ++h) {
+              // Lanes for unused tokens can read token zero and discard those outputs.
+              const uint4 x = ld_act(xg + col + 8 * h);
+              const uint2 al = pico12::decode4(pico, aw[2 * h], ae[h], ma);
+              const uint2 bl = pico12::decode4(pico, bw[2 * h], be[h], mb);
+              mma_bf16(c, al.x, bl.x, al.y, bl.y, x.x ^ dep, x.y);
+              const uint2 ah = pico12::decode4(pico, aw[2 * h + 1], ae[h] >> 16, ma);
+              const uint2 bh = pico12::decode4(pico, bw[2 * h + 1], be[h] >> 16, mb);
+              mma_bf16(c, ah.x, bh.x, ah.y, bh.y, x.z ^ dep, x.w);
+            }
+          } else {
+            [[maybe_unused]] const int col = c0 + (jb + u) * SPAN;
+            auto decode = [&](Chunk chunk, int row, bool live) {
+              if constexpr (PACKED) {
+                if (!live) return uint4{};
+                if constexpr (PICO == PicoMode::exact_sparse) return pico12::restore8<false>(chunk, pico, row, col);
+                else return pico12::decode8(chunk, pico);
+              } else {
+                return chunk;
+              }
+            };
+            const uint4 a = decode(A[u], row_a, la), b = decode(B[u], row_b, lb);
+            mma_bf16(c, a.x, b.x, a.y, b.y, X[u][0].x ^ dep, X[u][0].y);
+            mma_bf16(c, a.z, b.z, a.w, b.w, X[u][0].z ^ dep, X[u][0].w);
           }
         } else {
-          [[maybe_unused]] const int col = c0 + (jb + u) * SPAN;
-          auto decode = [&](Chunk chunk, int row, bool live) {
-            if constexpr (PACKED) {
-              if (!live) return uint4{};
-              if constexpr (PICO == PicoMode::exact_sparse) return pico12::restore8<false>(chunk, pico, row, col);
-              else return pico12::decode8(chunk, pico);
-            } else {
-              return chunk;
+          const int col = c0 + (jb + u) * SPAN;
+          if constexpr (!PACKED) {
+            if (use_ld256(epi.load)) {
+              const auto v = unpack_mma_rows({A[u], B[u]});
+              A[u] = v.lo;
+              B[u] = v.hi;
             }
+          }
+          // Convert each pair of weight fragments once and feed both N=8 accumulators.
+          auto accumulate = [&](uint4 a, uint4 b, int h) {
+            const uint4 x = ld_act(xg + col + h * 8);
+            const uint4 y = g + 8 < tokens ? ld_act(xg + 8 * K + col + h * 8) : uint4{};
+            mma_bf16(c, a.x, b.x, a.y, b.y, x.x ^ dep, x.y);
+            mma_bf16(c_hi, a.x, b.x, a.y, b.y, y.x ^ dep, y.y);
+            mma_bf16(c, a.z, b.z, a.w, b.w, x.z ^ dep, x.w);
+            mma_bf16(c_hi, a.z, b.z, a.w, b.w, y.z ^ dep, y.w);
           };
-          const uint4 a = decode(A[u], row_a, la), b = decode(B[u], row_b, lb);
-          mma_bf16(c, a.x, b.x, a.y, b.y, X[u][0].x ^ dep, X[u][0].y);
-          mma_bf16(c, a.z, b.z, a.w, b.w, X[u][0].z ^ dep, X[u][0].w);
+          if constexpr (FP8) {
+            auto unpack = [](uint32_t lo, uint32_t hi) {
+              return make_uint4(e4m3x2_to_bf16x2(lo), e4m3x2_to_bf16x2(lo >> 16),
+                                e4m3x2_to_bf16x2(hi), e4m3x2_to_bf16x2(hi >> 16));
+            };
+            accumulate(unpack(A[u].x, A[u].y), unpack(B[u].x, B[u].y), 0);
+            accumulate(unpack(A[u].z, A[u].w), unpack(B[u].z, B[u].w), 1);
+          } else if constexpr (PACKED_MMA) {
+            auto unpack = [&](uint32_t lo, uint32_t hi, uint32_t code, uint32_t mask) {
+              const uint2 l = pico12::decode4(pico, lo, code, mask);
+              const uint2 h = pico12::decode4(pico, hi, code >> 16, mask);
+              return make_uint4(l.x, l.y, h.x, h.y);
+            };
+            const uint4 a = A[u].bf_low, b = B[u].bf_low;
+            accumulate(unpack(a.x, a.y, A[u].codes.x, ma), unpack(b.x, b.y, B[u].codes.x, mb), 0);
+            accumulate(unpack(a.z, a.w, A[u].codes.y, ma), unpack(b.z, b.w, B[u].codes.y, mb), 1);
+          } else {
+            auto decode = [&](Chunk chunk, int row, bool live) {
+              if constexpr (!PACKED) return chunk;
+              else if (!live) return uint4{};
+              else if constexpr (PICO == PicoMode::exact_sparse) return pico12::restore8<false>(chunk, pico, row, col);
+              else return pico12::decode8(chunk, pico);
+            };
+            accumulate(decode(A[u], row_a, la), decode(B[u], row_b, lb), 0);
+          }
         }
       }
     }
@@ -668,6 +751,12 @@ __device__ __forceinline__ void gemv_mma_tile(const uint8_t* w, const float* w_s
   cs[warp][g][2 * t + 1] = c[1];
   cs[warp][g + 8][2 * t] = c[2];
   cs[warp][g + 8][2 * t + 1] = c[3];
+  if constexpr (M > 8) {
+    cs[warp][g][8 + 2 * t] = c_hi[0];
+    cs[warp][g][9 + 2 * t] = c_hi[1];
+    cs[warp][g + 8][8 + 2 * t] = c_hi[2];
+    cs[warp][g + 8][9 + 2 * t] = c_hi[3];
+  }
   __syncthreads();
   if constexpr (Hoist && requires { Epi::head_output; }) pdl_trigger();
   auto total = [&](int r, int m) {
@@ -685,16 +774,18 @@ __device__ __forceinline__ void gemv_mma_tile(const uint8_t* w, const float* w_s
         float y[M];
 #pragma unroll
         for (int m = 0; m < M; ++m) y[m] = total(r, m);
-        add_pico12_outliers<K>(pico, row, epi.x_of(in), y);
+        add_pico12_outliers<K>(pico, row, epi.x_of(in), y, tokens);
 #pragma unroll
-        for (int m = 0; m < M; ++m) epi.store1(row, m, y[m]);
+        for (int m = 0; m < M; ++m) if (m < tokens) epi.store1(row, m, y[m]);
       }
     }
   } else if constexpr (Epi::kScatter) {
     auto scatter = [&](int k, int slot) {
       const int r = k / M, m = k % M, row = r0 + r;
-      if (row < rows && epi.input_of(row) >= 0) {
-        const float scale = !FP8 ? 1.f : Hoist ? scales[slot] : __ldg(w_scale + row);
+      if (m < tokens && row < rows && epi.input_of(row) >= 0) {
+        float scale = 1.f;
+        if constexpr (FP8 && Hoist) scale = scales[slot];
+        else if constexpr (FP8) scale = __ldg(w_scale + row);
         store_scatter<PICO>(epi, pico, row, m, total(r, m) * scale);
       }
     };
@@ -710,11 +801,13 @@ __device__ __forceinline__ void gemv_mma_tile(const uint8_t* w, const float* w_s
   } else {
     const int r = threadIdx.x, row = r0 + r;
     if (r < 16 && row < rows) {
-      const float scale = !FP8 ? 1.f : Hoist ? scales[0] : __ldg(w_scale + row);
+      float scale = 1.f;
+      if constexpr (FP8 && Hoist) scale = scales[0];
+      else if constexpr (FP8) scale = __ldg(w_scale + row);
       float y[M];
 #pragma unroll
       for (int m = 0; m < M; ++m) y[m] = total(r, m) * scale;
-      if constexpr (PICO == PicoMode::sparse) add_pico12_outliers<K>(pico, row, epi.x_of(0), y);
+      if constexpr (PICO == PicoMode::sparse) add_pico12_outliers<K>(pico, row, epi.x_of(0), y, tokens);
       epi.template store_row<Hoist>(row, y, taps);
     }
   }
@@ -725,7 +818,7 @@ __global__ void __launch_bounds__(32 * SPLITK) gemv_mma_kernel(const uint8_t* __
                                                               const float* __restrict__ w_scale, int rows,
                                                               uint32_t zero, Epi epi,
                                                               const __grid_constant__ pico12::DeviceView pico) {
-  __shared__ float cs[SPLITK][16][8];
+  __shared__ float cs[SPLITK][16][M > 8 ? 16 : 8];
   visit_tiles(epi, (rows - 1) / 16 + 1, [&](int tile) {
     gemv_mma_tile<FP8, K, M, SPLITK, U, Epi, PICO, Hoist>(w, w_scale, rows, zero, epi, pico, tile, cs);
   });
@@ -782,7 +875,12 @@ void launch_gemv(const Matrix& w, int M, bool pdl, cudaStream_t stream, Make mak
   }
   auto go = [&](auto mc) {
     constexpr int MM = decltype(mc)::value;
-    auto epi = make(std::integral_constant<int, MM>{});
+    auto base = make(mc);
+    auto epi = [&] {
+      if constexpr (MM > 8)
+        return WideEpi<decltype(base)>{base, M, wide_weight_load(w.w, size_t(K) * (fp8 ? 1 : 2))};
+      else return base;
+    }();
     using E = decltype(epi);
     auto launch = [&](auto fp8_tag, auto pico_tag) {
       constexpr bool FP8 = decltype(fp8_tag)::value;
@@ -799,8 +897,9 @@ void launch_gemv(const Matrix& w, int M, bool pdl, cudaStream_t stream, Make mak
         launch_ex(kernel, blocks, B, 0, 1, pdl, stream, wp, sc, rows, 0u, epi, pico);
       } else {
         constexpr int split_k = packed_mma<PICO> ? PicoSplitK : SPLITK;
-        // The long-K, single-token MMA scatter needs fewer live fragments to stay spill-free.
-        constexpr bool single_step = PICO == PicoMode::direct_defer && MM == 1 && BLOCK == 0;
+        // CSR restoration and the long-K single-token scatter need shorter load batches.
+        constexpr bool single_step = (PICO == PicoMode::direct_defer && MM == 1 && BLOCK == 0) ||
+                                     (PICO == PicoMode::exact_sparse && MM > 8);
         constexpr int U = single_step ? 1 : (packed_mma<PICO> ? PicoU : (FP8 ? UFP8 : MMA_U_BF16));
         const dim3 blocks(selected_blocks ? selected_blocks : (rows - 1) / 16 + 1);
         auto kernel = gemv_mma_kernel<FP8, K, MM, split_k, U, E, PICO>;
@@ -820,7 +919,7 @@ void launch_gemv(const Matrix& w, int M, bool pdl, cudaStream_t stream, Make mak
         const char* e = std::getenv("INGINE_PICO12_DEFER_CSR");
         return e && std::atoi(e) != 0;
       }();
-      if constexpr (E::kScatter && !requires { epi.selection; } && requires { epi.raw_slot(0, 0); }) {
+      if constexpr (MM <= 8 && E::kScatter && !requires { epi.selection; } && requires { epi.raw_slot(0, 0); }) {
         if (defer_csr && epi.out && pico.num_outlier_rows > 0) {
           launch(std::false_type{}, std::integral_constant<PicoMode, PicoMode::direct_defer>{});
           const dim3 blocks((pico.num_outlier_rows - 1) / kOutlierBlock + 1);
@@ -833,6 +932,13 @@ void launch_gemv(const Matrix& w, int M, bool pdl, cudaStream_t stream, Make mak
       launch(std::false_type{}, std::integral_constant<PicoMode, PicoMode::direct>{});
     }
   };
+  if constexpr (std::is_same_v<Epi<1>, ProjEpi<1>> || std::is_same_v<Epi<1>, ConvEpi<1>> ||
+                std::is_same_v<Epi<1>, RawEpi<1>>) {
+    if (M > 8 && M <= 16) {
+      go(std::integral_constant<int, 16>{});
+      return;
+    }
+  }
   switch (M) {
     case 1: go(std::integral_constant<int, 1>{}); break;
     case 2: go(std::integral_constant<int, 2>{}); break;
@@ -842,7 +948,7 @@ void launch_gemv(const Matrix& w, int M, bool pdl, cudaStream_t stream, Make mak
     case 6: go(std::integral_constant<int, 6>{}); break;
     case 7: go(std::integral_constant<int, 7>{}); break;
     case 8: go(std::integral_constant<int, 8>{}); break;
-    default: require(false, "GEMV token tile must be in 1..8");
+    default: require(false, "unsupported GEMV token width");
   }
 }
 
@@ -955,16 +1061,6 @@ void proj(const __nv_bfloat16* xin, int M, Matrix w, const int* segments, int ns
             "proj: invalid padded attention stride");
     pad_begin = layout.weight_offset(model::SEG_K);
   }
-  if (M > 8) {
-    token_tiles(M, [&](int first, int count) {
-      launch_gemv<H, 256, PROJ_SPLITK, MMA_U_FP8, StridedProjEpi, PROJ_PICO_SPLITK, PROJ_PICO_U>(
-          w, count, pdl, stream, [&](auto mc) {
-            return StridedProjEpi<decltype(mc)::value>{{xin + size_t(first) * H, segments, nseg, R, pad_begin, pad,
-                                                        out + size_t(first) * R}, M};
-          });
-    });
-    return;
-  }
   launch_gemv<H, 256, PROJ_SPLITK, MMA_U_FP8, ProjEpi, PROJ_PICO_SPLITK, PROJ_PICO_U>(w, M, pdl, stream, [&](auto mc) {
     constexpr int MM = decltype(mc)::value;
     return ProjEpi<MM>{xin, segments, nseg, R, pad_begin, pad, out};
@@ -977,11 +1073,8 @@ void proj_conv(const __nv_bfloat16* x, int M, Matrix w, const float* conv_w, flo
   require(w.rows == H && (w.cols == 0 || w.cols == 3072), "proj_conv: w must be [2304, 3072]");
   // M = 1: 2304 rows = 1152-2304 warps; 32-thread blocks spread them evenly over the SMs (measured: equal
   // or better than 64-256)
-  token_tiles(M, [&](int first, int count) {
-    launch_gemv<3072, 32, CONV_SPLITK, CONV_U_FP8, ConvEpi>(w, count, pdl, stream, [&](auto mc) {
-      return ConvEpi<decltype(mc)::value>{x + size_t(first) * 3072, conv_w, conv_state,
-          out + size_t(first) * H, conv_hist ? conv_hist + size_t(first) * H : nullptr};
-    });
+  launch_gemv<3072, 32, CONV_SPLITK, CONV_U_FP8, ConvEpi>(w, M, pdl, stream, [&](auto mc) {
+    return ConvEpi<decltype(mc)::value>{x, conv_w, conv_state, out, conv_hist};
   });
 }
 
@@ -989,17 +1082,12 @@ void proj_raw(const __nv_bfloat16* x, int M, Matrix w, float* out, __nv_bfloat16
               bool pdl, cudaStream_t stream) {
   require(x && (out || out_bf16) && w.rows == H, "proj_raw: invalid arguments");
   const int K = w.cols ? w.cols : 3072;
-  token_tiles(M, [&](int first, int count) {
-    auto epi = [&](auto mc) {
-      return RawEpi<decltype(mc)::value>{x + size_t(first) * K, out ? out + size_t(first) * H : nullptr,
-                                         out_bf16 ? out_bf16 + size_t(first) * H : nullptr};
-    };
-    if (K == 3072) launch_gemv<3072, 32, CONV_SPLITK, CONV_U_FP8, RawEpi>(w, count, pdl, stream, epi);
-    else if (K == 1536) launch_gemv<1536, 32, 4, CONV_U_FP8, RawEpi>(w, count, pdl, stream, epi);
-    else if (K == 768) launch_gemv<768, 32, 2, 6, RawEpi>(w, count, pdl, stream, epi);
-    else if (K == 384) launch_gemv<384, 0, 1, 6, RawEpi>(w, count, pdl, stream, epi);
-    else require(false, "proj_raw: unsupported attention width");
-  });
+  auto epi = [&](auto mc) { return RawEpi<decltype(mc)::value>{x, out, out_bf16}; };
+  if (K == 3072) launch_gemv<3072, 32, CONV_SPLITK, CONV_U_FP8, RawEpi>(w, M, pdl, stream, epi);
+  else if (K == 1536) launch_gemv<1536, 32, 4, CONV_U_FP8, RawEpi>(w, M, pdl, stream, epi);
+  else if (K == 768) launch_gemv<768, 32, 2, 6, RawEpi>(w, M, pdl, stream, epi);
+  else if (K == 384) launch_gemv<384, 0, 1, 6, RawEpi>(w, M, pdl, stream, epi);
+  else require(false, "proj_raw: unsupported attention width");
 }
 
 void conv_residual_epilogue(const float* x, const __nv_bfloat16* x_bf16, int M, ConvKind kind,

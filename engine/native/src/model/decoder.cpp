@@ -2,6 +2,9 @@
 // consecutive tokens (48 visits: attention prologue mix (+ message gates), proj, attn, proj_conv, MLP
 // prologue mix (+ gate), router, moe_up, moe_down; then the final read, norm and head).
 #include "model/runtime.h"
+#ifdef INGINE_HAS_MEGAKERNEL
+#include "kernels/megakernel/megakernel.h"
+#endif
 
 #include "core/device.h"
 #include "kernels/attn/attn.h"
@@ -19,6 +22,16 @@ namespace moe = kernels::moe;
 namespace attn = kernels::attn;
 
 namespace {
+
+std::size_t down_workspace_bytes(const TpRuntime* tp, int max_decode_width) {
+  bool enabled = tp && tp->gb10_spec;
+#ifdef INGINE_BUILD_SM100_DECODE_MOE
+  enabled = enabled || moe::sm100::enabled();
+#endif
+  // Batch graphs can have eight slots even when speculative decode is disabled.
+  // Reserve before capture so both graph families retain a stable address.
+  return enabled ? sizeof(float) * std::size_t(std::max(max_decode_width, 8)) * TOP_K * HIDDEN : 0;
+}
 
 bool fuse_mlp_prologue_enabled() {
   if (const char* flag = std::getenv("INGINE_DECODER_FUSE_MLP_PROLOGUE")) {
@@ -58,7 +71,7 @@ Decoder::Decoder(const Weights& w, const Ablation& abl, State& st, bool pdl, TpS
       pdl_(pdl && !simulation && (!tp || (tp->gb10_spec && !tp->profile))),
       simulation_(simulation), max_decode_width_(simulation ? simulation->max_decode_width() : max_decode_width),
       tp_(tp), loopcd_omega_(loopcd_omega),
-      down_workspace_(tp && tp->gb10_spec ? sizeof(float) * std::size_t(max_decode_width) * TOP_K * HIDDEN : 0),
+      down_workspace_(simulation ? 0 : down_workspace_bytes(tp, max_decode_width)),
       cert_head_ws_(!simulation && !tp && !st.loopcd.uses_ref_coda() && w.unembed_certified.bounds
           ? kernels::head::cert_head_workspace(w.unembed.rows()) : 0),
       attn_ws_(simulation ? 0 : attn::workspace_bytes(max_decode_width, tp ? tp->layout.hkv_local : KV_HEADS)) {
@@ -71,9 +84,28 @@ Decoder::Decoder(const Weights& w, const Ablation& abl, State& st, bool pdl, TpS
   segments_[0] = upload_ints(proj_layout(false, true, layout));
   segments_[1] = upload_ints(proj_layout(false, false, layout));
   full_segments_ = upload_ints(proj_layout(true, false, layout));
+#ifdef INGINE_HAS_MEGAKERNEL
+  if (tp_) {
+    const bool persistent = kernels::mega::enabled("INGINE_SM100_MEGAKERNEL") && !tp_->profile &&
+        !tp_->bf16_wire(0) && !tp_->bf16_wire(1) && st_.loopcd.mode == LoopCdMode::Off &&
+        !st_.kv_q4 && !st_.kv_12 && !w_.dense_pico12 && w_.unembed_nvfp4.codes;
+    if (!tp_->agree(persistent, cudaStreamPerThread))
+      throw std::invalid_argument("TP ranks disagree on persistent verifier selection");
+    if (persistent) kernels::mega::create_domain(this, layout);
+  }
+#endif
 }
 
-Decoder::~Decoder() = default;
+Decoder::~Decoder() {
+#ifdef INGINE_HAS_MEGAKERNEL
+  if (tp_ && kernels::mega::has_domain(this)) {
+    // Decode can enqueue work on caller-owned streams. Retire those kernels
+    // before unbinding their multicast allocation.
+    cudaDeviceSynchronize();
+    kernels::mega::destroy_domain(this);
+  }
+#endif
+}
 
 const std::int64_t* Decoder::block_table(const std::vector<const float*>& blocks) {
   auto it = tables_.find(blocks);
@@ -119,6 +151,16 @@ void Decoder::decode_impl(Buffers& b, const std::int64_t* pos, bool history, cud
   const int max_expert_width = std::max(layout.expert_slice(true).packed, layout.expert_slice(false).packed);
   if (!simulation_ && b.act.ne[0] < max_expert_width)
     throw std::invalid_argument("Decoder: b.act too narrow for packed expert slice");
+#ifdef INGINE_HAS_MEGAKERNEL
+  const bool persistent = tp_ ? kernels::mega::has_domain(this) : kernels::mega::enabled("INGINE_SM100_MEGAKERNEL");
+  if (persistent && !slots && !simulation_ && !profile &&
+      loop_passes == PASSES && m <= 16 && st_.loopcd.mode == LoopCdMode::Off && !st_.kv_q4 && !st_.kv_12 &&
+      !w_.dense_pico12 && w_.unembed_nvfp4.codes && !(greedy_only && w_.unembed_certified.bounds) &&
+      (!tp_ || (!tp_->bf16_wire(0) && !tp_->bf16_wire(1)))) {
+    kernels::mega::verify(this, w_, abl_, st_, b, pos, history, layout, !tp_ || tp_->full_logits, stream);
+    return;
+  }
+#endif
   const int H = HIDDEN;
   const bool pdl = pdl_;
   const bool fuse_mlp = !simulation_ && !profile && m >= 2 && m <= 8 && fuse_mlp_prologue_enabled();
@@ -431,7 +473,8 @@ void Decoder::decode_impl(Buffers& b, const std::int64_t* pos, bool history, cud
       } else {
         // With PDL, moe_down prefetches weights before waiting for moe_up.
         moe::moe_down(bf16m(b.act), m, static_cast<const int*>(b.idx.data), f32p(b.wts), ex.w2.data, ex.w2_scale.data,
-                      f32p(ex.w2_factor), fmt, f32p(layer.mlp_conv), st.conv_mlp_at(v), f32m(b.y2), hist, pdl, stream);
+                      f32p(ex.w2_factor), fmt, f32p(layer.mlp_conv), st.conv_mlp_at(v), f32m(b.y2), hist, pdl, stream,
+                      static_cast<float*>(down_workspace_.p));
       }
     }
     prev_v = wv;

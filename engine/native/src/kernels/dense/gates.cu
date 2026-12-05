@@ -48,16 +48,9 @@ struct GateArgs {
   uint32_t zero;            // 0 (opaque to the compiler: pdl_wait_fenced)
 };
 
-// Only the 9..16 dispatch needs a runtime distance between gate planes.
-struct GateTileArgs : GateArgs {
-  int tokens;
+struct WideGateArgs : GateArgs {
+  WeightLoad load;
 };
-
-template <int M, class Args>
-__device__ __forceinline__ size_t gate_row(const Args& a, int gate) {
-  if constexpr (std::is_same_v<Args, GateTileArgs>) return size_t(gate) * a.tokens;
-  else return size_t(gate) * M;
-}
 
 template <int CL, bool FG32>
 struct GateCfg {
@@ -109,12 +102,12 @@ __device__ __forceinline__ void exchange_squares(float (&sq)[M], float* red, flo
 }
 
 template <int CL, bool FG32, int M, bool Hoist = false, class Args = GateArgs>
-__global__ void __launch_bounds__(GateCfg<CL, FG32>::NT) gates_kernel(Args a) {
+__global__ void __launch_bounds__(GateCfg<CL, FG32>::NT, M > 8 ? 1 : 0) gates_kernel(Args a) {
   using C = GateCfg<CL, FG32>;
   constexpr int DCH = H / (8 * 32);  // 9 chunks of 8 down weights per lane
   constexpr int XPT = H / C::NT;     // inputs per thread per half when staging x
   constexpr int MQ = (M + 3) / 4;    // 16-byte stores holding M values
-  constexpr int XG = M < C::XMAX ? M : C::XMAX;  // tokens per staging group
+  constexpr int XG = M > 8 && !FG32 ? 2 : (M < C::XMAX ? M : C::XMAX);  // tokens per staging group
   static_assert(H % C::NT == 0, "x staging split");
   extern __shared__ __align__(16) uint8_t fg[];  // forget tile, then gain tile (padded rows)
   __shared__ __align__(16) float gall[M][RANK];  // full down output (BF16 values), received
@@ -135,7 +128,7 @@ __global__ void __launch_bounds__(GateCfg<CL, FG32>::NT) gates_kernel(Args a) {
   const int g = blockIdx.x / CL;
   const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
   const int rl = warp >> 1, half = warp & 1;  // down projection: warp = (row_local, half)
-  const size_t first_row = gate_row<M>(a, g);
+  const size_t first_row = size_t(g) * M;
   const float* hg = a.h + (a.h_shared ? size_t(0) : first_row * H);
   const float* mg = a.msg + first_row * H;
   const uint32_t mb_g = smem_u32(&mbar[0]), mb_s = smem_u32(&mbar[1]);
@@ -254,10 +247,12 @@ __global__ void __launch_bounds__(GateCfg<CL, FG32>::NT) gates_kernel(Args a) {
     const int c = c0 + pass * C::TILE_C + t;
     float hv[M], mv[M];
     if (own) {
+      if constexpr (M <= 8) {
 #pragma unroll
-      for (int m = 0; m < M; ++m) {
-        hv[m] = hg[size_t(m) * H + c];
-        mv[m] = mg[size_t(m) * H + c];
+        for (int m = 0; m < M; ++m) {
+          hv[m] = hg[size_t(m) * H + c];
+          mv[m] = mg[size_t(m) * H + c];
+        }
       }
       if constexpr (!Hoist) nw[pass] = a.norm_w[size_t(g) * H + c];
     }
@@ -296,7 +291,12 @@ __global__ void __launch_bounds__(GateCfg<CL, FG32>::NT) gates_kernel(Args a) {
       }
 #pragma unroll
       for (int m = 0; m < M; ++m) {
-        const float v = (1.f - tanhf(df[m])) * hv[m] + tanhf(dg[m]) * mv[m];
+        float v;
+        if constexpr (M <= 8) v = (1.f - tanhf(df[m])) * hv[m] + tanhf(dg[m]) * mv[m];
+        else {
+          // The wide tile keeps up to sixteen dot pairs live. Read each residual at its use.
+          v = (1.f - tanhf(df[m])) * hg[size_t(m) * H + c] + tanhf(dg[m]) * mg[size_t(m) * H + c];
+        }
         gated[pass][m] = v;
         sq[m] = pass == 0 ? v * v : fmaf(v, v, sq[m]);
         if (a.out_f32) a.out_f32[(first_row + m) * H + c] = v;
@@ -325,8 +325,81 @@ __global__ void __launch_bounds__(GateCfg<CL, FG32>::NT) gates_kernel(Args a) {
 
 constexpr int GATE_MMA_WARPS = 9, GATE_MMA_THREADS = 32 * GATE_MMA_WARPS;
 
+// At width nine the former second launch was a scalar M=1 gate. Reproduce its
+// per-lane FMA chain, including across both K partitions of a half in a 16-CTA
+// cluster. xs[0] is the ninth input. The other seven input rows are now free.
+template <int KCTA, int KW, int CHUNKS>
+__device__ __forceinline__ void gate_ninth_down(__nv_bfloat16 (*xs)[KCTA], const uint4 (&a)[CHUNKS],
+                                                const uint4 (&b)[CHUNKS], float (&down)[9][9][16],
+                                                int rank, int part) {
+  constexpr int parts_per_half = H / KCTA;
+  const auto cluster = cg::this_cluster();
+  const int t = threadIdx.x, warp = t / 32, lane = t % 32, row = lane / 4;
+  if (t < 9 * 16) down[t / 16][8][t % 16] = 0.f;
+#pragma unroll 1
+  for (int base = 0; base < 16; base += 4) {
+    if ((row & 4) == (base & 4)) {
+#pragma unroll
+      for (int i = 0; i < CHUNKS; ++i) {
+        const int col = warp * KW + i * 32 + (lane % 4) * 8;
+        *reinterpret_cast<uint4*>(&xs[1 + row % 4][col]) = base < 8 ? a[i] : b[i];
+      }
+    }
+    if constexpr (parts_per_half == 2) cluster.sync(); else __syncthreads();
+    if (warp < 4 && part % parts_per_half == 0) {
+      float acc = 0.f;
+#pragma unroll
+      for (int i = 0; i < H / (8 * 32); ++i) {
+        const int col = (i * 32 + lane) * 8;
+        const auto* x = reinterpret_cast<const uint4*>(&xs[0][col % KCTA]);
+        const auto* w = reinterpret_cast<const uint4*>(&xs[1 + warp][col % KCTA]);
+        if constexpr (parts_per_half == 2) {
+          x = cluster.map_shared_rank(x, rank + col / KCTA);
+          w = cluster.map_shared_rank(w, rank + col / KCTA);
+        }
+        float xf[8], wf[8];
+        unpack_bf16x8(*x, xf);
+        unpack_bf16x8(*w, wf);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) acc = fmaf(wf[e], xf[e], acc);
+      }
+      acc = group_sum<32>(acc);
+      if (lane == 0) down[0][8][base + warp] = acc;
+    }
+    if constexpr (parts_per_half == 2) cluster.sync(); else __syncthreads();
+  }
+}
+
+// Scalar forget/gain consumes the same resident shared tile as the MMA warps.
+__device__ __forceinline__ float gate_ninth_mix(const __nv_bfloat16* g, const uint8_t* f, const uint8_t* gain,
+                                               float h, float msg) {
+  float df = 0.f, dg = 0.f;
+#pragma unroll 4
+  for (int k = 0; k < RANK; k += 4) {
+    const auto* wf = reinterpret_cast<const __nv_bfloat16*>(f) + k;
+    const auto* wg = reinterpret_cast<const __nv_bfloat16*>(gain) + k;
+#pragma unroll
+    for (int e = 3; e >= 0; --e) {
+      const float v = __bfloat162float(g[k + e]);
+      df = fmaf(__bfloat162float(wf[e]), v, df);
+      dg = fmaf(__bfloat162float(wg[e]), v, dg);
+    }
+  }
+  return (1.f - tanhf(df)) * h + tanhf(dg) * msg;
+}
+
+// The normalized input tile is dead before the up projection writes gated channels.
+template <int CL, int M>
+constexpr int gates_mma_dynamic() {
+  using C = GateCfg<CL, false>;
+  constexpr int KCTA = 2 * H / (CL / (RANK / 16));
+  constexpr int gated = sizeof(float[M][C::CPC]);
+  constexpr int input = M > 8 ? sizeof(__nv_bfloat16[8][KCTA]) : 0;
+  return C::SMEM + (gated > input ? gated : input);
+}
+
 template <int CL, int M, bool Hoist = false, class Args = GateArgs>
-__global__ void __launch_bounds__(GATE_MMA_THREADS) gates_mma_kernel(Args a) {
+__global__ void __launch_bounds__(GATE_MMA_THREADS, M > 8 ? 1 : 0) gates_mma_kernel(Args a) {
   using C = GateCfg<CL, false>;
   constexpr int NW = GATE_MMA_WARPS, NT = GATE_MMA_THREADS;
   constexpr int KPARTS = CL / (RANK / 16), KCTA = 2 * H / KPARTS, KW = KCTA / NW;
@@ -336,25 +409,27 @@ __global__ void __launch_bounds__(GATE_MMA_THREADS) gates_mma_kernel(Args a) {
   static_assert(C::TILE_C == NW * 16, "one up projection tile per warp");
   extern __shared__ __align__(16) uint8_t fg[];
   auto* gated = reinterpret_cast<float (*)[C::CPC]>(fg + C::SMEM);
-  __shared__ __align__(16) __nv_bfloat16 xs[M][KCTA];
+  constexpr int owners = (M + CL - 1) / CL;
+  constexpr int halves = (M + 7) / 8;
+  __shared__ __align__(16) __nv_bfloat16 narrow_x[M > 8 ? 1 : M][M > 8 ? 1 : KCTA];
+  auto* xs = reinterpret_cast<__nv_bfloat16 (*)[KCTA]>(M > 8 ? fg + C::SMEM : reinterpret_cast<uint8_t*>(narrow_x));
   __shared__ __align__(16) float down[NW][M][16];
-  __shared__ __align__(16) float partial[KPARTS][RANK];  // received by the owner of token rank
-  __shared__ __align__(16) uint32_t grow[RANK / 2];       // owner's packed BF16 down row
-  __shared__ __align__(16) __nv_bfloat16 gall[M][RANK];   // broadcast down outputs
+  __shared__ __align__(16) float partial[owners][KPARTS][RANK];
+  __shared__ __align__(16) uint32_t grow[owners][RANK / 2];
+  __shared__ __align__(16) __nv_bfloat16 gall[M][RANK];
   __shared__ __align__(16) float ssall[CL][4 * MQ];
   __shared__ float red[NW * 32];
   __shared__ __align__(8) uint64_t mbar[3];
-  constexpr size_t STATIC_SMEM =
-      sizeof(xs) + sizeof(down) + sizeof(partial) + sizeof(grow) + sizeof(gall) + sizeof(ssall) + sizeof(red) + sizeof(mbar);
+  constexpr size_t STATIC_SMEM = sizeof(narrow_x) + sizeof(down) + sizeof(partial) + sizeof(grow) +
+                                 sizeof(gall) + sizeof(ssall) + sizeof(red) + sizeof(mbar);
   static_assert(STATIC_SMEM <= 48 * 1024, "message_gates MMA must fit the static shared memory limit");
-  static_assert(STATIC_SMEM + C::SMEM + sizeof(float[M][C::CPC]) <= 101376,
-                "message_gates MMA must fit in shared memory");
+  static_assert(STATIC_SMEM + gates_mma_dynamic<CL, M>() <= 101376, "message_gates MMA must fit in shared memory");
 
   const int rank = cg::this_cluster().block_rank(), g = blockIdx.x / CL;
   const int tile = rank / KPARTS, part = rank % KPARTS;
   const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
   const int row = lane >> 2, pair = lane & 3;
-  const size_t first_row = gate_row<M>(a, g);
+  const size_t first_row = size_t(g) * M;
   const float* hg = a.h + (a.h_shared ? size_t(0) : first_row * H);
   const float* mg = a.msg + first_row * H;
   const int c0 = rank * C::CPC;
@@ -364,7 +439,10 @@ __global__ void __launch_bounds__(GATE_MMA_THREADS) gates_mma_kernel(Args a) {
     mb_init(mb_g);
     mb_init(mb_s);
     fence_mbarrier_init();
-    if (rank < M) mb_expect(mb_d, sizeof(partial));
+    if (rank < M) {
+      const int count = owners == 1 ? 1 : 1 + (rank < M - CL);
+      mb_expect(mb_d, count * sizeof(partial[0]));
+    }
     mb_expect(mb_g, sizeof(gall));
     mb_expect(mb_s, sizeof(ssall));
   }
@@ -380,6 +458,15 @@ __global__ void __launch_bounds__(GATE_MMA_THREADS) gates_mma_kernel(Args a) {
 #pragma unroll
   for (int i = 0; i < CHUNKS; ++i) {
     const int k = i * 32 + pair * 8;
+    if constexpr (M > 8) {
+      if (use_ld256(a.load)) {
+        const auto v = load_mma_rows<WEIGHT_L2>(reinterpret_cast<const uint8_t*>(wa),
+                                                reinterpret_cast<const uint8_t*>(wb), 2 * k, true, true, wpol);
+        aw[i] = v.lo;
+        bw[i] = v.hi;
+        continue;
+      }
+    }
     aw[i] = l2::ld_stream<WEIGHT_L2>(wa + k, wpol);
     bw[i] = l2::ld_stream<WEIGHT_L2>(wb + k, wpol);
   }
@@ -393,61 +480,85 @@ __global__ void __launch_bounds__(GATE_MMA_THREADS) gates_mma_kernel(Args a) {
   pdl_wait_fenced(a.zero);
   pdl_trigger();
 
+  if constexpr (M > 8) {
+    if (use_ld256(a.load)) {
+#pragma unroll
+      for (int i = 0; i < CHUNKS; ++i) {
+        const auto v = unpack_mma_rows({aw[i], bw[i]});
+        aw[i] = v.lo;
+        bw[i] = v.hi;
+      }
+    }
+  }
+
   // The K partition is wholly in h or msg. Keep the scalar path's full-half norm and its 256-thread
   // reduction order. The ninth warp contributes zero and is used by the projections.
   const bool msg_half = part >= KPARTS / 2;
   const float* input = msg_half ? mg : hg;
   const int k0 = part * KCTA % H;
   constexpr int XNT = C::NT, XPT = H / XNT, XG = 2;
+  if constexpr (M == 9) cluster_wait();
+  // Keep the prefetched down rows in registers while the two halves reuse xs.
+#pragma unroll
+  for (int h = 0; h < halves; ++h) {
+    const int first = h * 8, end = first + 8 < M ? first + 8 : M;
+    if (h) __syncthreads();
 #pragma unroll 1
-  for (int m0 = 0; m0 < M; m0 += XG) {
-    float values[XG][XPT], ss[XG] = {};
+    for (int m0 = first; m0 < end; m0 += XG) {
+      float values[XG][XPT], ss[XG] = {};
 #pragma unroll
-    for (int j = 0; j < XG; ++j) {
-      if (t < XNT && m0 + j < M) {
-        const float* x = input + (m0 + j) * H + t;
+      for (int j = 0; j < XG; ++j) {
+        if (t < XNT && m0 + j < end) {
+          const float* x = input + (m0 + j) * H + t;
 #pragma unroll
-        for (int k = 0; k < XPT; ++k) {
-          const float v = x[k * XNT];
-          values[j][k] = v;
-          ss[j] = fmaf(v, v, ss[j]);
+          for (int k = 0; k < XPT; ++k) {
+            const float v = x[k * XNT];
+            values[j][k] = v;
+            ss[j] = fmaf(v, v, ss[j]);
+          }
         }
       }
-    }
-    block_sum_bcast<XG, NW>(ss, red);
+      block_sum_bcast<XG, NW>(ss, red);
 #pragma unroll
-    for (int j = 0; j < XG; ++j) {
-      if (t < XNT && m0 + j < M) {
-        const float rinv = rsqrtf(ss[j] / H + EPS);
+      for (int j = 0; j < XG; ++j) {
+        if (t < XNT && m0 + j < end) {
+          const float rinv = rsqrtf(ss[j] / H + EPS);
 #pragma unroll
-        for (int k = 0; k < XPT; ++k) {
-          const int local = k * XNT + t - k0;
-          if (unsigned(local) < KCTA) xs[m0 + j][local] = __float2bfloat16_rn(values[j][k] * rinv);
+          for (int k = 0; k < XPT; ++k) {
+            const int local = k * XNT + t - k0;
+            if (unsigned(local) < KCTA) xs[m0 + j - first][local] = __float2bfloat16_rn(values[j][k] * rinv);
+          }
         }
       }
+      __syncthreads();
     }
-    __syncthreads();
-  }
 
-  const __nv_bfloat16* xb = xs[row < M ? row : 0] + warp * KW;
-  float dw[4] = {};
+    if constexpr (M == 9) {
+      if (h == 1) {
+        gate_ninth_down<KCTA, KW>(xs, aw, bw, down, rank, part);
+        continue;
+      }
+    }
+    const __nv_bfloat16* xb = xs[first + row < end ? row : 0] + warp * KW;
+    float dw[4] = {};
 #pragma unroll
-  for (int i = 0; i < CHUNKS; ++i) {
-    const uint4 v = *reinterpret_cast<const uint4*>(xb + i * 32 + pair * 8);
-    nvfp4::mma_bf16(dw, aw[i].x, bw[i].x, aw[i].y, bw[i].y, v.x, v.y);
-    nvfp4::mma_bf16(dw, aw[i].z, bw[i].z, aw[i].w, bw[i].w, v.z, v.w);
-  }
-  if (2 * pair < M) {
-    down[warp][2 * pair][row] = dw[0];
-    down[warp][2 * pair][row + 8] = dw[2];
-  }
-  if (2 * pair + 1 < M) {
-    down[warp][2 * pair + 1][row] = dw[1];
-    down[warp][2 * pair + 1][row + 8] = dw[3];
+    for (int i = 0; i < CHUNKS; ++i) {
+      const uint4 v = *reinterpret_cast<const uint4*>(xb + i * 32 + pair * 8);
+      nvfp4::mma_bf16(dw, aw[i].x, bw[i].x, aw[i].y, bw[i].y, v.x, v.y);
+      nvfp4::mma_bf16(dw, aw[i].z, bw[i].z, aw[i].w, bw[i].w, v.z, v.w);
+    }
+    if (first + 2 * pair < end) {
+      down[warp][first + 2 * pair][row] = dw[0];
+      down[warp][first + 2 * pair][row + 8] = dw[2];
+    }
+    if (first + 2 * pair + 1 < end) {
+      down[warp][first + 2 * pair + 1][row] = dw[1];
+      down[warp][first + 2 * pair + 1][row + 8] = dw[3];
+    }
   }
   __syncthreads();
 
-  cluster_wait();
+  if constexpr (M != 9) cluster_wait();
   if (t < M * 4) {
     const int m = t / 4, r = (t % 4) * 4;
     float4 v = *reinterpret_cast<const float4*>(&down[0][m][r]);
@@ -456,29 +567,37 @@ __global__ void __launch_bounds__(GATE_MMA_THREADS) gates_mma_kernel(Args a) {
       const float4 u = *reinterpret_cast<const float4*>(&down[i][m][r]);
       v.x += u.x; v.y += u.y; v.z += u.z; v.w += u.w;
     }
-    st_async4(remote(smem_u32(&partial[part][tile * 16 + r]), m), v, remote(mb_d, m));
+    const int slot = owners == 1 ? 0 : m / CL, owner = owners == 1 ? m : m % CL;
+    st_async4(remote(smem_u32(&partial[slot][part][tile * 16 + r]), owner), v, remote(mb_d, owner));
   }
   if (rank < M) {
-    if (t < RANK / 2) {
-      mb_wait(mb_d);
-      const int r = t * 2;
-      float lo, hi;
-      if constexpr (KPARTS == 2) {
-        lo = partial[0][r] + partial[1][r];
-        hi = partial[0][r + 1] + partial[1][r + 1];
-      } else {
-        lo = (partial[0][r] + partial[1][r]) + (partial[2][r] + partial[3][r]);
-        hi = (partial[0][r + 1] + partial[1][r + 1]) + (partial[2][r + 1] + partial[3][r + 1]);
+    if (t < owners * RANK / 2) {
+      const int slot = owners == 1 ? 0 : t / (RANK / 2), r = (owners == 1 ? t : t % (RANK / 2)) * 2;
+      if (owners == 1 || slot * CL + rank < M) {
+        mb_wait(mb_d);
+        const auto& p = partial[slot];
+        float lo, hi;
+        if constexpr (KPARTS == 2) {
+          lo = p[0][r] + p[1][r];
+          hi = p[0][r + 1] + p[1][r + 1];
+        } else {
+          lo = (p[0][r] + p[1][r]) + (p[2][r] + p[3][r]);
+          hi = (p[0][r + 1] + p[1][r + 1]) + (p[2][r + 1] + p[3][r + 1]);
+        }
+        grow[slot][r / 2] = nvfp4::pack_bf16(lo, hi);
       }
-      grow[t] = nvfp4::pack_bf16(lo, hi);
     }
     __syncthreads();
-    if (t < CL * (RANK / 8)) {
-      const int d = t % CL, q = t / CL;
-      const uint4 u = *reinterpret_cast<const uint4*>(&grow[q * 4]);
-      const float4 v = make_float4(__uint_as_float(u.x), __uint_as_float(u.y),
-                                   __uint_as_float(u.z), __uint_as_float(u.w));
-      st_async4(remote(smem_u32(&gall[rank][q * 8]), d), v, remote(mb_g, d));
+    if (t < owners * CL * (RANK / 8)) {
+      const int d = t % CL, q = owners == 1 ? t / CL : (t / CL) % (RANK / 8);
+      const int slot = owners == 1 ? 0 : t / (CL * (RANK / 8));
+      const int m = slot * CL + rank;
+      if (owners == 1 || m < M) {
+        const uint4 u = *reinterpret_cast<const uint4*>(&grow[slot][q * 4]);
+        const float4 v = make_float4(__uint_as_float(u.x), __uint_as_float(u.y),
+                                     __uint_as_float(u.z), __uint_as_float(u.w));
+        st_async4(remote(smem_u32(&gall[m][q * 8]), d), v, remote(mb_g, d));
+      }
     }
   }
 
@@ -495,28 +614,43 @@ __global__ void __launch_bounds__(GATE_MMA_THREADS) gates_mma_kernel(Args a) {
     const int up_row = warp * 16 + row;
     const uint8_t* fa = fg + up_row * C::RS;
     const uint8_t* fb = fa + 8 * C::RS;
-    const __nv_bfloat16* gv = gall[row < M ? row : 0];
-    float df[4] = {}, dg[4] = {};
+    constexpr int up_halves = M == 9 ? 1 : halves;
+    float df[up_halves][4] = {}, dg[up_halves][4] = {};
 #pragma unroll
     for (int k = 0; k < RANK; k += 32) {
       const int col = k + pair * 8;
-      const uint4 v = *reinterpret_cast<const uint4*>(gv + col);
+      [[maybe_unused]] uint4 narrow_v;
+      if constexpr (M <= 8) narrow_v = *reinterpret_cast<const uint4*>(&gall[row < M ? row : 0][col]);
       const uint4 f0 = *reinterpret_cast<const uint4*>(fa + 2 * col);
       const uint4 f1 = *reinterpret_cast<const uint4*>(fb + 2 * col);
       const uint4 g0 = *reinterpret_cast<const uint4*>(fa + C::SLICE + 2 * col);
       const uint4 g1 = *reinterpret_cast<const uint4*>(fb + C::SLICE + 2 * col);
-      nvfp4::mma_bf16(df, f0.x, f1.x, f0.y, f1.y, v.x, v.y);
-      nvfp4::mma_bf16(df, f0.z, f1.z, f0.w, f1.w, v.z, v.w);
-      nvfp4::mma_bf16(dg, g0.x, g1.x, g0.y, g1.y, v.x, v.y);
-      nvfp4::mma_bf16(dg, g0.z, g1.z, g0.w, g1.w, v.z, v.w);
+#pragma unroll
+      for (int h = 0; h < up_halves; ++h) {
+        const int m = 8 * h + row;
+        uint4 v;
+        if constexpr (M <= 8) v = narrow_v;
+        else v = *reinterpret_cast<const uint4*>(&gall[m < M ? m : 0][col]);
+        nvfp4::mma_bf16(df[h], f0.x, f1.x, f0.y, f1.y, v.x, v.y);
+        nvfp4::mma_bf16(df[h], f0.z, f1.z, f0.w, f1.w, v.z, v.w);
+        nvfp4::mma_bf16(dg[h], g0.x, g1.x, g0.y, g1.y, v.x, v.y);
+        nvfp4::mma_bf16(dg[h], g0.z, g1.z, g0.w, g1.w, v.z, v.w);
+      }
     }
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      const int m = 2 * pair + (i & 1);
-      const int c = pass * C::TILE_C + up_row + (i / 2) * 8;
+    for (int i = 0; i < 4 * up_halves; ++i) {
+      const int m = 8 * (i / 4) + 2 * pair + (i & 1);
+      const int c = pass * C::TILE_C + up_row + ((i / 2) % 2) * 8;
       if (m < M) {
         const int j = m * H + c0 + c;
-        gated[m][c] = (1.f - tanhf(df[i])) * hg[j] + tanhf(dg[i]) * mg[j];
+        gated[m][c] = (1.f - tanhf(df[i / 4][i % 4])) * hg[j] + tanhf(dg[i / 4][i % 4]) * mg[j];
+      }
+    }
+    if constexpr (M == 9) {
+      if (t < C::TILE_C) {
+        const int c = pass * C::TILE_C + t, j = 8 * H + c0 + c;
+        const uint8_t* f = fg + t * C::RS;
+        gated[8][c] = gate_ninth_mix(gall[8], f, f + C::SLICE, hg[j], mg[j]);
       }
     }
   }
@@ -534,7 +668,7 @@ __global__ void __launch_bounds__(GATE_MMA_THREADS) gates_mma_kernel(Args a) {
 #pragma unroll
       for (int m = 0; m < M; ++m) {
         const float v = gated[m][c];
-        values[pass][m] = v;
+        if constexpr (M <= 8) values[pass][m] = v;
         sq[m] = pass == 0 ? v * v : fmaf(v, v, sq[m]);
         if (a.out_f32) a.out_f32[(first_row + m) * H + channel] = v;
       }
@@ -551,7 +685,8 @@ __global__ void __launch_bounds__(GATE_MMA_THREADS) gates_mma_kernel(Args a) {
 #pragma unroll
       for (int pass = 0; pass < C::PASSES; ++pass) {
         const int c = c0 + pass * C::TILE_C + t;
-        a.out_bf16[(first_row + m) * H + c] = __float2bfloat16_rn(values[pass][m] * rinv * norm[pass]);
+        const float v = M > 8 ? gated[m][pass * C::TILE_C + t] : values[pass][m];
+        a.out_bf16[(first_row + m) * H + c] = __float2bfloat16_rn(v * rinv * norm[pass]);
       }
     }
   }
@@ -565,7 +700,7 @@ void launch_gates(int G, int M, const Args& a, bool pdl, cudaStream_t stream) {
     constexpr int MM = decltype(mc)::value;
     if constexpr (MMA && MM >= 2) {
       static_assert(!MMA || !FG32);
-      constexpr int SMEM = C::SMEM + sizeof(float[MM][C::CPC]);
+      constexpr int SMEM = gates_mma_dynamic<CL, MM>();
       auto kernel = hoist ? gates_mma_kernel<CL, MM, true, Args> : gates_mma_kernel<CL, MM, false, Args>;
       launch_ex(kernel, dim3(G * CL), GATE_MMA_THREADS, SMEM, CL, pdl, stream, a);
     } else {
@@ -573,7 +708,19 @@ void launch_gates(int G, int M, const Args& a, bool pdl, cudaStream_t stream) {
       launch_ex(kernel, dim3(G * CL), C::NT, C::SMEM, CL, pdl, stream, a);
     }
   };
-  switch (M) {
+  if constexpr (std::is_same_v<Args, WideGateArgs>) {
+    switch (M) {
+      case 9: go(std::integral_constant<int, 9>{}); break;
+      case 10: go(std::integral_constant<int, 10>{}); break;
+      case 11: go(std::integral_constant<int, 11>{}); break;
+      case 12: go(std::integral_constant<int, 12>{}); break;
+      case 13: go(std::integral_constant<int, 13>{}); break;
+      case 14: go(std::integral_constant<int, 14>{}); break;
+      case 15: go(std::integral_constant<int, 15>{}); break;
+      case 16: go(std::integral_constant<int, 16>{}); break;
+      default: require(false, "message_gates: wide token count must be in 9..16");
+    }
+  } else switch (M) {
     case 1: go(std::integral_constant<int, 1>{}); break;
     case 2: go(std::integral_constant<int, 2>{}); break;
     case 3: go(std::integral_constant<int, 3>{}); break;
@@ -654,13 +801,7 @@ void message_gates(const float* h, bool h_shared, const float* msg, int G, int M
   if (M <= 8) {
     launch(M, a);
   } else {
-    GateTileArgs tile{a, M};
-    launch(8, tile);
-    tile.h += 8 * H;
-    tile.msg += 8 * H;
-    tile.out_bf16 += 8 * H;
-    if (tile.out_f32) tile.out_f32 += 8 * H;
-    launch(M - 8, tile);
+    launch(M, WideGateArgs{a, wide_weight_load(w_down, sizeof(__nv_bfloat16) * 2 * H)});
   }
 }
 

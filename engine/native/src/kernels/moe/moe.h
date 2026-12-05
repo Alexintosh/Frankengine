@@ -25,18 +25,42 @@ void moe_up(const __nv_bfloat16* x, int M, const int* idx, const void* w13, cons
 // moe_down: W2 GEMV + routing-weighted sum + post-MLP conv with state update. act bf16 [M, 8, I],
 // wts fp32 [M, 8], w2 [128, H, I(/2)] + scales [128, H, I/16 | I/32] (+ factor), conv_w fp32 [H, 4],
 // conv_state fp32 [3, H], out fp32 [M, H], conv_hist fp32 [M, H] (BF16-rounded conv inputs) or null.
+// Optional FP32 workspace [M, 8, H] enables independent SM100 expert tiles.
 // pdl: valid only right after moe_up (idx is read before the PDL wait).
 void moe_down(const __nv_bfloat16* act, int M, const int* idx, const float* wts, const void* w2,
               const void* w2_scale, const float* w2_factor, Format fmt, const float* conv_w, float* conv_state,
-              float* out, float* conv_hist, bool pdl, cudaStream_t stream);
+              float* out, float* conv_hist, bool pdl, cudaStream_t stream, float* workspace = nullptr);
 
 // Local W2 weighted sum before rank reduction. intermediate is the physical local row width.
 // Write FP32/BF16 [M, H] and/or unrounded per-expert dots [M, 8, H]. The wide in-block path sums in first-expert order.
-// An optional FP32 workspace [M, 8, H] enables the independent expert/tile kernel on sharded widths for M>=2.
+// An optional FP32 workspace [M, 8, H] enables the independent expert/tile kernel on every SM100 width and token count.
+// Other architectures use it for sharded widths at M >= 2.
 void moe_down_partial(const __nv_bfloat16* act, int M, const int* idx, const float* wts, const void* w2,
                       const void* w2_scale, const float* w2_factor, Format fmt, int intermediate,
                       __nv_bfloat16* out_bf16, float* out_f32, float* expert_dots,
                       bool pdl, cudaStream_t stream, float* workspace = nullptr);
+
+#if defined(INGINE_BUILD_SM100_DECODE_MOE)
+namespace sm100 {
+enum class Mode { Up, Dots, Partial };
+struct Args {
+    const __nv_bfloat16* x;
+    const int* idx;
+    const uint8_t* codes;
+    const uint8_t* scales;
+    const float* factors;
+    int tokens, intermediate;
+    __nv_bfloat16* bf16;
+    float* dots;
+    const float* weights;
+    float* out;
+};
+bool enabled();
+// Tests change the decode switch between identical launches on the current device.
+void reload_policy();
+void run(Mode mode, Format format, const Args& args, bool pdl, cudaStream_t stream);
+}  // namespace sm100
+#endif
 
 // dequant_experts: decode experts[0..n) (int32 device) of one weight ([128, rows, cols] in checkpoint
 // encoding: NVFP4 codes u8 [128, rows, cols/2] + e4m3 scales [128, rows, cols/16] + factor fp32 [128];
