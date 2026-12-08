@@ -1,11 +1,67 @@
 #include "kernels/megakernel/megakernel_device.cuh"
 
+#include <algorithm>
+#include <cstdio>
+#include <mutex>
+#include <vector>
+
 namespace ingine::kernels::mega {
 namespace {
 using namespace device;
 constexpr int H = 2304, D = 128, W = 2048;
 constexpr int Groups = H / 16;
 static_assert(sizeof(Draft) < 32764);
+
+enum ProfileStage {
+  ConvAttn, Qkv, Rope, Attend, OProj, OConv, ConvMlp, GatedMlp, DownProj, DownConv,
+  FinalNorm, HeadProj, Select16Merge, TotalKernel, Calls = 15
+};
+
+// Module storage is zeroed once per device. Capturing the first launch or
+// replaying a graph requires no allocation, reset, or host readback.
+__device__ unsigned long long stage_ns[16];
+
+struct StageClock {
+  unsigned long long last, elapsed[TotalKernel];
+
+  __device__ __forceinline__ static unsigned long long now() {
+    unsigned long long ns;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(ns) :: "memory");
+    return ns;
+  }
+
+  __device__ __forceinline__ void start() {
+    for (auto& ns : elapsed) ns = 0;
+    last = now();
+  }
+
+  __device__ __forceinline__ void mark(ProfileStage stage) {
+    const auto end = now();
+    elapsed[stage] += end - last;
+    last = end;
+  }
+
+  __device__ __forceinline__ void publish() const {
+    unsigned long long total = 0;
+    for (int i = 0; i < TotalKernel; ++i) {
+      total += elapsed[i];
+      atomicAdd(stage_ns + i, elapsed[i]);
+    }
+    atomicAdd(stage_ns + TotalKernel, total);
+    atomicAdd(stage_ns + Calls, 1ull);
+  }
+};
+
+__device__ __forceinline__ StageClock& stage_clock() {
+  __shared__ StageClock clock;
+  return clock;
+}
+
+template <bool Profile>
+__device__ __forceinline__ void mark(ProfileStage stage) {
+  if constexpr (Profile)
+    if (blockIdx.x == 0 && threadIdx.x == 0) stage_clock().mark(stage);
+}
 
 // These are the rounded FP32 frequencies used by normalize_head_row in DFlash2.
 __device__ constexpr float RopeInvFreq[D / 2] = {
@@ -605,10 +661,11 @@ __device__ __forceinline__ void draft_logits(const Draft& a) {
   }
 }
 
-template <int Tokens>
+template <int Tokens, bool Profile>
 __device__ __forceinline__ void project_head(const Draft& a) {
   draft_logits<Tokens>(a);
   barrier();
+  mark<Profile>(HeadProj);
   // The final projection is dead after final_norm. Its H BF16 values per
   // token hold up to 36 stripe lists while preserving all vocabulary logits.
   constexpr int MaxStripes = H * sizeof(Bf) / (16 * sizeof(head::Candidate));
@@ -625,9 +682,9 @@ __device__ __forceinline__ void project_head(const Draft& a) {
   }
 }
 
-template <int Tokens>
+template <int Tokens, bool Profile>
 __device__ __forceinline__ void finish_head(const Draft& a) {
-  if (a.head.codes) project_head<Tokens>(a);
+  if (a.head.codes) project_head<Tokens, Profile>(a);
   if (a.sharded_head) merge_head(a);
 }
 
@@ -636,8 +693,10 @@ __device__ __noinline__ void reduce_projection(const Draft& a, int op) {
   allreduce(a.comm, a.partial, a.rows * H, (a.rows << 8) | op);
 }
 
-template <int Tokens>
+template <int Tokens, bool Profile>
 __global__ void __maxnreg__(80) draft_kernel(const __grid_constant__ Draft a, float* scratch) {
+  if constexpr (Profile)
+    if (blockIdx.x == 0 && threadIdx.x == 0) stage_clock().start();
   __shared__ ProjectionTile tile;
   const int pos = a.position ? *a.position : a.start;
   if (pos < 0 || pos > INT_MAX - a.rows) asm volatile("trap;");
@@ -660,9 +719,11 @@ __global__ void __maxnreg__(80) draft_kernel(const __grid_constant__ Draft a, fl
       write_projection(a, conv.weights, scratch, a.coeff);
       barrier();
       convolve(a, conv, false);
+      mark<Profile>(mlp ? ConvMlp : ConvAttn);
     } else if (stage == Stage::GateUp) {
       finish_gated(a, l, scratch, grouped);
       barrier();
+      mark<Profile>(GatedMlp);
     } else if (stage == Stage::Qkv) {
       if (!grouped) {
         const float* k = scratch + Stripes * a.rows * l.q.rows;
@@ -671,11 +732,14 @@ __global__ void __maxnreg__(80) draft_kernel(const __grid_constant__ Draft a, fl
         write_projection(a, l.v, k + Stripes * a.rows * l.k.rows, a.v);
         barrier();
       }
+      mark<Profile>(Qkv);
       rope(a, a.q, l.qnorm, l.q.rows / D, pos);
       rope(a, a.k, l.knorm, l.k.rows / D, pos);
       barrier();
+      mark<Profile>(Rope);
       if (pos > 64) attend<true>(a, l, pos);
       else attend<false>(a, l, pos);
+      mark<Profile>(Attend);
     } else {
       const bool local = a.comm.ranks == 1;
       write_projection(a, mlp ? l.down : l.o, scratch, local ? a.projection : nullptr);
@@ -684,19 +748,83 @@ __global__ void __maxnreg__(80) draft_kernel(const __grid_constant__ Draft a, fl
         for (int i = tid(); i < a.rows * H; i += stride()) a.projection[i] = __float2bfloat16_rn(a.partial[i]);
       }
       barrier();
+      mark<Profile>(mlp ? DownProj : OProj);
       convolve(a, conv, true);
+      mark<Profile>(mlp ? DownConv : OConv);
     }
   }
   normalize(a, a.final_norm);
-  if (a.head.codes || a.sharded_head) finish_head<Tokens>(a);
+  mark<Profile>(FinalNorm);
+  if (a.head.codes || a.sharded_head) {
+    finish_head<Tokens, Profile>(a);
+    if constexpr (Profile) {
+      // CTA zero can finish its selection before another row's CTA.
+      barrier();
+      mark<Profile>(Select16Merge);
+    }
+  }
+  if constexpr (Profile)
+    if (blockIdx.x == 0 && threadIdx.x == 0) stage_clock().publish();
+}
+
+struct ProfileDevices {
+  std::mutex mutex;
+  std::vector<int> ids;
+};
+
+ProfileDevices& profile_devices() {
+  static ProfileDevices devices;
+  return devices;
+}
+
+void dump_profile() {
+  constexpr const char* names[] = {"conv_attn", "qkv", "rope", "attend", "o_proj", "o_conv", "conv_mlp",
+                                   "gated_mlp", "down_proj", "down_conv", "final_norm", "head_proj",
+                                   "select16_merge", "total_kernel"};
+  static_assert(sizeof(names) / sizeof(*names) == TotalKernel + 1);
+  auto& devices = profile_devices();
+  const std::lock_guard lock(devices.mutex);
+  int original;
+  const auto have_device = cudaGetDevice(&original);
+  for (int device : devices.ids) {
+    unsigned long long ns[16];
+    auto err = cudaSetDevice(device);
+    if (err == cudaSuccess) err = cudaDeviceSynchronize();
+    if (err == cudaSuccess) err = cudaMemcpyFromSymbol(ns, stage_ns, sizeof(ns));
+    if (err != cudaSuccess) {
+      std::fprintf(stderr, "draft profile device=%d readback failed: %s\n", device, cudaGetErrorString(err));
+      continue;
+    }
+    std::fprintf(stderr, "draft profile device=%d calls=%llu\n", device, ns[Calls]);
+    if (!ns[Calls]) continue;
+    std::fprintf(stderr, "%-16s %12s %10s\n", "stage", "us/draft", "% of total");
+    for (int i = 0; i <= TotalKernel; ++i)
+      std::fprintf(stderr, "%-16s %12.3f %9.2f%%\n", names[i], ns[i] / (1000.0 * ns[Calls]),
+                   ns[TotalKernel] ? 100.0 * ns[i] / ns[TotalKernel] : 0.0);
+  }
+  if (have_device == cudaSuccess) cudaSetDevice(original);
+}
+
+void register_profile_device(int device) {
+  static thread_local int last = -1;
+  if (last == device) return;
+  auto& devices = profile_devices();
+  const std::lock_guard lock(devices.mutex);
+  if (devices.ids.empty() && std::atexit(dump_profile) != 0)
+    throw std::runtime_error("could not register draft profile dumper");
+  if (std::find(devices.ids.begin(), devices.ids.end(), device) == devices.ids.end()) devices.ids.push_back(device);
+  last = device;
 }
 }  // namespace
 
 void draft_with_workspace(const Draft& args, float* scratch, cudaStream_t stream) {
   if (args.rows < 1 || args.rows > 16) throw std::invalid_argument("invalid draft width");
-  auto kernel = args.rows <= 8 ? draft_kernel<8> : draft_kernel<16>;
+  static const bool profile = enabled("INGINE_MEGA_PROFILE");
   int device, sms, resident;
   CUDA_CHECK(cudaGetDevice(&device));
+  if (profile) register_profile_device(device);
+  auto kernel = profile ? (args.rows <= 8 ? draft_kernel<8, true> : draft_kernel<16, true>)
+                        : (args.rows <= 8 ? draft_kernel<8, false> : draft_kernel<16, false>);
   CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
   CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&resident, kernel, DraftThreads, 0));
   void* argv[] = {const_cast<Draft*>(&args), &scratch};

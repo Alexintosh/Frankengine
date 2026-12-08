@@ -170,7 +170,34 @@ double near(const T* actual, const T* expected, size_t n, float limit, const cha
   return relative;
 }
 
-void compare_logits(const Buffers& actual, const Buffers& reference, int position, const Weights& w, cudaStream_t s) {
+// Keep compact summaries before the second launch overwrites the first
+// token's convolution state. Values for BF16 and E4M3 are exact in FP32.
+struct StateDiff {
+  const char* field;
+  int visit;
+  size_t changed{}, index{};
+  double actual{}, reference{};
+};
+
+template <class T>
+StateDiff state_diff(const char* field, int visit, const T* out, const T* ref, size_t count) {
+  StateDiff d{field, visit};
+  for (size_t i = 0; i < count; ++i) {
+    const double x = static_cast<double>(ref[i]), y = static_cast<double>(out[i]);
+    if (x != y) {
+      if (!d.changed || std::abs(y - x) > std::abs(d.actual - d.reference)) {
+        d.index = i;
+        d.actual = y;
+        d.reference = x;
+      }
+      ++d.changed;
+    }
+  }
+  return d;
+}
+
+bool compare_logits(const Buffers& actual, const Buffers& reference, int position, const Weights& w, cudaStream_t s,
+                    const std::vector<StateDiff>& initial_state) {
   const size_t n = size_t(actual.m) * UNPADDED_VOCAB;
   const auto x = download<float>(actual.logits.data, n), y = download<float>(reference.logits.data, n);
   double total_kl = 0, max_kl = 0;
@@ -196,6 +223,14 @@ void compare_logits(const Buffers& actual, const Buffers& reference, int positio
   const double mean_kl = total_kl / actual.m;
   std::fprintf(stderr, "verifier M=%d position=%d mean KL %.9g max KL %.9g top1 %d/%d\n",
                actual.m, position, mean_kl, max_kl, top1_matches, actual.m);
+  if (position == 1 && mean_kl > .01) {
+    for (const auto& d : initial_state) {
+      std::fprintf(stderr, "position=0 visit=%d %s changed=%zu", d.visit, d.field, d.changed);
+      if (d.changed)
+        std::fprintf(stderr, " worst_index=%zu fused=%a reference=%a", d.index, d.actual, d.reference);
+      std::fputc('\n', stderr);
+    }
+  }
   if (mean_kl > .01 || max_kl > .25 || top1_matches != actual.m) {
     // Re-project the very same normalized hidden state through the discrete
     // head. This isolates head arithmetic from drift earlier in the visit loop.
@@ -213,9 +248,7 @@ void compare_logits(const Buffers& actual, const Buffers& reference, int positio
     std::fprintf(stderr, "final RMSNorm relative RMS %.9g, same-input NVFP4 head max absolute logit difference %.9g\n",
                  xf_rms, max_error);
   }
-  INGINE_CHECK(top1_matches == actual.m);
-  INGINE_CHECK(max_kl <= .25);
-  INGINE_CHECK(mean_kl <= .01);
+  return top1_matches == actual.m && max_kl <= .25 && mean_kl <= .01;
 }
 
 void verifier(const Weights& w, cudaStream_t s) {
@@ -225,6 +258,7 @@ void verifier(const Weights& w, cudaStream_t s) {
   Decoder persistent(w, abl, fused, false, nullptr, nullptr, nullptr, 16);
   DeviceBuffer pos(sizeof(std::int64_t));
   std::int64_t position = 0;
+  std::vector<StateDiff> initial_state;
   for (int m : {1, 8, 16, 9}) {
     auto x = make_buffers(m), y = make_buffers(m);
     INGINE_TEST_CUDA(cudaDeviceSynchronize());
@@ -252,7 +286,26 @@ void verifier(const Weights& w, cudaStream_t s) {
       }
       INGINE_TEST_CUDA(cudaGraphLaunch(exec, s));
       INGINE_TEST_CUDA(cudaStreamSynchronize(s));
-      compare_logits(x, y, int(position), w, s);
+      const bool parity = compare_logits(x, y, int(position), w, s, initial_state);
+      if (!parity && position == 1) {
+        // Replay the same graph with the discrete decoder's exact prefix.
+        // This separates errors carried by token zero from token one's math.
+        ScopedEnv off("INGINE_SM100_MEGAKERNEL", "0");
+        const std::int64_t zero = 0, prefix_token = 1234;
+        reset_state(baseline, s);
+        INGINE_TEST_CUDA(cudaMemcpyAsync(pos.p, &zero, sizeof(zero), cudaMemcpyHostToDevice, s));
+        INGINE_TEST_CUDA(cudaMemcpyAsync(y.token.data, &prefix_token, sizeof(prefix_token), cudaMemcpyHostToDevice, s));
+        reference.decode(y, static_cast<std::int64_t*>(pos.p), true, s);
+        copy_state_prefix(baseline, fused, 1, s);
+        INGINE_TEST_CUDA(cudaMemcpyAsync(pos.p, &position, sizeof(position), cudaMemcpyHostToDevice, s));
+        INGINE_TEST_CUDA(cudaMemcpyAsync(y.token.data, ids.data(), sizeof(ids[0]), cudaMemcpyHostToDevice, s));
+        reference.decode(y, static_cast<std::int64_t*>(pos.p), true, s);
+        INGINE_TEST_CUDA(cudaGraphLaunch(exec, s));
+        INGINE_TEST_CUDA(cudaStreamSynchronize(s));
+        std::fputs("replay with identical reference KV, ring tags and convolution state\n", stderr);
+        compare_logits(x, y, int(position), w, s, {});
+      }
+      INGINE_CHECK(parity);
       auto tt = download<mega::Bf>(x.taps.data, x.taps.bytes() / 2);
       auto tr = download<mega::Bf>(y.taps.data, y.taps.bytes() / 2);
       const double taps_rms = near(tt.data(), tr.data(), tt.size(), .03f, "taps", m, position);
@@ -263,17 +316,27 @@ void verifier(const Weights& w, cudaStream_t s) {
         auto out = download<float>((x.*member).data, ref.size());
         near(out.data(), ref.data(), ref.size(), .03f, name, m, position);
       }
-      INGINE_CHECK(download<std::int64_t>(baseline.ring_pos.data, baseline.ring_pos.bytes() / 8) ==
-                   download<std::int64_t>(fused.ring_pos.data, fused.ring_pos.bytes() / 8));
+      const auto ref_pos = download<std::int64_t>(baseline.ring_pos.data, baseline.ring_pos.bytes() / 8);
+      const auto out_pos = download<std::int64_t>(fused.ring_pos.data, ref_pos.size());
+      INGINE_CHECK(out_pos == ref_pos);
       for (auto [name, member] : {std::pair{"conv_k", &State::conv_k}, {"conv_v", &State::conv_v},
                                   {"conv_attn", &State::conv_attn}, {"conv_mlp", &State::conv_mlp}}) {
         auto ref = download<float>((baseline.*member).data, (baseline.*member).bytes() / sizeof(float));
         auto out = download<float>((fused.*member).data, ref.size());
+        if (position == 0) {
+          const size_t width = ref.size() / NUM_VISITS;
+          for (int v = 0; v < NUM_VISITS; ++v)
+            initial_state.push_back(state_diff(name, v, out.data() + v * width, ref.data() + v * width, width));
+        }
         near(out.data(), ref.data(), ref.size(), .03f, name, m, position);
       }
       const size_t count = m * KV_DIM;
       for (int v = 0; v < NUM_VISITS; ++v) {
         auto visit = mega::visit(v);
+        if (position == 0 && !visit.full) {
+          const size_t start = size_t(visit.kv) * WINDOW;
+          initial_state.push_back(state_diff("ringpos", v, out_pos.data() + start, ref_pos.data() + start, WINDOW));
+        }
         for (bool key : {true, false}) {
           auto cache = [&](const State& st) {
             if (visit.full) return key ? st.k_full_at(visit.kv) : st.v_full_at(visit.kv);
@@ -287,10 +350,12 @@ void verifier(const Weights& w, cudaStream_t s) {
             std::vector<float> r(count), x(count);
             std::transform(rb.begin(), rb.end(), r.begin(), e4m3_to_float);
             std::transform(xb.begin(), xb.end(), x.begin(), e4m3_to_float);
+            if (position == 0) initial_state.push_back(state_diff(key ? "full K" : "full V", v, x.data(), r.data(), count));
             near(x.data(), r.data(), count, .05f, key ? "full K" : "full V", m, position, v);
           } else {
             auto r = download<mega::Bf>(ptr<mega::Bf>(ref) + offset, count);
             auto x = download<mega::Bf>(ptr<mega::Bf>(out) + offset, count);
+            if (position == 0) initial_state.push_back(state_diff(key ? "ring K" : "ring V", v, x.data(), r.data(), count));
             near(x.data(), r.data(), count, .03f, key ? "ring K" : "ring V", m, position, v);
           }
         }

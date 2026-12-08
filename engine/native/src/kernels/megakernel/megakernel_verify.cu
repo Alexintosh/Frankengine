@@ -1,10 +1,13 @@
 #include "kernels/megakernel/megakernel_device.cuh"
 #include "kernels/common/residual_conv.cuh"
 #include "model/model_data.h"
+#include <algorithm>
+#include <cstdio>
+#include <mutex>
+#include <vector>
 #ifdef INGINE_MEGAKERNEL_NVLS
 #include "intra_node_backend.h"
 #include <map>
-#include <mutex>
 #include <numeric>
 #endif
 
@@ -13,6 +16,57 @@ namespace {
 using namespace device;
 using namespace model;
 constexpr int H = HIDDEN, D = HEAD_DIM;
+enum ProfileStage {
+  Embed, Mix, GatesStage, Wproj, Attn, Wo, EpilogueAttn, Router, MoeW13, MoeW2,
+  EpilogueMlp, FinalNorm, Head, TotalKernel, Calls = 15
+};
+
+// Module storage is zeroed once per device. Capturing the first launch or
+// replaying a graph requires no allocation, reset, or host readback.
+__device__ unsigned long long stage_ns[16];
+
+struct StageClock {
+  volatile unsigned long long last, elapsed[TotalKernel];
+
+  __device__ __forceinline__ static unsigned long long now() {
+    unsigned long long ns;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(ns) :: "memory");
+    return ns;
+  }
+
+  __device__ __forceinline__ void start() {
+    for (auto& ns : elapsed) ns = 0;
+    last = now();
+  }
+
+  __device__ __forceinline__ void mark(ProfileStage stage) {
+    const auto end = now();
+    elapsed[stage] = elapsed[stage] + (end - last);
+    last = end;
+  }
+
+  __device__ __forceinline__ void publish() const {
+    unsigned long long total = 0;
+    for (int i = 0; i < TotalKernel; ++i) {
+      total += elapsed[i];
+      atomicAdd(stage_ns + i, elapsed[i]);
+    }
+    atomicAdd(stage_ns + TotalKernel, total);
+    atomicAdd(stage_ns + Calls, 1ull);
+  }
+};
+
+__device__ __forceinline__ StageClock& stage_clock() {
+  __shared__ StageClock clock;
+  return clock;
+}
+
+template <bool Profile>
+__device__ __forceinline__ void mark(ProfileStage stage) {
+  if constexpr (Profile)
+    if (blockIdx.x == 0 && threadIdx.x == 0) stage_clock().mark(stage);
+}
+
 struct Gates {
   const Bf *down, *forget, *gain;
 };
@@ -60,6 +114,7 @@ union alignas(16) VerifyScratch {
   struct {
     float numerators[warps][D], peaks[warps], sums[warps];
   } attn;
+  uint32_t weight_words[warps][4][4][32];
   Bf down[GATE_RANK];
   int expert_index[EXPERTS];
   head::Candidate candidates[verify_threads];
@@ -77,7 +132,9 @@ __device__ __forceinline__ float verify_sum(float x) {
   x = warp_sum(x);
   if (!lane) partial[threadIdx.x / 32] = x;
   __syncthreads();
-  x = warp_sum(lane < warps ? partial[lane] : 0.f);
+  x = 0.f;
+#pragma unroll
+  for (int w = 0; w < warps; ++w) x += partial[w];
   __syncthreads();
   return x;
 }
@@ -87,36 +144,6 @@ __device__ __forceinline__ float verify_inverse_rms(const T* x, int n) {
   float s = 0;
   for (int c = threadIdx.x; c < n; c += verify_threads) s = fmaf(float(x[c]), float(x[c]), s);
   return rsqrtf(verify_sum(s) / n + EPS);
-}
-
-// A cooperative launch guarantees that every producer CTA is resident. These
-// handoffs have at most 48 producers, usually one at M=1. The next dense
-// projection can start as soon as its input rows are visible. Its following
-// grid barrier also retires readers before the storage is reused.
-constexpr int ready_words = 3 * 16;
-__device__ unsigned* ready_flags(const Verify& a) {
-  return reinterpret_cast<unsigned*>(a.logits + a.m * UNPADDED_VOCAB - 3 * H - ready_words);
-}
-
-__device__ void publish_rows(const Verify& a, int rows, unsigned epoch) {
-  if (a.comm.ranks > 1 || !epoch) {
-    barrier();
-    return;
-  }
-  auto* flags = ready_flags(a);
-  const unsigned producers = min(unsigned(rows), gridDim.x);
-  if (blockIdx.x < producers) {
-    __syncthreads();
-    if (!threadIdx.x)
-      asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(flags + blockIdx.x), "r"(epoch) : "memory");
-  }
-  if (threadIdx.x < producers) {
-    unsigned observed;
-    do {
-      asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(observed) : "l"(flags + threadIdx.x) : "memory");
-    } while (observed < epoch);
-  }
-  __syncthreads();
 }
 
 struct Blocks {
@@ -137,7 +164,7 @@ __device__ Blocks blocks(int layer, int pass) {
 
 __device__ void mix(VerifyScratch& scratch, const Verify& a, Blocks blocks, const float* base, const float* write,
                     const float* dir, const float* aw, float* partial, const float* query, int nq, const float* norm,
-                    float* out, Bf* normalized, int tap = -1, bool copy_norm = false, bool publish = true, unsigned epoch = 0) {
+                    float* out, Bf* normalized, int tap = -1, bool copy_norm = false, bool publish = true) {
   auto& [current, mixed, inv, scores, moments] = scratch.mix;
   for (int r = blockIdx.x; r < a.m; r += gridDim.x) {
     const int off = r * H;
@@ -240,7 +267,7 @@ __device__ void mix(VerifyScratch& scratch, const Verify& a, Blocks blocks, cons
       __syncthreads();
     }
   }
-  if (publish) publish_rows(a, a.m, epoch);
+  if (publish) barrier();
 }
 
 enum class WeightType { Bf16, Fp8, Nvfp4, Mxfp8 };
@@ -292,6 +319,25 @@ __device__ __forceinline__ void mma_columns(MmaTile<Halves>& total, const uint8_
         if (live && r + 8 < end_row) hi = l2::ld_stream<l2::Evict::none>(b + off, 0);
       }
     }
+    // Each lane owns its column in four bank-aligned codeword planes.
+    auto& words = verify_scratch().weight_words[threadIdx.x / 32];
+    auto stage = [&](int plane, uint4 v) {
+      words[plane][0][lane] = v.x;
+      words[plane][1][lane] = v.y;
+      words[plane][2][lane] = v.z;
+      words[plane][3][lane] = v.w;
+    };
+    if constexpr (ExpertOrder && (nv || mx)) {
+      stage(0, mx ? lo_mx.lo : lo);
+      stage(1, mx ? hi_mx.lo : hi);
+      if constexpr (mx) {
+        stage(2, lo_mx.hi);
+        stage(3, hi_mx.hi);
+      }
+    }
+    auto staged_word = [&](int plane, int word) {
+      return *static_cast<volatile uint32_t*>(&words[plane][word][lane]);
+    };
     auto scale_at = [&](size_t index, int row) -> unsigned {
       if (!live || row >= end_row) return 0;
       if constexpr (nv) return *reinterpret_cast<const uint16_t*>(scales + index / 16);
@@ -300,14 +346,22 @@ __device__ __forceinline__ void mma_columns(MmaTile<Halves>& total, const uint8_
     };
     unsigned sa = scale_at(i + c, r), sb = scale_at(i + 8 * pitch + c, r + 8);
     MmaTile<Halves> part{};
-    // Roll the codeword decode to bound live registers for two token fragments.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1200
+    // Interleave codeword loads for the common single-fragment expert
+    // tiles. Keep the wide tile rolled to fit both accumulators.
+    constexpr int unroll_words = ExpertOrder && Halves == 1 && (nv || mx) ? 2 : 1;
+#pragma unroll unroll_words
+#else
 #pragma unroll 1
+#endif
     for (int j = 0; j < chunk; j += 8) {
-      auto decode = [&](uint4 raw, uint4 upper, unsigned scale) {
+      auto decode = [&](uint4 raw, uint4 upper, unsigned scale, int side) {
         if constexpr (Type == WeightType::Bf16) return raw;
         uint4 ret;
         if constexpr (nv) {
-          const uint32_t word = j == 0 ? raw.x : j == 8 ? raw.y : j == 16 ? raw.z : raw.w;
+          uint32_t word;
+          if constexpr (ExpertOrder) word = staged_word(side, j / 8);
+          else word = j == 0 ? raw.x : j == 8 ? raw.y : j == 16 ? raw.z : raw.w;
           const unsigned scale_byte = (scale >> (j >= 16 ? 8 : 0)) & 255;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && \
     (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FAMILY_SPECIFIC__))
@@ -328,7 +382,9 @@ __device__ __forceinline__ void mma_columns(MmaTile<Halves>& total, const uint8_
           for (int p = 0; p < 4; ++p) {
             int w = (j % 16) / 4 + p / 2;
             const uint4 v = mx && j >= 16 ? upper : raw;
-            const uint32_t word = w < 2 ? (w ? v.y : v.x) : (w == 2 ? v.z : v.w);
+            uint32_t word;
+            if constexpr (mx && ExpertOrder) word = staged_word(side + 2 * (j / 16), w);
+            else word = w < 2 ? (w ? v.y : v.x) : (w == 2 ? v.z : v.w);
             uint16_t bits = word >> (16 * (p % 2));
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FAMILY_SPECIFIC__)) && \
     (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2))
@@ -344,8 +400,8 @@ __device__ __forceinline__ void mma_columns(MmaTile<Halves>& total, const uint8_
         }
         return ret;
       };
-      auto wa = decode(mx ? lo_mx.lo : lo, lo_mx.hi, sa);
-      auto wb = decode(mx ? hi_mx.lo : hi, hi_mx.hi, sb);
+      auto wa = decode(mx ? lo_mx.lo : lo, lo_mx.hi, sa, 0);
+      auto wb = decode(mx ? hi_mx.lo : hi, hi_mx.hi, sb, 1);
 
 #pragma unroll
       for (int h = 0; h < Halves; ++h) {
@@ -457,7 +513,7 @@ __device__ void dense_project(const Matrix& w, int first, int end, const Bf* x, 
 }
 
 __device__ __forceinline__ void gates(VerifyScratch& scratch, const Verify& a, const Gates& w, const float* hidden,
-                                      float* msgs, int groups, bool shared_hidden, const float* norm, Bf* output, unsigned epoch) {
+                                      float* msgs, int groups, bool shared_hidden, const float* norm, Bf* output) {
   // y and y2 each hold two BF16 slabs. For the third QKV group the
   // three-slab output is free until every down projection finishes.
   auto inputs = [&](int g) {
@@ -520,7 +576,7 @@ __device__ __forceinline__ void gates(VerifyScratch& scratch, const Verify& a, c
     for (int c = threadIdx.x; c < H; c += verify_threads)
       output[j * H + c] = __float2bfloat16_rn(gated[c] * s * norm[(j / a.m) * H + c]);
   }
-  publish_rows(a, groups * a.m, epoch);
+  barrier();
 }
 
 __device__ __forceinline__ float attn_sum(float x) {
@@ -534,6 +590,7 @@ __device__ float clip(float sq, float cap) {
   return fminf(1.f, __fdividef(cap, norm + 1.e-6f));
 }
 
+template <bool Profile>
 __device__ void attention(VerifyScratch& scratch, const Verify& a, const LayerData& l, Visit v, int pos) {
   const int m = a.m, kv = a.layout.kvdim, hq = a.layout.qdim / D;
   const int stride_r = a.layout.rows[v.full];
@@ -546,6 +603,7 @@ __device__ void attention(VerifyScratch& scratch, const Verify& a, const LayerDa
     dense_project(l.proj, first, end, a.xin + input * m * H, m, part, stride_r, a.layout.offsets[seg] - first);
   }
   barrier();
+  mark<Profile>(Wproj);
   auto projected = [&](int t, int seg, int c) {
     float raw = part.sum(t * stride_r + a.layout.offsets[seg] + c);
     return bf(l.proj.scale ? raw * l.proj.scale[a.layout.weight_offsets[seg] + c] : raw);
@@ -616,7 +674,7 @@ __device__ void attention(VerifyScratch& scratch, const Verify& a, const LayerDa
   const int rows = v.full ? a.cap : WINDOW;
   size_t base = size_t(v.kv) * rows * kv;
   // One CTA per query and head. Eight warps cover disjoint KV positions.
-  // Each pair of lanes reads one aligned vector of eight BF16 channels.
+  // Each lane reads its four contiguous channels in either cache format.
   auto& [numerators, peaks, sums] = scratch.attn;
   const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
   for (int j = blockIdx.x; j < m * hq; j += gridDim.x) {
@@ -644,7 +702,11 @@ __device__ void attention(VerifyScratch& scratch, const Verify& a, const LayerDa
     float peak = -CUDART_INF_F, den = 0.f;
     float num[4] = {};
     const int first = v.full ? 0 : max(0, pos + t - WINDOW + 1);
-    for (int p = first + warp; p <= pos + t; p += warps) {
+    // The scalar decoder accumulates the new key first. Cached slot zero
+    // shares its partial, so both values are combined before the sink.
+    for (int step = first + warp - (m == 1 ? warps : 0); step <= pos + t - (m == 1); step += warps) {
+      if (step < first && warp != 0) continue;
+      const int p = step < first ? pos : step;
       int row = v.full ? p : p % WINDOW;
       if (!v.full && p < pos && a.ringpos[v.kv * WINDOW + row] != p) continue;
       const size_t addr = base + size_t(row) * kv + g * D + 4 * lane;
@@ -657,21 +719,15 @@ __device__ void attention(VerifyScratch& scratch, const Verify& a, const LayerDa
           out[2] = v.z;
           out[3] = v.w;
         } else if (fp8) {
-          uint4 v{};
-          if (!(lane % 4)) v = *reinterpret_cast<const uint4*>(static_cast<const uint8_t*>(cache) + addr);
-          const int first = lane & ~3;
-          uint32_t v0 = __shfl_sync(0xffffffffu, v.x, first), v1 = __shfl_sync(0xffffffffu, v.y, first);
-          uint32_t v2 = __shfl_sync(0xffffffffu, v.z, first), v3 = __shfl_sync(0xffffffffu, v.w, first);
-          dense::unpack_e4m3x4(lane & 2 ? (lane & 1 ? v3 : v2) : (lane & 1 ? v1 : v0), out);
+          const auto* packed = reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(cache) + addr);
+          dense::unpack_e4m3x4(__ldcg(packed), out);
         } else {
-          uint4 v{};
-          if (!(lane & 1)) v = *reinterpret_cast<const uint4*>(static_cast<const Bf*>(cache) + addr);
-          uint32_t hi0 = __shfl_xor_sync(0xffffffffu, v.z, 1), hi1 = __shfl_xor_sync(0xffffffffu, v.w, 1);
-          uint32_t a = lane & 1 ? hi0 : v.x, b = lane & 1 ? hi1 : v.y;
-          out[0] = dense::bf_lo(a);
-          out[1] = dense::bf_hi(a);
-          out[2] = dense::bf_lo(b);
-          out[3] = dense::bf_hi(b);
+          const auto* packed = reinterpret_cast<const uint2*>(static_cast<const Bf*>(cache) + addr);
+          const uint2 pair = __ldcg(packed);
+          out[0] = dense::bf_lo(pair.x);
+          out[1] = dense::bf_hi(pair.x);
+          out[2] = dense::bf_lo(pair.y);
+          out[3] = dense::bf_hi(pair.y);
         }
       };
       float score = 0, keys[4], values[4];
@@ -693,9 +749,9 @@ __device__ void attention(VerifyScratch& scratch, const Verify& a, const LayerDa
       float bias = lane < D_REL && dist < REL_EXTENT ? rel * l.rp[lane * REL_EXTENT + dist] : 0.f;
       score = fmaf(bf(attn_sum(bias)), log2e, score);
       float next = fmaxf(peak, score), carry = exp2f(peak - next), weight = exp2f(score - next);
-      den = den * carry + weight;
+      den = __fadd_rn(__fmul_rn(den, carry), weight);
 #pragma unroll
-      for (int k = 0; k < 4; ++k) num[k] = num[k] * carry + weight * values[k];
+      for (int k = 0; k < 4; ++k) num[k] = fmaf(weight, values[k], __fmul_rn(num[k], carry));
       peak = next;
     }
     if (!lane) {
@@ -761,7 +817,11 @@ __device__ __forceinline__ void verify_phase(const DomainView& d, unsigned signa
       failed |= acquire(&peer->failed_epoch) != 0 || (ready && acquire(&peer->signature) != signature);
     }
     if (failed) {
-      release(&local->failed_epoch, (acquire(&local->phase) + 1) / 2);
+      // Reload the control pointer on the cold trap path. Keeping it live
+      // throughout both collectives spills the address in the success path.
+      const volatile int& rank = d.rank;
+      auto* failed_rank = d.control[rank];
+      release(&failed_rank->failed_epoch, (acquire(&failed_rank->phase) + 1) / 2);
       asm volatile("trap;");
     }
     if (!ready) release(&local->completed, phase / 2);
@@ -793,8 +853,7 @@ __device__ __forceinline__ void reduce_projection(const DomainView& d, int count
 #endif
 }
 
-// Keep W2 dots outside the message buffers. A later token's convolution
-// still reads preceding rows while their CTAs can already start the next mix.
+// W2 emits one FP32 slab per selected expert in the vocabulary workspace.
 static_assert(UNPADDED_VOCAB / 8 >= TOP_K * H);
 __device__ float* expert_slab(const Verify& a, int k) {
   float* base = a.comm.ranks == 1 ? a.logits : a.comm.shards[a.comm.rank];
@@ -808,67 +867,24 @@ __device__ float weighted_experts(const Verify& a, int t, int c) {
   return total;
 }
 
-// TP=1 has a full vocabulary buffer. Its last three rows of H floats are
-// disjoint from every projection plane. Save old history while producers
-// compute the next projection so each token CTA can finish its own window.
-__device__ float* old_window(const Verify& a) { return a.logits + a.m * UNPADDED_VOCAB - 3 * H; }
-
-__device__ void save_window(const Verify& a, int v, bool mlp) {
-  if (a.comm.ranks == 1) {
-    for (int i = tid(); i < 3 * H; i += stride())
-      old_window(a)[i] = a.state[2 + mlp][v * 3 * H + i];
-  }
-}
-
-template <bool Mlp>
-__device__ void local_epilogue(const Verify& a, int v, const float* conv, float* out) {
-  float* state = a.state[2 + Mlp] + v * 3 * H;
+// Keep each channel's three historical inputs with one owner through all
+// M rows, just like proj_conv and moe_down. Commit the shifted window once.
+template <bool Mlp, bool MultiRank>
+__device__ void epilogue(const Verify& a, int v, const float* conv, float* out) {
+  if constexpr (MultiRank) reduce_projection(a.comm, a.m * H, (a.m << 8) | (2 * v + Mlp));
   const auto& wo = a.layers[visit(v).layer].wo;
   const auto part = projection_workspace(a, H, a.m == 1 ? 1 : a.layout.qdim / 384);
-  for (int t = blockIdx.x; t < a.m; t += gridDim.x) {
-    for (int c = threadIdx.x; c < H; c += verify_threads) {
-      float x[4]{};
-#pragma unroll 1
-      for (int j = 0; j < 4; ++j) {
-        const int row = t - 3 + j;
-        x[0] = x[1];
-        x[1] = x[2];
-        x[2] = x[3];
-        if (row < 0)
-          x[3] = old_window(a)[(row + 3) * H + c];
-        else if constexpr (Mlp)
-          x[3] = bf(weighted_experts(a, row, c));
-        else
-          x[3] = bf(part.sum(row * H + c) * (wo.scale ? wo.scale[c] : 1.f));
-      }
-      out[t * H + c] = residual_conv<Mlp>(reinterpret_cast<const float4*>(conv)[c], x);
-      if (a.history) a.hist[2 + Mlp][(v * a.m + t) * H + c] = x[3];
-      if (t + 1 == a.m) {
-#pragma unroll
-        for (int j = 0; j < 3; ++j) state[j * H + c] = x[j + 1];
-      }
-    }
-    // The following mix assigns this same row to this CTA.
-    __syncthreads();
-  }
-}
-
-__device__ void epilogue(const Verify& a, int v, const float* conv, float* out, bool mlp) {
-  if (a.comm.ranks == 1) {
-    if (mlp) local_epilogue<true>(a, v, conv, out);
-    else local_epilogue<false>(a, v, conv, out);
-    return;
-  }
-  reduce_projection(a.comm, a.m * H, (a.m << 8) | (2 * v + mlp));
-  float* state = a.state[2 + mlp] + v * 3 * H;
+  float* state = a.state[2 + Mlp] + v * 3 * H;
   for (int c = tid(); c < H; c += stride()) {
     const auto weights = reinterpret_cast<const float4*>(conv)[c];
     float x[4] = {state[c], state[H + c], state[2 * H + c], 0};
     for (int t = 0; t < a.m; ++t) {
       const int i = t * H + c;
-      x[3] = bf(__ldcg(a.comm.local + slot + i));
-      if (a.history) a.hist[2 + mlp][(v * a.m + t) * H + c] = x[3];
-      out[t * H + c] = mlp ? residual_conv<true>(weights, x) : residual_conv<false>(weights, x);
+      if constexpr (MultiRank) x[3] = bf(__ldcg(a.comm.local + slot + i));
+      else if constexpr (Mlp) x[3] = bf(weighted_experts(a, t, c));
+      else x[3] = bf(part.sum(i) * (wo.scale ? wo.scale[c] : 1.f));
+      if (a.history) a.hist[2 + Mlp][(v * a.m + t) * H + c] = x[3];
+      out[t * H + c] = residual_conv<Mlp>(weights, x);
       x[0] = x[1];
       x[1] = x[2];
       x[2] = x[3];
@@ -890,7 +906,7 @@ struct ActiveExperts {
 static_assert(sizeof(ActiveExperts) <= H * sizeof(float));
 static_assert(16 * TOP_K <= 256);
 
-__device__ void route(VerifyScratch& scratch, const Verify& a, const LayerData& l, ActiveExperts& plan, unsigned epoch) {
+__device__ void route(VerifyScratch& scratch, const Verify& a, const LayerData& l, ActiveExperts& plan) {
   Matrix router{l.router, nullptr, EXPERTS, H};
   const auto part = projection_workspace(a, EXPERTS, a.m == 1 ? 1 : 32);
   dense_project(router, 0, EXPERTS, a.xm, a.m, part, EXPERTS);
@@ -962,7 +978,7 @@ __device__ void route(VerifyScratch& scratch, const Verify& a, const LayerData& 
       plan.count = count;
     }
   }
-  publish_rows(a, 1, epoch);
+  barrier();
 }
 
 template <bool Up, int Halves>
@@ -1013,7 +1029,7 @@ __device__ __forceinline__ void expert_tile(const Verify& a, const LayerData& l,
 template <bool Up>
 __device__ __forceinline__ void expert_project(const Verify& a, const LayerData& l, const ActiveExperts& plan) {
   const int tiles = (Up ? 2 * l.width : H) / 16;
-  for (int i = int(blockIdx.x + gridDim.x * (threadIdx.x / 32)); i < plan.count * tiles; i += int(gridDim.x * warps)) {
+  for (int i = int(blockIdx.x * warps + threadIdx.x / 32); i < plan.count * tiles; i += int(gridDim.x * warps)) {
     const int u = i / tiles, row = 16 * (i % tiles), count = plan.members[u];
     if (count > 8)
       expert_tile<Up, 2>(a, l, plan, u, row, count);
@@ -1023,14 +1039,18 @@ __device__ __forceinline__ void expert_project(const Verify& a, const LayerData&
   barrier();
 }
 
-__device__ void experts(VerifyScratch& scratch, const Verify& a, const LayerData& l, unsigned epoch) {
+template <bool Profile, bool MultiRank>
+__device__ void experts(VerifyScratch& scratch, const Verify& a, const LayerData& l) {
   auto& plan = *reinterpret_cast<ActiveExperts*>(a.y);
-  route(scratch, a, l, plan, epoch);
+  route(scratch, a, l, plan);
+  mark<Profile>(Router);
   expert_project<true>(a, l, plan);
+  mark<Profile>(MoeW13);
   expert_project<false>(a, l, plan);
-  if (a.comm.ranks > 1) {
+  if constexpr (MultiRank) {
     for (int i = tid(); i < a.m * H; i += stride())
       a.comm.local[i] = weighted_experts(a, i / H, i % H);
+    if constexpr (Profile) barrier();
   }
 }
 
@@ -1061,13 +1081,14 @@ __device__ void verify_logits(const Verify& a, float* out) {
   }
 }
 
+template <bool MultiRank>
 __device__ void head_output(VerifyScratch& scratch, const Verify& a) {
   const auto& d = a.comm;
   const auto& w = a.head;
-  float* logits = d.ranks == 1 ? a.logits : d.shards[d.rank];
+  float* logits = MultiRank ? d.shards[d.rank] : a.logits;
   if (a.m > 8) verify_logits<2>(a, logits);
   else verify_logits<1>(a, logits);
-  if (d.ranks == 1) return;
+  if constexpr (!MultiRank) return;
   // Neighboring ranks may have vocabulary shards of unequal width.
   verify_phase(d, (a.m << 8) | 96 | (int(a.full_logits) << 16), true);
   if (a.full_logits && !d.rank) {
@@ -1113,21 +1134,16 @@ __device__ void head_output(VerifyScratch& scratch, const Verify& a) {
   }
 }
 
-// The two Blackwell instruction sets have different live ranges in the
-// unpack loop. The SM100 cap permits three 256-thread CTAs per SM.
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1200
-constexpr int verify_registers = 80;
-#else
-constexpr int verify_registers = 92;
-#endif
-__global__ void __maxnreg__(verify_registers) verify_kernel(const __grid_constant__ Verify a) {
+template <bool Profile, bool MultiRank = false>
+__global__ void __maxnreg__(96) verify_kernel(const __grid_constant__ Verify a) {
   // The host always launches a one-dimensional cooperative grid. Expose
   // its shape to the inlined cooperative-groups barrier and stride loops.
   __builtin_assume(blockDim.x == verify_threads && blockDim.y == 1 && blockDim.z == 1);
   __builtin_assume(threadIdx.y == 0 && threadIdx.z == 0 && blockIdx.y == 0 && blockIdx.z == 0);
   __builtin_assume(gridDim.y == 1 && gridDim.z == 1);
   auto& scratch = verify_scratch();
-  if (a.comm.ranks == 1 && tid() < ready_words) ready_flags(a)[tid()] = 0;
+  if constexpr (Profile)
+    if (!blockIdx.x && !threadIdx.x) stage_clock().start();
   const auto position = *a.pos;
   if (position < 0 || position > a.cap - a.m) asm volatile("trap;");
   for (int t = blockIdx.x; t < a.m; t += gridDim.x) {
@@ -1155,6 +1171,7 @@ __global__ void __maxnreg__(verify_registers) verify_kernel(const __grid_constan
     __syncthreads();
   }
   barrier();
+  mark<Profile>(Embed);
   for (int i = 0; i < NUM_VISITS; ++i) {
     Visit v = visit(i);
     const int n = v.layer, p = v.pass, prev = max(0, i - 1);
@@ -1175,29 +1192,49 @@ __global__ void __maxnreg__(verify_registers) verify_kernel(const __grid_constan
     }
     int tap = i == 5 ? 0 : i == 23 ? 1 : i == 41 ? 2 : -1;
     mix(scratch, a, b, base, write, dir, aw, hid != base ? hid : nullptr, l.attn_query, v.full ? 3 : 1, l.attn_norm,
-        v.messages ? a.attmix : nullptr, v.messages ? nullptr : a.xin, tap, false, !v.messages, 3 * i + 1);
-    if (v.messages) gates(scratch, a, l.qkv_gate, a.attmix, a.msgs, 3, !v.full, l.qkv_norm, a.xin, 3 * i + 1);
-    attention(scratch, a, l, v, int(position));
-    save_window(a, i, false);
+        v.messages ? a.attmix : nullptr, v.messages ? nullptr : a.xin, tap, false, Profile || !v.messages);
+    mark<Profile>(Mix);
+    if (v.messages) {
+      gates(scratch, a, l.qkv_gate, a.attmix, a.msgs, 3, !v.full, l.qkv_norm, a.xin);
+      mark<Profile>(GatesStage);
+    }
+    attention<Profile>(scratch, a, l, v, int(position));
+    if constexpr (Profile) barrier();
+    mark<Profile>(Attn);
     const auto wo = projection_workspace(a, H, a.m == 1 ? 1 : a.layout.qdim / 384);
     dense_project(l.wo, 0, H, a.out, a.m, wo, H);
     barrier();
-    if (a.comm.ranks > 1)
+    if constexpr (MultiRank) {
       for (int i = tid(); i < a.m * H; i += stride())
         a.comm.local[i] = wo.sum(i) * (l.wo.scale ? l.wo.scale[i % H] : 1.f);
-    epilogue(a, i, l.ac, a.y, false);
+      if constexpr (Profile) barrier();
+    }
+    mark<Profile>(Wo);
+    epilogue<false, MultiRank>(a, i, l.ac, a.y);
+    mark<Profile>(EpilogueAttn);
     const bool boundary = n % 6 == 0;
     if (boundary) b.add(hid);
     mix(scratch, a, b, boundary ? nullptr : hid, a.y, a.adir ? a.adir + i * H : nullptr, a.aw ? a.aw + i * 4 : nullptr,
-        a.part, l.mlp_query, 1, l.mlp_norm, v.messages ? a.mlpmix : nullptr, v.messages ? nullptr : a.xm, -1, false, !v.messages, 3 * i + 2);
-    if (v.messages) gates(scratch, a, l.mlp_gate, a.mlpmix, a.msgs + 3 * a.m * H, 1, false, l.mlp_norm, a.xm, 3 * i + 2);
-    save_window(a, i, true);
-    experts(scratch, a, l, 3 * i + 3);
-    epilogue(a, i, l.mc, a.y2, true);
+        a.part, l.mlp_query, 1, l.mlp_norm, v.messages ? a.mlpmix : nullptr, v.messages ? nullptr : a.xm, -1, false, Profile || !v.messages);
+    mark<Profile>(Mix);
+    if (v.messages) {
+      gates(scratch, a, l.mlp_gate, a.mlpmix, a.msgs + 3 * a.m * H, 1, false, l.mlp_norm, a.xm);
+      mark<Profile>(GatesStage);
+    }
+    experts<Profile, MultiRank>(scratch, a, l);
+    mark<Profile>(MoeW2);
+    epilogue<true, MultiRank>(a, i, l.mc, a.y2);
+    mark<Profile>(EpilogueMlp);
   }
   mix(scratch, a, blocks(LAYERS, 0), a.part, a.y2, a.mdir ? a.mdir + 47 * H : nullptr,
       a.mw ? a.mw + 47 * 4 : nullptr, nullptr, a.final_q, 1, a.final_norm, nullptr, a.xf, 3, true);
-  head_output(scratch, a);
+  mark<Profile>(FinalNorm);
+  head_output<MultiRank>(scratch, a);
+  if constexpr (Profile) {
+    barrier();
+    mark<Profile>(Head);
+    if (!blockIdx.x && !threadIdx.x) stage_clock().publish();
+  }
 }
 
 #ifdef INGINE_MEGAKERNEL_NVLS
@@ -1280,6 +1317,54 @@ struct Domain {
 std::mutex domains_mu;
 std::map<const void*, std::unique_ptr<Domain>> domains;
 #endif
+
+struct ProfileDevices {
+  std::mutex mutex;
+  std::vector<int> ids;
+};
+
+ProfileDevices& profile_devices() {
+  static ProfileDevices devices;
+  return devices;
+}
+
+void dump_profile() {
+  constexpr const char* names[] = {"embed", "mix", "gates", "wproj", "attn", "wo", "epilogue_attn",
+                                   "router", "moe_w13", "moe_w2", "epilogue_mlp", "final_norm", "head", "total_kernel"};
+  static_assert(sizeof(names) / sizeof(*names) == TotalKernel + 1);
+  auto& devices = profile_devices();
+  const std::lock_guard lock(devices.mutex);
+  int original;
+  const auto have_device = cudaGetDevice(&original);
+  for (int device : devices.ids) {
+    unsigned long long ns[16];
+    auto err = cudaSetDevice(device);
+    if (err == cudaSuccess) err = cudaDeviceSynchronize();
+    if (err == cudaSuccess) err = cudaMemcpyFromSymbol(ns, stage_ns, sizeof(ns));
+    if (err != cudaSuccess) {
+      std::fprintf(stderr, "verify profile device=%d readback failed: %s\n", device, cudaGetErrorString(err));
+      continue;
+    }
+    std::fprintf(stderr, "verify profile device=%d calls=%llu\n", device, ns[Calls]);
+    if (!ns[Calls]) continue;
+    std::fprintf(stderr, "%-16s %12s %10s\n", "stage", "us/verify", "% of total");
+    for (int i = 0; i <= TotalKernel; ++i)
+      std::fprintf(stderr, "%-16s %12.3f %9.2f%%\n", names[i], ns[i] / (1000.0 * ns[Calls]),
+                   ns[TotalKernel] ? 100.0 * ns[i] / ns[TotalKernel] : 0.0);
+  }
+  if (have_device == cudaSuccess) cudaSetDevice(original);
+}
+
+void register_profile_device(int device) {
+  static thread_local int last = -1;
+  if (last == device) return;
+  auto& devices = profile_devices();
+  const std::lock_guard lock(devices.mutex);
+  if (devices.ids.empty() && std::atexit(dump_profile) != 0)
+    throw std::runtime_error("could not register verify profile dumper");
+  if (std::find(devices.ids.begin(), devices.ids.end(), device) == devices.ids.end()) devices.ids.push_back(device);
+  last = device;
+}
 
 Matrix matrix(const Dense& d) { return {d.w.data, ptr<float>(d.scale), d.rows(), d.cols(), {}}; }
 ExpertWeights expert(const Tensor& w, const Tensor& scale, const Tensor& f) {
@@ -1419,9 +1504,13 @@ void verify(const void* owner, const Weights& w, const Ablation& abl, State& st,
   int gpu, sms, resident;
   CUDA_CHECK(cudaGetDevice(&gpu));
   CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, gpu));
-  CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&resident, verify_kernel, verify_threads, 0));
+  static const bool profile = enabled("INGINE_MEGA_PROFILE");
+  if (profile) register_profile_device(gpu);
+  auto kernel = profile ? verify_kernel<true> : verify_kernel<false>;
+  if (tp.tp_size > 1) kernel = profile ? verify_kernel<true, true> : verify_kernel<false, true>;
+  CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&resident, kernel, verify_threads, 0));
   void* argv[] = {&a};
-  CUDA_CHECK(cudaLaunchCooperativeKernel(reinterpret_cast<const void*>(verify_kernel), dim3(sms * resident),
+  CUDA_CHECK(cudaLaunchCooperativeKernel(reinterpret_cast<const void*>(kernel), dim3(sms * resident),
                                          dim3(verify_threads), argv, 0, stream));
 }
 }  // namespace ingine::kernels::mega
