@@ -84,7 +84,14 @@ struct LayerData {
   int width;
   bool nv;
 };
+struct ProjectionTile {
+  uint16_t weight_row, output_row;
+  uint8_t segment, rows;
+};
+constexpr int max_proj_tiles = TpLayout{}.projection_rows(true) / 16 + NUM_SEGS;
 struct Verify {
+  ProjectionTile proj_tiles[max_proj_tiles];
+  int tile_count[2];
   LayerData layers[LAYERS];
   DomainView comm;
   const Bf* embed;
@@ -115,8 +122,11 @@ union alignas(16) VerifyScratch {
     float numerators[warps][D], peaks[warps], sums[warps];
   } attn;
   uint32_t weight_words[warps][4][4][32];
-  Bf down[GATE_RANK];
-  int expert_index[EXPERTS];
+  float projection[warps][8][16];
+  float4 window[warps][16 + 3][2];
+  struct {
+    int selected[16 * TOP_K], first[EXPERTS], counts[warps];
+  } route;
   head::Candidate candidates[verify_threads];
 };
 static_assert(sizeof(VerifyScratch) <= 48 * 1024);
@@ -166,7 +176,8 @@ __device__ void mix(VerifyScratch& scratch, const Verify& a, Blocks blocks, cons
                     const float* dir, const float* aw, float* partial, const float* query, int nq, const float* norm,
                     float* out, Bf* normalized, int tap = -1, bool copy_norm = false, bool publish = true) {
   auto& [current, mixed, inv, scores, moments] = scratch.mix;
-  for (int r = blockIdx.x; r < a.m; r += gridDim.x) {
+  for (int job = blockIdx.x; job < nq * a.m; job += gridDim.x) {
+    const int r = job % a.m, q = job / a.m;
     const int off = r * H;
     float amount = 0;
     if (write && dir) {
@@ -179,32 +190,42 @@ __device__ void mix(VerifyScratch& scratch, const Verify& a, Blocks blocks, cons
       if (a.detect) detector = verify_sum(detector);
       if (!a.detect || detector > aw[3]) amount = aw[0] * fmaxf(d - aw[1], aw[2]);
     }
-    for (int c = threadIdx.x; c < H; c += verify_threads) {
-      float val = base ? base[off + c] : 0.f;
-      if (write) val += write[off + c] - (dir ? amount * dir[c] : 0.f);
-      current[c] = val;
-      if (partial) partial[off + c] = val;
-      if (tap >= 0 && !copy_norm) a.taps[(r * 4 + tap) * H + c] = __float2bfloat16_rn(val);
+    for (int c = 4 * threadIdx.x; c < H; c += 4 * verify_threads) {
+      auto v = base ? *reinterpret_cast<const float4*>(base + off + c) : float4{};
+      if (write) {
+        const auto w = *reinterpret_cast<const float4*>(write + off + c);
+        const auto d = dir ? *reinterpret_cast<const float4*>(dir + c) : float4{};
+        v = make_float4(v.x + (w.x - amount * d.x), v.y + (w.y - amount * d.y),
+                        v.z + (w.z - amount * d.z), v.w + (w.w - amount * d.w));
+      }
+      *reinterpret_cast<float4*>(current + c) = v;
+      if (q == 0) {
+        if (partial) *reinterpret_cast<float4*>(partial + off + c) = v;
+        if (tap >= 0 && !copy_norm)
+          *reinterpret_cast<uint2*>(a.taps + (r * 4 + tap) * H + c) =
+              make_uint2(nvfp4::pack_bf16(v.x, v.y), nvfp4::pack_bf16(v.z, v.w));
+      }
     }
     __syncthreads();
-    for (int q = 0; q < nq; ++q) {
-      if (blocks.count) {
-        constexpr int parts = H / 128;
-        const int lane = threadIdx.x % 32;
-        // The discrete mixer reduces contiguous float4s, then adds its
-        // eighteen warp totals in channel order for every state and query.
-        for (int i = threadIdx.x / 32; i < (blocks.count + 1) * parts; i += warps) {
-          const int j = i / parts, k = i % parts;
-          const float* x = j == blocks.count ? current : blocks.get(a, j) + off;
-          float4 z = reinterpret_cast<const float4*>(x)[k * 32 + lane];
-          float4 w = reinterpret_cast<const float4*>(query + q * H)[k * 32 + lane];
-          float sq = warp_sum(z.x * z.x + z.y * z.y + z.z * z.z + z.w * z.w);
-          float dot = warp_sum(w.x * z.x + w.y * z.y + w.z * z.z + w.w * z.w);
-          if (!lane) moments[j][k] = make_float2(sq, dot);
-        }
-        __syncthreads();
-        if (threadIdx.x <= blocks.count) {
-          const int j = threadIdx.x;
+    if (blocks.count) {
+      constexpr int parts = H / 128;
+      const int lane = threadIdx.x % 32;
+      // The discrete mixer reduces contiguous float4s, then adds its
+      // eighteen warp totals in channel order for every state and query.
+      for (int i = threadIdx.x / 32; i < (blocks.count + 1) * parts; i += warps) {
+        const int j = i / parts, k = i % parts;
+        const float* x = j == blocks.count ? current : blocks.get(a, j) + off;
+        float4 z = reinterpret_cast<const float4*>(x)[k * 32 + lane];
+        float4 w = reinterpret_cast<const float4*>(query + q * H)[k * 32 + lane];
+        float sq = warp_sum(z.x * z.x + z.y * z.y + z.z * z.z + z.w * z.w);
+        float dot = warp_sum(w.x * z.x + w.y * z.y + w.z * z.z + w.w * z.w);
+        if (!lane) moments[j][k] = make_float2(sq, dot);
+      }
+      __syncthreads();
+      if (threadIdx.x < 8) {
+        const int j = lane;
+        float score = -CUDART_INF_F;
+        if (j <= blocks.count) {
           float sq = 0, dot = 0;
 #pragma unroll
           for (int k = 0; k < parts; ++k) {
@@ -213,59 +234,61 @@ __device__ void mix(VerifyScratch& scratch, const Verify& a, Blocks blocks, cons
             dot += p.y;
           }
           inv[j] = rsqrtf(sq / H + EPS);
-          scores[j] = dot * inv[j] * (1.f / 48.f);
+          score = dot * inv[j] * (1.f / 48.f);
         }
-        __syncthreads();
-        if (!threadIdx.x) {
-          float peak = scores[0], den = 0;
-          for (int j = 1; j <= blocks.count; ++j) peak = fmaxf(peak, scores[j]);
-          for (int j = 0; j <= blocks.count; ++j) {
-            scores[j] = expf(scores[j] - peak);
-            den += scores[j];
-          }
-          for (int j = 0; j <= blocks.count; ++j) scores[j] /= den;
-        }
-        __syncthreads();
-        for (int c = threadIdx.x; c < H; c += verify_threads) {
-          float val = 0;
-          for (int j = 0; j <= blocks.count; ++j) {
-            float x = j == blocks.count ? current[c] : blocks.get(a, j)[off + c];
-            val += scores[j] * (x * inv[j]);
-          }
-          mixed[c] = val;
-        }
-      } else {
-        for (int c = threadIdx.x; c < H; c += verify_threads) mixed[c] = current[c];
+        float peak = score;
+#pragma unroll
+        for (int d = 4; d; d >>= 1) peak = fmaxf(peak, __shfl_xor_sync(0xffu, peak, d, 8));
+        const float mass = expf(score - peak);
+        float den = 0;
+        for (int k = 0; k <= blocks.count; ++k) den += __shfl_sync(0xffu, mass, k, 8);
+        if (j <= blocks.count) scores[j] = mass / den;
       }
       __syncthreads();
-      float s = 1.f;
-      if (normalized) {
-        for (int k = threadIdx.x / 32; k < H / 128; k += warps) {
-          const float4 v = reinterpret_cast<const float4*>(mixed)[k * 32 + threadIdx.x % 32];
-          float sq = __fmaf_rn(v.w, v.w, __fmaf_rn(v.z, v.z, __fmaf_rn(v.x, v.x, __fmul_rn(v.y, v.y))));
-          sq = warp_sum(sq);
-          if (!(threadIdx.x % 32)) moments[0][k].x = sq;
+      for (int c = 4 * threadIdx.x; c < H; c += 4 * verify_threads) {
+        float4 v{};
+        for (int j = 0; j <= blocks.count; ++j) {
+          const float* src = j == blocks.count ? current : blocks.get(a, j) + off;
+          const auto x = *reinterpret_cast<const float4*>(src + c);
+          const float p = scores[j], s = inv[j];
+          v = make_float4(v.x + p * (x.x * s), v.y + p * (x.y * s),
+                          v.z + p * (x.z * s), v.w + p * (x.w * s));
         }
-        __syncthreads();
-        if (!threadIdx.x) {
-          float sq = 0;
-          for (int k = 0; k < H / 128; ++k) sq += moments[0][k].x;
-          inv[0] = rsqrtf(sq / H + EPS);
-        }
-        __syncthreads();
-        s = inv[0];
+        *reinterpret_cast<float4*>(mixed + c) = v;
       }
-      for (int c = threadIdx.x; c < H; c += verify_threads) {
-        int i = (q * a.m + r) * H + c;
-        if (out) out[i] = mixed[c];
-        if (normalized) {
-          Bf y = __float2bfloat16_rn(mixed[c] * s * norm[q * H + c]);
-          normalized[i] = y;
-          if (copy_norm) a.taps[(r * 4 + tap) * H + c] = y;
-        }
-      }
-      __syncthreads();
     }
+    float* values = blocks.count ? mixed : current;
+    __syncthreads();
+    float s = 1.f;
+    if (normalized) {
+      for (int k = threadIdx.x / 32; k < H / 128; k += warps) {
+        const float4 v = reinterpret_cast<const float4*>(values)[k * 32 + threadIdx.x % 32];
+        float sq = __fmaf_rn(v.w, v.w, __fmaf_rn(v.z, v.z, __fmaf_rn(v.x, v.x, __fmul_rn(v.y, v.y))));
+        sq = warp_sum(sq);
+        if (!(threadIdx.x % 32)) moments[0][k].x = sq;
+      }
+      __syncthreads();
+      if (!threadIdx.x) {
+        float sq = 0;
+        for (int k = 0; k < H / 128; ++k) sq += moments[0][k].x;
+        inv[0] = rsqrtf(sq / H + EPS);
+      }
+      __syncthreads();
+      s = inv[0];
+    }
+    for (int c = 4 * threadIdx.x; c < H; c += 4 * verify_threads) {
+      const int i = job * H + c;
+      const auto v = *reinterpret_cast<const float4*>(values + c);
+      if (out) *reinterpret_cast<float4*>(out + i) = v;
+      if (normalized) {
+        const auto w = *reinterpret_cast<const float4*>(norm + q * H + c);
+        const uint2 y = make_uint2(nvfp4::pack_bf16(v.x * s * w.x, v.y * s * w.y),
+                                   nvfp4::pack_bf16(v.z * s * w.z, v.w * s * w.w));
+        *reinterpret_cast<uint2*>(normalized + i) = y;
+        if (copy_norm) *reinterpret_cast<uint2*>(a.taps + (r * 4 + tap) * H + c) = y;
+      }
+    }
+    __syncthreads();
   }
   if (publish) barrier();
 }
@@ -291,6 +314,7 @@ __device__ __forceinline__ void mma_columns(MmaTile<Halves>& total, const uint8_
   const int row_bytes = pitch * bytes / (nv ? 2 : 1);
   const uint8_t* a = weights + i * bytes / (nv ? 2 : 1);
   const uint8_t* b = a + 8 * row_bytes;
+#pragma unroll 1
   for (int k = begin; k < end; k += 4 * chunk) {
     const int c = k + (lane % 4) * chunk;
     const bool live = c < end;
@@ -466,39 +490,8 @@ __device__ __forceinline__ void dense_split(const Matrix& w, int first, int end,
     }
 }
 
-template <bool Fp8>
-__device__ void dense_single(const Matrix& w, int first, int end, const Bf* x, float* dst) {
-  constexpr int lanes = Fp8 ? 16 : 32, width = Fp8 ? 16 : 8;
-  const int lane = threadIdx.x % lanes;
-  for (int r = first + blockIdx.x + gridDim.x * (threadIdx.x / lanes); r < end;
-       r += gridDim.x * (verify_threads / lanes)) {
-    float dot = 0;
-    for (int c = lane * width; c < w.cols; c += lanes * width) {
-      const size_t i = size_t(r) * (w.pitch ? w.pitch : w.cols) + c;
-      float weights[width], input[width];
-      if constexpr (Fp8) {
-        dense::unpack_e4m3x16(l2::ld_stream<l2::Evict::none>(static_cast<const uint8_t*>(w.weights) + i, 0), weights);
-        dense::unpack_bf16x8(dense::ld_act(x + c + 8), input + 8);
-      } else {
-        dense::unpack_bf16x8(l2::ld_stream<l2::Evict::none>(static_cast<const Bf*>(w.weights) + i, 0), weights);
-      }
-      dense::unpack_bf16x8(dense::ld_act(x + c), input);
-#pragma unroll
-      for (int k = 0; k < width; ++k) dot = fmaf(weights[k], input[k], dot);
-    }
-    dot = dense::group_sum<lanes>(dot);
-    if (!lane) dst[r] = dot;
-  }
-}
-
 __device__ void dense_project(const Matrix& w, int first, int end, const Bf* x, int m, SplitProjection part,
                               int stride, int offset = 0) {
-  if (part.splits == 1 && m == 1 && w.cols % 256 == 0) {
-    // All supported scalar K widths are a multiple of the lane group's 256 columns.
-    if (w.scale) dense_single<true>(w, first, end, x, part.data + offset);
-    else dense_single<false>(w, first, end, x, part.data + offset);
-    return;
-  }
   const int tiles = (end - first + 15) / 16;
   // Stripe short stages across CTAs before using their second warp.
   for (int task = blockIdx.x + gridDim.x * (threadIdx.x / 32); task < tiles * part.splits;
@@ -512,69 +505,111 @@ __device__ void dense_project(const Matrix& w, int first, int end, const Bf* x, 
   }
 }
 
-__device__ __forceinline__ void gates(VerifyScratch& scratch, const Verify& a, const Gates& w, const float* hidden,
+// The discrete 16-CTA gate partitions 2H into four quarters, then each
+// quarter into nine 128-column MMA dots. Preserve both FP32 sum levels.
+__device__ __forceinline__ void gates(const Verify& a, const Gates& w, const float* hidden,
                                       float* msgs, int groups, bool shared_hidden, const float* norm, Bf* output) {
-  // y and y2 each hold two BF16 slabs. For the third QKV group the
-  // three-slab output is free until every down projection finishes.
-  auto inputs = [&](int g) {
-    return g == 2 ? output : reinterpret_cast<Bf*>(g ? a.y2 : a.y);
-  };
-  for (int t = blockIdx.x; t < a.m; t += gridDim.x) {
-    for (int g = 0; g < groups; ++g) {
-      const int j = g * a.m + t;
-      const float* h = hidden + (shared_hidden ? t : j) * H;
-      const float* msg = msgs + j * H;
-      auto dst = inputs(g) + t * 2 * H;
-      const float hi = verify_inverse_rms(h, H), mi = verify_inverse_rms(msg, H);
-      for (int c = threadIdx.x; c < H; c += verify_threads) {
-        dst[c] = __float2bfloat16_rn(h[c] * hi);
-        dst[c + H] = __float2bfloat16_rn(msg[c] * mi);
-      }
-    }
-  }
-  barrier();
-  const int width = groups * GATE_RANK;
-  // Split tall-K gate dots across CTAs. At M=1 the discrete gate adds two
-  // warp-reduced FP32 dots (hidden and message) before its sole BF16 cast.
-  const SplitProjection part{a.comm.ranks == 1 ? a.logits : a.comm.shards[a.comm.rank],
-                             a.m * width, a.m == 1 ? 2 : 16};
-  for (int g = 0; g < groups; ++g) {
-    const Bf* weights = w.down + g * GATE_RANK * 2 * H;
-    if (a.m == 1) {
-      for (int half = 0; half < 2; ++half) {
-        Matrix slice{weights + half * H, nullptr, GATE_RANK, H, {}, 2 * H};
-        dense_single<false>(slice, 0, GATE_RANK, inputs(g) + half * H,
-                            part.data + half * width + g * GATE_RANK);
-      }
-    } else {
-      Matrix matrix{weights, nullptr, GATE_RANK, 2 * H};
-      dense_project(matrix, 0, GATE_RANK, inputs(g), a.m, part, width, g * GATE_RANK);
-    }
-  }
-  barrier();
-  for (int j = blockIdx.x; j < groups * a.m; j += gridDim.x) {
-    const int group = j / a.m;
-    auto& x = scratch.down;
-    if (threadIdx.x < GATE_RANK)
-      x[threadIdx.x] = __float2bfloat16_rn(part.sum((j % a.m) * width + group * GATE_RANK + threadIdx.x));
-    __syncthreads();
-    float* gated = msgs + j * H;
+  constexpr int splits = 36;
+  static_assert(2 * H == splits * 128);
+  const int m = a.m;
+  const auto part = projection_workspace(a, groups * GATE_RANK, splits);
+  auto inputs = [&](int g) { return g == 2 ? output : reinterpret_cast<Bf*>(g ? a.y2 : a.y); };
+  for (int j = blockIdx.x; j < groups * m; j += gridDim.x) {
+    const int g = j / m, t = j % m;
+    const float* h = hidden + (shared_hidden ? t : j) * H;
+    const float* msg = msgs + j * H;
+    Bf* dst = inputs(g) + t * 2 * H;
+    const float hi = verify_inverse_rms(h, H), mi = verify_inverse_rms(msg, H);
     for (int c = threadIdx.x; c < H; c += verify_threads) {
-      const int row = (group * H + c) * GATE_RANK;
-      float forget = 0, gain = 0;
-      for (int k = 0; k < GATE_RANK; k += 4) {
-#pragma unroll
-        for (int p = 3; p >= 0; --p) {
-          const float v = float(x[k + p]);
-          forget = fmaf(float(w.forget[row + k + p]), v, forget);
-          gain = fmaf(float(w.gain[row + k + p]), v, gain);
-        }
-      }
-      gated[c] = (1.f - tanhf(forget)) * hidden[(shared_hidden ? j % a.m : j) * H + c] + tanhf(gain) * gated[c];
+      dst[c] = __float2bfloat16_rn(h[c] * hi);
+      dst[c + H] = __float2bfloat16_rn(msg[c] * mi);
     }
-    const float s = verify_inverse_rms(gated, H);
-    for (int c = threadIdx.x; c < H; c += verify_threads)
-      output[j * H + c] = __float2bfloat16_rn(gated[c] * s * norm[(j / a.m) * H + c]);
+  }
+  barrier();
+  const int lane = threadIdx.x % 32, row = lane / 4;
+  const int warp_task = blockIdx.x + gridDim.x * (threadIdx.x / 32);
+  constexpr int tiles = GATE_RANK / 16;
+  for (int task = warp_task; task < groups * tiles * splits; task += gridDim.x * warps) {
+    const int split = task / (groups * tiles), g = task / tiles % groups, r = (task % tiles) * 16;
+    Matrix matrix{w.down + g * GATE_RANK * 2 * H, nullptr, GATE_RANK, 2 * H};
+    float* dest = part.data + split * part.pitch;
+    if (m > 8)
+      dense_split<2>(matrix, r, GATE_RANK, inputs(g), m, split, splits, dest, groups * GATE_RANK, g * GATE_RANK);
+    else
+      dense_split<1>(matrix, r, GATE_RANK, inputs(g), m, split, splits, dest, groups * GATE_RANK, g * GATE_RANK);
+  }
+  barrier();
+  // One warp reduces eight adjacent output rows. Each octet owns one
+  // quarter. The shuffles preserve (q0+q1)+(q2+q3) before rounding.
+  for (int task = warp_task; task < groups * m * (GATE_RANK / 8); task += gridDim.x * warps) {
+    const int j = task / (GATE_RANK / 8), c = (task % (GATE_RANK / 8)) * 8 + lane % 8;
+    const int base = ((j % m) * groups + j / m) * GATE_RANK + c;
+    const float* p = part.data + base + (lane / 8) * 9 * part.pitch;
+    float sum = 0;
+#pragma unroll 1
+    for (int k = 0; k < 9; ++k) sum += p[k * part.pitch];
+    sum += __shfl_xor_sync(0xffffffffu, sum, 8);
+    sum += __shfl_xor_sync(0xffffffffu, sum, 16);
+    if (lane < 8) a.xf[j * GATE_RANK + c] = __float2bfloat16_rn(sum);
+  }
+  barrier();
+  const int halves = (m + 7) / 8;
+  for (int tile = blockIdx.x + gridDim.x * (threadIdx.x / 32); tile < groups * halves * (H / 16);
+       tile += gridDim.x * warps) {
+    const int g = tile / (halves * (H / 16)), first = (tile % (H / 16)) * 16;
+    const int t0 = (tile / (H / 16) % halves) * 8;
+    const Bf* x = t0 + row < m ? a.xf + (g * m + t0 + row) * GATE_RANK : nullptr;
+    auto dot = [&](const Bf* weights) {
+      MmaTile<1> d{};
+      mma_columns<WeightType::Bf16>(d, reinterpret_cast<const uint8_t*>(weights + g * H * GATE_RANK),
+                                    nullptr, 1, GATE_RANK, first, H, x, nullptr, 0, GATE_RANK);
+      return d;
+    };
+    const auto f = dot(w.forget), gain = dot(w.gain);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const int t = t0 + 2 * (lane % 4) + k % 2, c = first + row + 8 * (k / 2);
+      if (t < m) {
+        const int j = g * m + t;
+        float& msg = msgs[j * H + c];
+        msg = (1.f - tanhf(f.d[0][k])) * hidden[(shared_hidden ? t : j) * H + c] + tanhf(gain.d[0][k]) * msg;
+      }
+    }
+  }
+  barrier();
+  for (int j = blockIdx.x; j < groups * m; j += gridDim.x) {
+    const float* gated = msgs + j * H;
+    // The discrete gate normalizes sixteen consecutive 144-channel
+    // partitions, summing the warp totals inside each partition first.
+    constexpr int partitions = 16, channels = H / partitions, rows = (channels + 31) / 32;
+    auto& sums = verify_scratch().embed_sums;
+    const int lane = threadIdx.x % 32;
+    for (int w = threadIdx.x / 32; w < partitions * rows; w += warps) {
+      const int c = (w % rows) * 32 + lane;
+      float v = c < channels ? gated[(w / rows) * channels + c] : 0.f;
+      v = warp_sum(v * v);
+      if (!lane) sums[w] = v;
+    }
+    __syncthreads();
+    if (threadIdx.x < partitions) {
+      float sum = 0.f;
+#pragma unroll
+      for (int w = 0; w < rows; ++w) sum += sums[threadIdx.x * rows + w];
+      sums[partitions * rows + threadIdx.x] = sum;
+    }
+    __syncthreads();
+    float sq = 0.f;
+#pragma unroll
+    for (int r = 0; r < partitions; ++r) sq += sums[partitions * rows + r];
+    const float inv = rsqrtf(sq / H + EPS);
+    for (int c = 4 * threadIdx.x; c < H; c += 4 * verify_threads) {
+      const auto x = *reinterpret_cast<const float4*>(gated + c);
+      const auto w = *reinterpret_cast<const float4*>(norm + (j / m) * H + c);
+      *reinterpret_cast<uint2*>(output + j * H + c) =
+          make_uint2(nvfp4::pack_bf16(x.x * inv * w.x, x.y * inv * w.y),
+                     nvfp4::pack_bf16(x.z * inv * w.z, x.w * inv * w.w));
+    }
+    __syncthreads();
   }
   barrier();
 }
@@ -595,89 +630,114 @@ __device__ void attention(VerifyScratch& scratch, const Verify& a, const LayerDa
   const int m = a.m, kv = a.layout.kvdim, hq = a.layout.qdim / D;
   const int stride_r = a.layout.rows[v.full];
   float* proj = a.proj[v.full];
-  const auto part = projection_workspace(a, stride_r, m == 1 ? 1 : 6);
-  const int segments = v.full ? NUM_SEGS : SEG_K_DYN;
-  for (int seg = 0; seg < segments; ++seg) {
-    const int first = a.layout.weight_offsets[seg], end = a.layout.weight_offsets[seg + 1];
+  const int tiles = a.tile_count[v.full], halves = (m + 7) / 8;
+  const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+  // One CTA finishes a 16-row, 8-token tile. Six warps each stream 384
+  // columns. Segment tails keep independent weight and activation offsets.
+  for (int task = blockIdx.x; task < tiles * halves; task += gridDim.x) {
+    const auto tile = a.proj_tiles[task % tiles];
+    const int seg = tile.segment, row = tile.weight_row, end = row + tile.rows, t0 = 8 * (task / tiles);
     const int input = (!v.full && !v.messages) || seg < SEG_K ? 0 : (seg == SEG_K || seg == SEG_K_DYN ? 1 : 2);
-    dense_project(l.proj, first, end, a.xin + input * m * H, m, part, stride_r, a.layout.offsets[seg] - first);
+    if (warp < 6) {
+      const int t = t0 + lane / 4;
+      const Bf* x = t < m ? a.xin + (input * m + t) * H : nullptr;
+      const auto weights = static_cast<const uint8_t*>(l.proj.weights);
+      MmaTile<1> d{};
+      if (l.proj.scale)
+        mma_columns<WeightType::Fp8>(d, weights, nullptr, 1, H, row, end, x, nullptr, warp * 384, (warp + 1) * 384);
+      else
+        mma_columns<WeightType::Bf16>(d, weights, nullptr, 1, H, row, end, x, nullptr, warp * 384, (warp + 1) * 384);
+#pragma unroll
+      for (int j = 0; j < 4; ++j)
+        scratch.projection[warp][2 * (lane % 4) + j % 2][lane / 4 + 8 * (j / 2)] = d.d[0][j];
+    }
+    __syncthreads();
+    const int t = threadIdx.x / 16, r = threadIdx.x % 16;
+    if (t < 8 && t0 + t < m && row + r < end) {
+      float y = scratch.projection[0][t][r];
+#pragma unroll
+      for (int k = 1; k < 6; ++k) y += scratch.projection[k][t][r];
+      proj[(t0 + t) * stride_r + tile.output_row + r] =
+          bf(l.proj.scale ? y * l.proj.scale[row + r] : y);
+    }
+    __syncthreads();
   }
   barrier();
   mark<Profile>(Wproj);
-  auto projected = [&](int t, int seg, int c) {
-    float raw = part.sum(t * stride_r + a.layout.offsets[seg] + c);
-    return bf(l.proj.scale ? raw * l.proj.scale[a.layout.weight_offsets[seg] + c] : raw);
-  };
-  for (int seg = 0; seg < SEG_K; ++seg) {
-    const int rows = a.layout.weight_offsets[seg + 1] - a.layout.weight_offsets[seg];
-    for (int i = tid(); i < m * rows; i += stride()) {
-      const int t = i / rows, c = i % rows;
-      proj[t * stride_r + a.layout.offsets[seg] + c] = projected(t, seg, c);
-    }
-  }
+  auto projected = [&](int t, int seg, int c) { return proj[t * stride_r + a.layout.offsets[seg] + c]; };
   // Retain every old ring entry until all M queries have consumed it.
   // Temporary new keys and values fit in the completed attention mix buffer.
   float* fresh = a.attmix;
   const bool fp8 = a.fp8[v.full];
-  for (int j = int(blockIdx.x * warps + threadIdx.x / 32); j < 2 * kv / D; j += int(gridDim.x * warps)) {
-    const int side = j / (kv / D), g = j % (kv / D);
-    const int c = g * D + 4 * (threadIdx.x % 32);
-    float* state = a.state[side] + v.conv * 3 * kv;
+  const int heads = kv / D;
+  for (int j = blockIdx.x + gridDim.x * warp; j < 2 * m * heads; j += gridDim.x * warps) {
+    const int t = j / (2 * heads), side = (j / heads) % 2, g = j % heads;
+    const int seg = side ? SEG_V : SEG_K;
+    const int c = g * D + 4 * lane;
+    const float* state = a.state[side] + v.conv * 3 * kv;
     const float* w = side ? l.vc : l.kc;
-    float4 older = reinterpret_cast<const float4*>(state + c)[0];
-    float4 prior = reinterpret_cast<const float4*>(state + kv + c)[0];
-    float4 recent = reinterpret_cast<const float4*>(state + 2 * kv + c)[0];
-    for (int t = 0; t < m; ++t) {
-      float y[4], dyn[4]{};
-      if (v.full) {
+    auto previous = [&](int row) {
+      const float* src = row < 0 ? state + (3 + row) * kv : proj + row * stride_r + a.layout.offsets[seg];
+      return *reinterpret_cast<const float4*>(src + c);
+    };
+    const float4 older = previous(t - 3), prior = previous(t - 2), recent = previous(t - 1);
+    float y[4], dyn[4]{};
+    if (v.full) {
 #pragma unroll
-        for (int z = 0; z < 4; ++z) dyn[z] = projected(t, side ? SEG_V_DYN : SEG_K_DYN, g * 4 + z);
-      }
-#pragma unroll
-      for (int z = 0; z < 4; ++z) {
-        const float o = reinterpret_cast<float*>(&older)[z], p = reinterpret_cast<float*>(&prior)[z];
-        const float last = reinterpret_cast<float*>(&recent)[z];
-        const float cur = projected(t, side ? SEG_V : SEG_K, c + z);
-        if (a.history) a.hist[side][(v.conv * m + t) * kv + c + z] = cur;
-        float val = 0;
-        if (v.full) {
-          val = __fmul_rn(w[c + z] + dyn[0], cur);
-          val = __fadd_rn(val, __fmul_rn(w[kv + c + z] + dyn[1], last));
-          val = __fadd_rn(val, __fmul_rn(w[2 * kv + c + z] + dyn[2], p));
-          val = __fadd_rn(val, __fmul_rn(w[3 * kv + c + z] + dyn[3], o));
-          val = bf((val + cur) * (1.f / 3));
-        } else {
-          val = __fmul_rn(w[(c + z) * 4], o);
-          val = __fadd_rn(val, __fmul_rn(w[(c + z) * 4 + 1], p));
-          val = __fadd_rn(val, __fmul_rn(w[(c + z) * 4 + 2], last));
-          val = __fadd_rn(val, __fmul_rn(w[(c + z) * 4 + 3], cur));
-          val = bf((val + cur) * .4472135954999579f);
-        }
-        y[z] = val;
-        reinterpret_cast<float*>(&older)[z] = p;
-        reinterpret_cast<float*>(&prior)[z] = last;
-        reinterpret_cast<float*>(&recent)[z] = cur;
-      }
-      const float sq = attn_sum(y[0] * y[0] + y[1] * y[1] + y[2] * y[2] + y[3] * y[3]);
-      const float scale = side ? rsqrtf(sq / D + EPS) : clip(sq, QK_CLIP);
-#pragma unroll
-      for (int z = 0; z < 4; ++z) {
-        float val = bf(y[z] * scale);
-        fresh[(side * m + t) * kv + c + z] = fp8 ? float(__nv_fp8_e4m3(val)) : val;
-      }
+      for (int z = 0; z < 4; ++z) dyn[z] = projected(t, side ? SEG_V_DYN : SEG_K_DYN, g * 4 + z);
     }
-    *reinterpret_cast<float4*>(state + c) = older;
-    *reinterpret_cast<float4*>(state + kv + c) = prior;
-    *reinterpret_cast<float4*>(state + 2 * kv + c) = recent;
+#pragma unroll
+    for (int z = 0; z < 4; ++z) {
+      const float o = reinterpret_cast<const float*>(&older)[z], p = reinterpret_cast<const float*>(&prior)[z];
+      const float last = reinterpret_cast<const float*>(&recent)[z];
+      const float cur = projected(t, side ? SEG_V : SEG_K, c + z);
+      if (a.history) a.hist[side][(v.conv * m + t) * kv + c + z] = cur;
+      float val = 0;
+      if (v.full) {
+        val = __fmul_rn(w[c + z] + dyn[0], cur);
+        val = __fadd_rn(val, __fmul_rn(w[kv + c + z] + dyn[1], last));
+        val = __fadd_rn(val, __fmul_rn(w[2 * kv + c + z] + dyn[2], p));
+        val = __fadd_rn(val, __fmul_rn(w[3 * kv + c + z] + dyn[3], o));
+        val = bf((val + cur) * (1.f / 3));
+      } else {
+        val = __fmul_rn(w[(c + z) * 4], o);
+        val = __fadd_rn(val, __fmul_rn(w[(c + z) * 4 + 1], p));
+        val = __fadd_rn(val, __fmul_rn(w[(c + z) * 4 + 2], last));
+        val = __fadd_rn(val, __fmul_rn(w[(c + z) * 4 + 3], cur));
+        val = bf((val + cur) * .4472135954999579f);
+      }
+      y[z] = val;
+    }
+    const float sq = attn_sum(y[0] * y[0] + y[1] * y[1] + y[2] * y[2] + y[3] * y[3]);
+    const float scale = side ? rsqrtf(sq / D + EPS) : clip(sq, QK_CLIP);
+#pragma unroll
+    for (int z = 0; z < 4; ++z) {
+      float val = bf(y[z] * scale);
+      fresh[(side * m + t) * kv + c + z] = fp8 ? float(__nv_fp8_e4m3(val)) : val;
+    }
   }
   barrier();
+  for (int i = tid(); i < 2 * kv; i += stride()) {
+    const int side = i / kv, c = i % kv;
+    float* state = a.state[side] + v.conv * 3 * kv + c;
+#pragma unroll
+    for (int r = 0; r < 3; ++r) {
+      const int t = m + r - 3;
+      state[r * kv] = t < 0 ? state[(m + r) * kv] : projected(t, side ? SEG_V : SEG_K, c);
+    }
+  }
   const int rows = v.full ? a.cap : WINDOW;
   size_t base = size_t(v.kv) * rows * kv;
-  // One CTA per query and head. Eight warps cover disjoint KV positions.
-  // Each lane reads its four contiguous channels in either cache format.
+  // Keep the new rows separate while all queries read the old ring. Assign
+  // extra CTAs to longer histories, bounded by the local logit shard.
+  constexpr int split_stride = D + 4, max_splits = 32;
+  static_assert((HEADS / 8) * max_splits * split_stride <= UNPADDED_VOCAB / 8);
+  const int length = v.full ? pos + m : min(WINDOW, pos + m);
+  const int splits = min(max_splits, min((length + 31) / 32, (int(gridDim.x) + m * hq - 1) / (m * hq)));
+  float* kv_part = projection_workspace(a, 0, 1).data;
   auto& [numerators, peaks, sums] = scratch.attn;
-  const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
-  for (int j = blockIdx.x; j < m * hq; j += gridDim.x) {
+  for (int job = blockIdx.x; job < m * hq * splits; job += gridDim.x) {
+    const int split = job % splits, j = job / splits;
     const int t = j / hq, h = j % hq, g = h / 3;
     const float* x = proj + t * stride_r;
     const float tau = v.full ? 1.f + .1f * logf(fmaxf(float(pos + t + 1) / 8192.f, 1.f)) : 1.f;
@@ -704,35 +764,51 @@ __device__ void attention(VerifyScratch& scratch, const Verify& a, const LayerDa
     const int first = v.full ? 0 : max(0, pos + t - WINDOW + 1);
     // The scalar decoder accumulates the new key first. Cached slot zero
     // shares its partial, so both values are combined before the sink.
-    for (int step = first + warp - (m == 1 ? warps : 0); step <= pos + t - (m == 1); step += warps) {
-      if (step < first && warp != 0) continue;
+    float bias_tile = 0.f;
+    for (int wave = 0, step = first + warp + split * warps - (m == 1 ? splits * warps : 0);
+         step <= pos + t - (m == 1); ++wave, step += splits * warps) {
+      // The batched discrete attention adds the 16 relative terms in
+      // index order. Each lane handles a different upcoming key.
+      if (m > 1 && (wave % 32) == 0) {
+        const int dist = pos + t - step - lane * splits * warps;
+        float b = 0.f;
+#pragma unroll 1
+        for (int k = 0; k < D_REL; ++k) {
+          const float r = __shfl_sync(0xffffffffu, rel, k);
+          if (unsigned(dist) < REL_EXTENT) b = fmaf(r, l.rp[k * REL_EXTENT + dist], b);
+        }
+        bias_tile = bf(b);
+      }
+      if (step < first && (warp != 0 || split != 0)) continue;
       const int p = step < first ? pos : step;
       int row = v.full ? p : p % WINDOW;
       if (!v.full && p < pos && a.ringpos[v.kv * WINDOW + row] != p) continue;
       const size_t addr = base + size_t(row) * kv + g * D + 4 * lane;
       const int fresh_index = max(0, p - pos) * kv + g * D + 4 * lane;
-      auto load = [&](const void* cache, int side, float(&out)[4]) {
-        if (p >= pos) {
-          float4 v = *reinterpret_cast<const float4*>(fresh + side * m * kv + fresh_index);
-          out[0] = v.x;
-          out[1] = v.y;
-          out[2] = v.z;
-          out[3] = v.w;
-        } else if (fp8) {
-          const auto* packed = reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(cache) + addr);
-          dense::unpack_e4m3x4(__ldcg(packed), out);
-        } else {
-          const auto* packed = reinterpret_cast<const uint2*>(static_cast<const Bf*>(cache) + addr);
-          const uint2 pair = __ldcg(packed);
-          out[0] = dense::bf_lo(pair.x);
-          out[1] = dense::bf_hi(pair.x);
-          out[2] = dense::bf_lo(pair.y);
-          out[3] = dense::bf_hi(pair.y);
-        }
-      };
-      float score = 0, keys[4], values[4];
-      load(a.keys[v.full], 0, keys);
-      load(a.values[v.full], 1, values);
+      float score = 0;
+      alignas(16) float keys[4], values[4];
+      if (p >= pos) {
+        *reinterpret_cast<float4*>(keys) = *reinterpret_cast<const float4*>(fresh + fresh_index);
+        *reinterpret_cast<float4*>(values) = *reinterpret_cast<const float4*>(fresh + m * kv + fresh_index);
+      } else if (fp8) {
+        // Four E4M3 channels per lane give a single 128-byte row per warp.
+        dense::unpack_e4m3x4(*reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(a.keys[v.full]) + addr), keys);
+        dense::unpack_e4m3x4(*reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(a.values[v.full]) + addr), values);
+      } else {
+        // Even lanes fetch eight keys, odd lanes eight values. Exchange the
+        // middle fragments to give each lane its four adjacent K/V pairs.
+        const bool odd = lane & 1;
+        const auto* src = static_cast<const Bf*>(odd ? a.values[v.full] : a.keys[v.full]);
+        const uint4 v = *reinterpret_cast<const uint4*>(src + (addr & ~size_t(7)));
+        const uint32_t a0 = __shfl_xor_sync(0xffffffffu, odd ? v.x : v.z, 1);
+        const uint32_t a1 = __shfl_xor_sync(0xffffffffu, odd ? v.y : v.w, 1);
+        const uint2 k = odd ? make_uint2(a0, a1) : make_uint2(v.x, v.y);
+        const uint2 val = odd ? make_uint2(v.z, v.w) : make_uint2(a0, a1);
+        keys[0] = dense::bf_lo(k.x); keys[1] = dense::bf_hi(k.x);
+        keys[2] = dense::bf_lo(k.y); keys[3] = dense::bf_hi(k.y);
+        values[0] = dense::bf_lo(val.x); values[1] = dense::bf_hi(val.x);
+        values[2] = dense::bf_lo(val.y); values[3] = dense::bf_hi(val.y);
+      }
 #pragma unroll
       for (int k = 0; k < 4; ++k) score = fmaf(q[k], keys[k], score);
       if (m == 1) {
@@ -746,8 +822,14 @@ __device__ void attention(VerifyScratch& scratch, const Verify& a, const LayerDa
         score = attn_sum(score) * qscale_log2;
       }
       const int dist = pos + t - p;
-      float bias = lane < D_REL && dist < REL_EXTENT ? rel * l.rp[lane * REL_EXTENT + dist] : 0.f;
-      score = fmaf(bf(attn_sum(bias)), log2e, score);
+      float bias;
+      if (m == 1) {
+        const float term = lane < D_REL && dist < REL_EXTENT ? rel * l.rp[lane * REL_EXTENT + dist] : 0.f;
+        bias = bf(attn_sum(term));
+      } else {
+        bias = __shfl_sync(0xffffffffu, bias_tile, wave % 32);
+      }
+      score = fmaf(bias, log2e, score);
       float next = fmaxf(peak, score), carry = exp2f(peak - next), weight = exp2f(score - next);
       den = __fadd_rn(__fmul_rn(den, carry), weight);
 #pragma unroll
@@ -762,21 +844,46 @@ __device__ void attention(VerifyScratch& scratch, const Verify& a, const LayerDa
     for (int k = 0; k < 4; ++k) numerators[warp][4 * lane + k] = num[k];
     __syncthreads();
     if (threadIdx.x < D) {
-      float maximum = sink;
+      float maximum = splits == 1 ? sink : -CUDART_INF_F;
       for (int w = 0; w < warps; ++w) maximum = fmaxf(maximum, peaks[w]);
-      float total = exp2f(sink - maximum), value = 0;
+      float total = splits == 1 ? exp2f(sink - maximum) : 0.f, value = 0;
       for (int w = 0; w < warps; ++w) {
-        float rescale = exp2f(peaks[w] - maximum);
+        float rescale = sums[w] > 0 ? exp2f(peaks[w] - maximum) : 0.f;
         total += sums[w] * rescale;
         value += numerators[w][threadIdx.x] * rescale;
       }
       const int channel = h * D + threadIdx.x;
-      a.out[t * a.layout.qdim + channel] =
-          __float2bfloat16_rn(bf(value / total) * sigmoid(x[a.layout.offsets[SEG_GATE] + channel]));
+      if (splits == 1) {
+        a.out[t * a.layout.qdim + channel] =
+            __float2bfloat16_rn(bf(value / total) * sigmoid(x[a.layout.offsets[SEG_GATE] + channel]));
+      } else {
+        float* dst = kv_part + job * split_stride;
+        dst[threadIdx.x] = value;
+        if (!threadIdx.x) *reinterpret_cast<float2*>(dst + D) = make_float2(maximum, total);
+      }
     }
     __syncthreads();
   }
   barrier();
+  if (splits > 1) {
+    for (int i = tid(); i < m * hq * D; i += stride()) {
+      const int j = i / D, c = i % D, h = j % hq, t = j / hq;
+      const float* x = proj + t * stride_r;
+      const float* p = kv_part + j * splits * split_stride;
+      const float sink = x[a.layout.offsets[SEG_SINK] + h] * 1.4426950408889634f;
+      float maximum = sink;
+      for (int k = 0; k < splits; ++k) maximum = fmaxf(maximum, p[k * split_stride + D]);
+      float total = exp2f(sink - maximum), value = 0;
+      for (int k = 0; k < splits; ++k) {
+        const float2 ml = *reinterpret_cast<const float2*>(p + k * split_stride + D);
+        const float scale = exp2f(ml.x - maximum);
+        total += scale * ml.y;
+        value += scale * p[k * split_stride + c];
+      }
+      a.out[i] = __float2bfloat16_rn(bf(value / total) * sigmoid(x[a.layout.offsets[SEG_GATE] + h * D + c]));
+    }
+    barrier();
+  }
   for (int i = tid(); i < m * kv; i += stride()) {
     int t = i / kv, p = pos + t, s = v.full ? p : p % WINDOW;
     size_t dst = base + size_t(s) * kv + i % kv;
@@ -860,56 +967,109 @@ __device__ float* expert_slab(const Verify& a, int k) {
   return base + k * a.m * H;
 }
 
-__device__ float weighted_experts(const Verify& a, int t, int c) {
-  float total = 0;
-  for (int k = 0; k < TOP_K; ++k)
-    total = __fadd_rn(total, __fmul_rn(a.wts[t * TOP_K + k], expert_slab(a, k)[t * H + c]));
-  return total;
-}
-
-// Keep each channel's three historical inputs with one owner through all
-// M rows, just like proj_conv and moe_down. Commit the shifted window once.
-template <bool Mlp, bool MultiRank>
-__device__ void epilogue(const Verify& a, int v, const float* conv, float* out) {
-  if constexpr (MultiRank) reduce_projection(a.comm, a.m * H, (a.m << 8) | (2 * v + Mlp));
-  const auto& wo = a.layers[visit(v).layer].wo;
-  const auto part = projection_workspace(a, H, a.m == 1 ? 1 : a.layout.qdim / 384);
-  float* state = a.state[2 + Mlp] + v * 3 * H;
-  for (int c = tid(); c < H; c += stride()) {
-    const auto weights = reinterpret_cast<const float4*>(conv)[c];
-    float x[4] = {state[c], state[H + c], state[2 * H + c], 0};
-    for (int t = 0; t < a.m; ++t) {
-      const int i = t * H + c;
-      if constexpr (MultiRank) x[3] = bf(__ldcg(a.comm.local + slot + i));
-      else if constexpr (Mlp) x[3] = bf(weighted_experts(a, t, c));
-      else x[3] = bf(part.sum(i) * (wo.scale ? wo.scale[c] : 1.f));
-      if (a.history) a.hist[2 + Mlp][(v * a.m + t) * H + c] = x[3];
-      out[t * H + c] = residual_conv<Mlp>(weights, x);
-      x[0] = x[1];
-      x[1] = x[2];
-      x[2] = x[3];
-    }
-    state[c] = x[0];
-    state[H + c] = x[1];
-    state[2 * H + c] = x[2];
-  }
-  barrier();
-}
-
 struct Membership {
   uint8_t first_slot, mask;
 };
 struct ActiveExperts {
   int count, expert[EXPERTS], members[EXPERTS];
   Membership entries[EXPERTS][16];
+  uint8_t order[16 * TOP_K];
 };
 static_assert(sizeof(ActiveExperts) <= H * sizeof(float));
 static_assert(16 * TOP_K <= 256);
 
+__device__ float4 weighted_experts(const Verify& a, int t, int c) {
+  const auto& plan = *reinterpret_cast<const ActiveExperts*>(a.y);
+  float4 total{};
+  for (int i = 0; i < TOP_K; ++i) {
+    const int k = a.m > 8 ? plan.order[t * TOP_K + i] : i;
+    const auto v = *reinterpret_cast<const float4*>(expert_slab(a, k) + t * H + c);
+    const float w = a.wts[t * TOP_K + k];
+    total = make_float4(__fadd_rn(total.x, __fmul_rn(w, v.x)), __fadd_rn(total.y, __fmul_rn(w, v.y)),
+                        __fadd_rn(total.z, __fmul_rn(w, v.z)), __fadd_rn(total.w, __fmul_rn(w, v.w)));
+  }
+  return total;
+}
+
+// A warp stages eight channels across the entire token window. Two lanes
+// cover one 32-byte sector per token. Only the last three rows persist.
+template <bool Mlp, bool MultiRank>
+__device__ void epilogue(const Verify& a, int v, const float* conv, float* out) {
+  if constexpr (MultiRank) reduce_projection(a.comm, a.m * H, (a.m << 8) | (2 * v + Mlp));
+  const auto& wo = a.layers[visit(v).layer].wo;
+  const auto part = projection_workspace(a, H, a.layout.qdim / 384);
+  float* state = a.state[2 + Mlp] + v * 3 * H;
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, t = lane / 2, q = lane % 2;
+  auto& window = verify_scratch().window[warp];
+  for (int tile = blockIdx.x + gridDim.x * warp; tile < H / 8; tile += gridDim.x * warps) {
+    const int c = tile * 8 + 4 * q;
+    if (t < 3) window[t][q] = *reinterpret_cast<const float4*>(state + t * H + c);
+    if (t < a.m) {
+      const int i = t * H + c;
+      float4 raw;
+      if constexpr (MultiRank) {
+        raw = __ldcg(reinterpret_cast<const float4*>(a.comm.local + slot + i));
+      } else if constexpr (Mlp) {
+        raw = weighted_experts(a, t, c);
+      } else {
+        raw = *reinterpret_cast<const float4*>(part.data + i);
+        for (int k = 1; k < part.splits; ++k) {
+          const auto p = *reinterpret_cast<const float4*>(part.data + k * part.pitch + i);
+          raw = make_float4(raw.x + p.x, raw.y + p.y, raw.z + p.z, raw.w + p.w);
+        }
+        if (wo.scale) {
+          const auto s = *reinterpret_cast<const float4*>(wo.scale + c);
+          raw = make_float4(raw.x * s.x, raw.y * s.y, raw.z * s.z, raw.w * s.w);
+        }
+      }
+      const float4 value = make_float4(bf(raw.x), bf(raw.y), bf(raw.z), bf(raw.w));
+      window[t + 3][q] = value;
+      if (a.history) *reinterpret_cast<float4*>(a.hist[2 + Mlp] + (v * a.m + t) * H + c) = value;
+    }
+    __syncwarp();
+    if (t < a.m) {
+      float4 y;
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        float x[4];
+#pragma unroll
+        for (int lag = 0; lag < 4; ++lag) x[lag] = reinterpret_cast<const float*>(&window[t + lag][q])[k];
+        reinterpret_cast<float*>(&y)[k] = residual_conv<Mlp>(reinterpret_cast<const float4*>(conv)[c + k], x);
+      }
+      *reinterpret_cast<float4*>(out + t * H + c) = y;
+    }
+    if (t < 3) *reinterpret_cast<float4*>(state + t * H + c) = window[a.m + t][q];
+    __syncwarp();
+  }
+  barrier();
+}
+
 __device__ void route(VerifyScratch& scratch, const Verify& a, const LayerData& l, ActiveExperts& plan) {
-  Matrix router{l.router, nullptr, EXPERTS, H};
-  const auto part = projection_workspace(a, EXPERTS, a.m == 1 ? 1 : 32);
-  dense_project(router, 0, EXPERTS, a.xm, a.m, part, EXPERTS);
+  // CL=16 discrete router: two 1152-column halves, eight warps per
+  // half, with a final 16-column MMA after four 32-column steps.
+  constexpr int splits = 16, width = H / splits;
+  const auto part = projection_workspace(a, EXPERTS, splits);
+  const int lane = threadIdx.x % 32, halves = (a.m + 7) / 8;
+  for (int task = blockIdx.x + gridDim.x * (threadIdx.x / 32); task < halves * splits * (EXPERTS / 16);
+       task += gridDim.x * warps) {
+    const int row = 16 * (task % (EXPERTS / 16)), split = task / (EXPERTS / 16) % splits;
+    const int t0 = task / ((EXPERTS / 16) * splits) * 8;
+    const int g = lane / 4, k0 = split * width;
+    const Bf* x = t0 + g < a.m ? a.xm + (t0 + g) * H : nullptr;
+    MmaTile<1> d{};
+    mma_columns<WeightType::Bf16>(d, reinterpret_cast<const uint8_t*>(l.router), nullptr, 1, H, row, EXPERTS,
+                                  x, nullptr, k0, k0 + 128);
+    const int tail = k0 + 128 + (lane % 4) * 4;
+    const Bf* w = l.router + (row + g) * H + tail;
+    const auto lo = *reinterpret_cast<const uint2*>(w), hi = *reinterpret_cast<const uint2*>(w + 8 * H);
+    const auto v = x ? *reinterpret_cast<const uint2*>(x + tail) : uint2{};
+    nvfp4::mma_bf16(d.d[0], lo.x, hi.x, lo.y, hi.y, v.x, v.y);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const int t = t0 + 2 * (lane % 4) + k % 2, e = row + g + 8 * (k / 2);
+      if (t < a.m) part.data[split * part.pitch + t * EXPERTS + e] = d.d[0][k];
+    }
+  }
   barrier();
   if (blockIdx.x == 0) {
     // All route selections and the membership plan fit in one CTA. Warp t
@@ -921,7 +1081,14 @@ __device__ void route(VerifyScratch& scratch, const Verify& a, const LayerData& 
 #pragma unroll
       for (int j = 0; j < EXPERTS / 32; ++j) {
         const int e = j * 32 + lane;
-        scores[j] = sigmoid(part.sum(t * EXPERTS + e));
+        const float* p = part.data + t * EXPERTS + e;
+        float lo = p[0], hi = p[8 * part.pitch];
+#pragma unroll
+        for (int k = 1; k < 8; ++k) {
+          lo += p[k * part.pitch];
+          hi += p[(8 + k) * part.pitch];
+        }
+        scores[j] = sigmoid(lo + hi);
         const unsigned bits = __float_as_uint((scores[j] + l.bias[e]) + 0.f);
         ranked[j] = bits & 0x80000000u ? ~bits : bits ^ 0x80000000u;
       }
@@ -942,6 +1109,7 @@ __device__ void route(VerifyScratch& scratch, const Verify& a, const LayerData& 
         float score = e < 64 ? (e < 32 ? scores[0] : scores[1]) : (e < 96 ? scores[2] : scores[3]);
         score = __shfl_sync(0xffffffffu, score, e % 32);
         if (lane == k) {
+          scratch.route.selected[t * TOP_K + k] = e;
           a.ids[t * TOP_K + k] = e;
           selected = score;
         }
@@ -953,29 +1121,40 @@ __device__ void route(VerifyScratch& scratch, const Verify& a, const LayerData& 
         a.wts[t * TOP_K + lane] = selected / (total + 1.e-20f) * ROUTE_SCALE;
       }
     }
-    auto& index = scratch.expert_index;
-    for (int e = threadIdx.x; e < EXPERTS; e += verify_threads) index[e] = -1;
+    const int slot = threadIdx.x, nslots = a.m * TOP_K;
+    auto& [selected, first, counts] = scratch.route;
+    if (slot < EXPERTS) first[slot] = nslots;
     __syncthreads();
-    if (!threadIdx.x) {
+    const int e = slot < nslots ? selected[slot] : 0;
+    if (slot < nslots) atomicMin(first + e, slot);
+    __syncthreads();
+    const int earliest = first[e];
+    const unsigned leaders = __ballot_sync(0xffffffffu, slot < nslots && earliest == slot);
+    const int warp = slot / 32;
+    if (!lane) counts[warp] = __popc(leaders);
+    __syncthreads();
+    int u = __popc(leaders & ((1u << lane) - 1));
+    for (int w = 0; w < warp; ++w) u += counts[w];
+    if (slot == verify_threads - 1) plan.count = u;  // This lane is beyond the 128 possible slots.
+    if (slot < nslots && earliest == slot) {
+      plan.expert[u] = e;
       int count = 0;
-      for (int slot = 0; slot < a.m * TOP_K; ++slot) {
-        const int e = a.ids[slot];
-        if (index[e] < 0) {
-          index[e] = count++;
-          plan.expert[index[e]] = e;
-          plan.members[index[e]] = 0;
-        }
-        const int u = index[e];
-        // Preserve repeated slots even if nonfinite router scores select an
-        // expert twice. The member count is bounded by the number of tokens.
-        int n = plan.members[u];
-        if (!n || plan.entries[u][n - 1].first_slot / TOP_K != slot / TOP_K) {
-          plan.entries[u][n] = {static_cast<uint8_t>(slot), 0};
-          plan.members[u] = ++n;
-        }
-        plan.entries[u][n - 1].mask |= 1u << (slot % TOP_K);
+      for (int t = slot / TOP_K; t < a.m; ++t) {
+        unsigned mask = 0;
+#pragma unroll
+        for (int k = 0; k < TOP_K; ++k) mask |= unsigned(selected[t * TOP_K + k] == e) << k;
+        if (mask) plan.entries[u][count++] = {uint8_t(t * TOP_K + __ffs(mask) - 1), uint8_t(mask)};
       }
-      plan.count = count;
+      plan.members[u] = count;
+    }
+    if (a.m > 8) {
+      int rank = 0;
+#pragma unroll
+      for (int k = 0; k < TOP_K; ++k) {
+        const int other = __shfl_sync(0xffffffffu, earliest, k, TOP_K);
+        rank += other < earliest || (other == earliest && k < slot % TOP_K);
+      }
+      if (slot < nslots) plan.order[(slot / TOP_K) * TOP_K + rank] = slot % TOP_K;
     }
   }
   barrier();
@@ -1029,7 +1208,7 @@ __device__ __forceinline__ void expert_tile(const Verify& a, const LayerData& l,
 template <bool Up>
 __device__ __forceinline__ void expert_project(const Verify& a, const LayerData& l, const ActiveExperts& plan) {
   const int tiles = (Up ? 2 * l.width : H) / 16;
-  for (int i = int(blockIdx.x * warps + threadIdx.x / 32); i < plan.count * tiles; i += int(gridDim.x * warps)) {
+  for (int i = blockIdx.x + gridDim.x * (threadIdx.x / 32); i < plan.count * tiles; i += int(gridDim.x * warps)) {
     const int u = i / tiles, row = 16 * (i % tiles), count = plan.members[u];
     if (count > 8)
       expert_tile<Up, 2>(a, l, plan, u, row, count);
@@ -1048,8 +1227,8 @@ __device__ void experts(VerifyScratch& scratch, const Verify& a, const LayerData
   mark<Profile>(MoeW13);
   expert_project<false>(a, l, plan);
   if constexpr (MultiRank) {
-    for (int i = tid(); i < a.m * H; i += stride())
-      a.comm.local[i] = weighted_experts(a, i / H, i % H);
+    for (int i = 4 * tid(); i < a.m * H; i += 4 * stride())
+      *reinterpret_cast<float4*>(a.comm.local + i) = weighted_experts(a, i / H, i % H);
     if constexpr (Profile) barrier();
   }
 }
@@ -1095,7 +1274,7 @@ __device__ void head_output(VerifyScratch& scratch, const Verify& a) {
     for (int r = 0; r < d.ranks; ++r) {
       int first = UNPADDED_VOCAB * r / d.ranks, n = UNPADDED_VOCAB * (r + 1) / d.ranks - first;
       for (int i = tid(); i < a.m * n; i += stride())
-        a.logits[(i / n) * UNPADDED_VOCAB + first + i % n] = __ldcg(d.shards[r] + i);
+        a.logits[(i / n) * UNPADDED_VOCAB + first + i % n] = r == d.rank ? d.shards[r][i] : __ldcg(d.shards[r] + i);
     }
   } else if (!a.full_logits) {
     // Publish one local candidate per row before the final allgather.
@@ -1103,7 +1282,7 @@ __device__ void head_output(VerifyScratch& scratch, const Verify& a) {
     for (int t = blockIdx.x; t < a.m; t += gridDim.x) {
       head::Candidate best{-CUDART_INF_F, INT_MAX};
       for (int i = threadIdx.x; i < w.rows; i += verify_threads) {
-        float v = __ldcg(logits + t * w.rows + i);
+        float v = logits[t * w.rows + i];
         if (v > best.val) best = {v, i + a.head.v_begin};
       }
       tmp[threadIdx.x] = best;
@@ -1126,7 +1305,7 @@ __device__ void head_output(VerifyScratch& scratch, const Verify& a) {
       head::Candidate best{-CUDART_INF_F, INT_MAX};
       for (int r = 0; r < d.ranks; ++r) {
         const auto* c = d.control[r]->candidates + t;
-        head::Candidate y{__ldcg(&c->val), __ldcg(&c->global_id)};
+        const auto y = r == d.rank ? *c : head::Candidate{__ldcg(&c->val), __ldcg(&c->global_id)};
         if (y.val > best.val || (y.val == best.val && y.global_id < best.global_id)) best = y;
       }
       a.greedy[t] = best.global_id;
@@ -1192,16 +1371,16 @@ __global__ void __maxnreg__(96) verify_kernel(const __grid_constant__ Verify a) 
     }
     int tap = i == 5 ? 0 : i == 23 ? 1 : i == 41 ? 2 : -1;
     mix(scratch, a, b, base, write, dir, aw, hid != base ? hid : nullptr, l.attn_query, v.full ? 3 : 1, l.attn_norm,
-        v.messages ? a.attmix : nullptr, v.messages ? nullptr : a.xin, tap, false, Profile || !v.messages);
+        v.messages ? a.attmix : nullptr, v.messages ? nullptr : a.xin, tap);
     mark<Profile>(Mix);
     if (v.messages) {
-      gates(scratch, a, l.qkv_gate, a.attmix, a.msgs, 3, !v.full, l.qkv_norm, a.xin);
+      gates(a, l.qkv_gate, a.attmix, a.msgs, 3, !v.full, l.qkv_norm, a.xin);
       mark<Profile>(GatesStage);
     }
     attention<Profile>(scratch, a, l, v, int(position));
     if constexpr (Profile) barrier();
     mark<Profile>(Attn);
-    const auto wo = projection_workspace(a, H, a.m == 1 ? 1 : a.layout.qdim / 384);
+    const auto wo = projection_workspace(a, H, a.layout.qdim / 384);
     dense_project(l.wo, 0, H, a.out, a.m, wo, H);
     barrier();
     if constexpr (MultiRank) {
@@ -1215,10 +1394,10 @@ __global__ void __maxnreg__(96) verify_kernel(const __grid_constant__ Verify a) 
     const bool boundary = n % 6 == 0;
     if (boundary) b.add(hid);
     mix(scratch, a, b, boundary ? nullptr : hid, a.y, a.adir ? a.adir + i * H : nullptr, a.aw ? a.aw + i * 4 : nullptr,
-        a.part, l.mlp_query, 1, l.mlp_norm, v.messages ? a.mlpmix : nullptr, v.messages ? nullptr : a.xm, -1, false, Profile || !v.messages);
+        a.part, l.mlp_query, 1, l.mlp_norm, v.messages ? a.mlpmix : nullptr, v.messages ? nullptr : a.xm);
     mark<Profile>(Mix);
     if (v.messages) {
-      gates(scratch, a, l.mlp_gate, a.mlpmix, a.msgs + 3 * a.m * H, 1, false, l.mlp_norm, a.xm);
+      gates(a, l.mlp_gate, a.mlpmix, a.msgs + 3 * a.m * H, 1, false, l.mlp_norm, a.xm);
       mark<Profile>(GatesStage);
     }
     experts<Profile, MultiRank>(scratch, a, l);
@@ -1430,6 +1609,15 @@ void verify(const void* owner, const Weights& w, const Ablation& abl, State& st,
   a.history = history;
   a.full_logits = full_logits;
   a.layout = verify_layout(tp);
+  int tiles = 0;
+  for (int seg = 0; seg < NUM_SEGS; ++seg) {
+    if (seg == SEG_K_DYN) a.tile_count[0] = tiles;
+    for (int r = 0; r < tp.segment_rows(seg); r += 16) {
+      a.proj_tiles[tiles++] = {uint16_t(tp.weight_offset(seg) + r), uint16_t(tp.activation_offset(seg) + r),
+                               uint8_t(seg), uint8_t(std::min(16, tp.segment_rows(seg) - r))};
+    }
+  }
+  a.tile_count[1] = tiles;
   for (int i = 0; i < LAYERS; ++i) {
     const auto& src = w.layers[i];
     auto& l = a.layers[i];

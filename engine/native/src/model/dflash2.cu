@@ -1225,13 +1225,13 @@ struct DFlash2::Impl {
       a.token_ids = local_head_ids;
       a.raw_head = local_raw_head;
       a.sharded_head = true;
-      a.logits = domain.shards[tp_rank];
+      a.logits = nullptr;
       a.values = top_values;
       a.ids = top_ids;
     } else if (include_head && target_head.codes) {
       a.head = draft_head.matrix();
       a.token_ids = draft_head.token_ids();
-      a.logits = unary;
+      a.logits = nullptr;
       a.values = top_values;
       a.ids = top_ids;
       a.raw_head = fused_head && !small_head;
@@ -2238,10 +2238,7 @@ void DFlash2::bind_head(head::Nvfp4Matrix matrix, const Bf* embed, const float* 
   d.top_values = d.allocate<float>(d.Proposals * 16);
   d.top_ids = d.allocate<int>(d.Proposals * 16);
 #ifdef INGINE_HAS_MEGAKERNEL
-  if (d.persistent) {
-    d.unary = d.allocate<float>(d.Proposals * rows);
-    return;
-  }
+  if (d.persistent) return;
 #endif
   if (d.fused_head) {
     d.top_workspace = d.allocate<std::byte>(batch::head_topk16_nvfp4_workspace_bytes(d.Proposals, rows));

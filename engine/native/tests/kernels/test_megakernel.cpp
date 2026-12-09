@@ -153,8 +153,7 @@ std::vector<T> download(const void* ptr, size_t count) {
 }
 
 template <class T>
-double near(const T* actual, const T* expected, size_t n, float limit, const char* field = "draft",
-            int m = 0, int position = -1, int visit = -1) {
+double relative_rms(const T* actual, const T* expected, size_t n) {
   double error = 0, energy = 0;
   for (size_t i = 0; i < n; ++i) {
     const double x = float(actual[i]), y = float(expected[i]);
@@ -162,7 +161,13 @@ double near(const T* actual, const T* expected, size_t n, float limit, const cha
     error += (x - y) * (x - y);
     energy += y * y;
   }
-  const double relative = std::sqrt(error / std::max(energy, 1.e-12));
+  return std::sqrt(error / std::max(energy, 1.e-12));
+}
+
+template <class T>
+double near(const T* actual, const T* expected, size_t n, float limit, const char* field = "draft",
+            int m = 0, int position = -1, int visit = -1) {
+  const double relative = relative_rms(actual, expected, n);
   if (relative > limit)
     std::fprintf(stderr, "%s M=%d position=%d visit=%d relative RMS %.6g exceeds %.6g\n",
                  field, m, position, visit, relative, limit);
@@ -223,7 +228,10 @@ bool compare_logits(const Buffers& actual, const Buffers& reference, int positio
   const double mean_kl = total_kl / actual.m;
   std::fprintf(stderr, "verifier M=%d position=%d mean KL %.9g max KL %.9g top1 %d/%d\n",
                actual.m, position, mean_kl, max_kl, top1_matches, actual.m);
-  if (position == 1 && mean_kl > .01) {
+  const bool exact_prefix = actual.m != 1 || position > 1 || x == y;
+  const bool parity = exact_prefix && mean_kl <= .001 && max_kl <= .25 && top1_matches == actual.m;
+  if (!exact_prefix) std::fprintf(stderr, "M=1 position=%d prefix logits differ\n", position);
+  if (position == 1 && !parity) {
     for (const auto& d : initial_state) {
       std::fprintf(stderr, "position=0 visit=%d %s changed=%zu", d.visit, d.field, d.changed);
       if (d.changed)
@@ -231,7 +239,7 @@ bool compare_logits(const Buffers& actual, const Buffers& reference, int positio
       std::fputc('\n', stderr);
     }
   }
-  if (mean_kl > .01 || max_kl > .25 || top1_matches != actual.m) {
+  if (!parity) {
     // Re-project the very same normalized hidden state through the discrete
     // head. This isolates head arithmetic from drift earlier in the visit loop.
     DeviceBuffer replay(n * sizeof(float));
@@ -248,17 +256,18 @@ bool compare_logits(const Buffers& actual, const Buffers& reference, int positio
     std::fprintf(stderr, "final RMSNorm relative RMS %.9g, same-input NVFP4 head max absolute logit difference %.9g\n",
                  xf_rms, max_error);
   }
-  return top1_matches == actual.m && max_kl <= .25 && mean_kl <= .01;
+  return parity;
 }
 
 void verifier(const Weights& w, cudaStream_t s) {
   auto abl = load_ablation({});
-  auto baseline = make_state(128, true), fused = make_state(128, true);
+  auto baseline = make_state(WINDOW + 16, true), fused = make_state(WINDOW + 16, true);
   Decoder reference(w, abl, baseline, false, nullptr, nullptr, nullptr, 16);
   Decoder persistent(w, abl, fused, false, nullptr, nullptr, nullptr, 16);
   DeviceBuffer pos(sizeof(std::int64_t));
   std::int64_t position = 0;
   std::vector<StateDiff> initial_state;
+  bool logits_passed = true, histories_passed = true;
   for (int m : {1, 8, 16, 9}) {
     auto x = make_buffers(m), y = make_buffers(m);
     INGINE_TEST_CUDA(cudaDeviceSynchronize());
@@ -274,7 +283,10 @@ void verifier(const Weights& w, cudaStream_t s) {
       INGINE_CHECK(nodes == 1);
       INGINE_TEST_CUDA(cudaGraphInstantiate(&exec, graph, 0));
     }
-    for (int step = 0; step < 3; ++step) {
+    for (int step = 0; step < (m == 9 ? 4 : 3); ++step) {
+      // Cross the ring boundary with a tagged prefix, empty slots, and new
+      // speculative rows that replace low slots only after the older queries.
+      if (step == 3) position = WINDOW - 4;
       std::vector<std::int64_t> ids(m);
       std::iota(ids.begin(), ids.end(), 1234 + position);
       INGINE_TEST_CUDA(cudaMemcpyAsync(pos.p, &position, sizeof(position), cudaMemcpyHostToDevice, s));
@@ -305,7 +317,7 @@ void verifier(const Weights& w, cudaStream_t s) {
         std::fputs("replay with identical reference KV, ring tags and convolution state\n", stderr);
         compare_logits(x, y, int(position), w, s, {});
       }
-      INGINE_CHECK(parity);
+      logits_passed &= parity;
       auto tt = download<mega::Bf>(x.taps.data, x.taps.bytes() / 2);
       auto tr = download<mega::Bf>(y.taps.data, y.taps.bytes() / 2);
       const double taps_rms = near(tt.data(), tr.data(), tt.size(), .03f, "taps", m, position);
@@ -314,7 +326,20 @@ void verifier(const Weights& w, cudaStream_t s) {
                                   {"hist_k", &Buffers::hist_k}, {"hist_v", &Buffers::hist_v}}) {
         auto ref = download<float>((y.*member).data, (y.*member).bytes() / 4);
         auto out = download<float>((x.*member).data, ref.size());
-        near(out.data(), ref.data(), ref.size(), .03f, name, m, position);
+        const float limit = member == &Buffers::hist_mlp && m == 8 ? .015f : .03f;
+        const double rms = relative_rms(out.data(), ref.data(), ref.size());
+        if (rms > limit) {
+          const size_t width = ref.size() / NUM_VISITS;
+          for (int v = 0; v < NUM_VISITS; ++v) {
+            double local = relative_rms(out.data() + v * width, ref.data() + v * width, width);
+            if (local > limit) {
+              std::fprintf(stderr, "%s M=%d position=%d aggregate RMS %.6g, first visit above %.4g is %d (%.6g)\n",
+                           name, m, int(position), rms, limit, v, local);
+              break;
+            }
+          }
+        }
+        histories_passed &= rms <= limit;
       }
       const auto ref_pos = download<std::int64_t>(baseline.ring_pos.data, baseline.ring_pos.bytes() / 8);
       const auto out_pos = download<std::int64_t>(fused.ring_pos.data, ref_pos.size());
@@ -353,10 +378,17 @@ void verifier(const Weights& w, cudaStream_t s) {
             if (position == 0) initial_state.push_back(state_diff(key ? "full K" : "full V", v, x.data(), r.data(), count));
             near(x.data(), r.data(), count, .05f, key ? "full K" : "full V", m, position, v);
           } else {
-            auto r = download<mega::Bf>(ptr<mega::Bf>(ref) + offset, count);
-            auto x = download<mega::Bf>(ptr<mega::Bf>(out) + offset, count);
-            if (position == 0) initial_state.push_back(state_diff(key ? "ring K" : "ring V", v, x.data(), r.data(), count));
-            near(x.data(), r.data(), count, .03f, key ? "ring K" : "ring V", m, position, v);
+            const int slot = int(position % WINDOW);
+            for (int row = 0; row < m;) {
+              const int start = (slot + row) % WINDOW;
+              const int rows = std::min(m - row, WINDOW - start);
+              const size_t n = size_t(rows) * KV_DIM;
+              auto r = download<mega::Bf>(ptr<mega::Bf>(ref) + size_t(start) * KV_DIM, n);
+              auto x = download<mega::Bf>(ptr<mega::Bf>(out) + size_t(start) * KV_DIM, n);
+              if (position == 0) initial_state.push_back(state_diff(key ? "ring K" : "ring V", v, x.data(), r.data(), n));
+              near(x.data(), r.data(), n, .03f, key ? "ring K" : "ring V", m, position, v);
+              row += rows;
+            }
           }
         }
       }
@@ -365,6 +397,7 @@ void verifier(const Weights& w, cudaStream_t s) {
     INGINE_TEST_CUDA(cudaGraphExecDestroy(exec));
     INGINE_TEST_CUDA(cudaGraphDestroy(graph));
   }
+  INGINE_CHECK(logits_passed && histories_passed);
 }
 
 struct DraftResult {
